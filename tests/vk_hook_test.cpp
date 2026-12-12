@@ -2376,6 +2376,9 @@ static std::array<uint16_t,9> observerFixture(uint32_t target){
 }
 static void publicResourcesTrial(){
  using namespace ms::vkcap;
+ assert((imageBlock(VK_FORMAT_R4G4B4A4_UNORM_PACK16)==std::array<unsigned,3>{1,1,2}));
+ assert(!dxgiImageFormat(VK_FORMAT_R4G4B4A4_UNORM_PACK16));
+ assert(imageBlock(VK_FORMAT_R8G8_SNORM)[2]==2&&imageBlock(VK_FORMAT_B10G11R11_UFLOAT_PACK32)[2]==4);
  auto& tracker=T();
  const auto device=fake<VkDevice>(9811);
  const auto command=fake<VkCommandBuffer>(9812);

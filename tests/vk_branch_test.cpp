@@ -168,6 +168,79 @@ int main(){
   vkFreeCommandBuffers(device,pool,1,&cb);
   std::cout<<"branch "<<valid<<" clear, dynamic dispatch, copy bytes and mip/layer isolation PASS"<<std::endl;
  }
+ // Cross the old combined journal limit with real uploads. Compare
+ // the tracked hashes of all layers with the GPU readback.
+ {
+  constexpr uint32_t layers=128,rounds=20;
+  std::array<uint32_t,4*layers*2> data{};
+  for(unsigned i=0;i<data.size();++i)data[i]=i*37+1;
+  constexpr VkDeviceSize bytes=sizeof(data)/2;
+  SkinBuffer staging{},result{};void *mapped=nullptr,*output=nullptr;
+  assert(makeSkinBuffer(device,dev.upload,staging,sizeof data,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        data.data(),VK_WHOLE_SIZE,nullptr,&mapped));
+  assert(makeSkinBuffer(device,dev.upload,result,bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        data.data(),VK_WHOLE_SIZE,nullptr,&output));
+  const auto buf=gpuHandle(staging.buffer),mem=gpuHandle(staging.memory);
+  T().created(buf,sizeof data,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);T().bound(buf,mem,0);
+  T().mapped(mem,0,sizeof data,static_cast<uint8_t*>(mapped));
+  gpuCreateImage=upCreateImage.load();gpuCmdCopyBufferToImage=upCmdCopyBufferToImage.load();
+  VkImage dstImage{};
+  const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,
+   {2,2,1},1,layers,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,
+   VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
+  assert(resourceOnCreateImage(device,&ci,nullptr,&dstImage)==VK_SUCCESS);
+  VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,dstImage,&req);
+  VkDeviceMemory alloc{};
+  const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,req.size,uint32_t(__builtin_ctz(req.memoryTypeBits))};
+  assert(vkAllocateMemory(device,&ai,nullptr,&alloc)==VK_SUCCESS&&vkBindImageMemory(device,dstImage,alloc,0)==VK_SUCCESS);
+  VkCommandBuffer cb{};
+  const VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,0,nullptr};
+  assert(vkAllocateCommandBuffers(device,&ca,&cb)==VK_SUCCESS&&vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
+  T().beginCommands(gpuHandle(cb));
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,
+    dstImage,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,layers}};
+  VkBufferImageCopy region{0,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,layers},{},{2,2,1}};
+  for(unsigned i=0;i<rounds;++i){
+   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+   region.bufferOffset=i%2?bytes:0;
+   resourceOnCmdCopyBufferToImage(cb,staging.buffer,dstImage,barrier.newLayout,1,&region);
+   barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.oldLayout=barrier.newLayout;
+  }
+  barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
+  region.bufferOffset=0;
+  vkCmdCopyImageToBuffer(cb,dstImage,barrier.newLayout,result.buffer,1,&region);
+  const VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&read,0,nullptr,0,nullptr);
+  assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
+  const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
+  VkFence fence{};
+  const VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};
+  assert(vkCreateFence(device,&fc,nullptr,&fence)==VK_SUCCESS&&vkQueueSubmit(queue,1,&submit,fence)==VK_SUCCESS);
+  T().submitted(gpuHandle(cb));
+  assert(vkWaitForFences(device,1,&fence,VK_TRUE,5000000000ull)==VK_SUCCESS);
+  assert(!std::memcmp(output,data.data()+4*layers,bytes));
+  T().beginCommands(gpuHandle(cb));
+  const uint64_t set=901;
+  T().pipelineCreated(902,903,{});T().descriptorLayout(904,{},{{0,1}});T().descriptorAllocated(set,905,904);
+  T().bindPipeline(gpuHandle(cb),false,902);T().bindDescriptors(gpuHandle(cb),false,903,0,&set,1,nullptr,0);
+  for(unsigned layer=0;layer<layers;++layer){
+   T().imageView(906,gpuHandle(dstImage),0,layer);
+   T().descriptorWrite(set,0,0,{ms::vkcap::ResourceKind::Texture,906});
+   assert(T().boundResource(gpuHandle(cb),{ms::vkcap::ResourceKind::Texture,0,0})==
+          ms::vkcap::crc32c(0,static_cast<uint8_t*>(output)+16*layer,16));
+  }
+  T().viewDestroyed(906);T().descriptorReleased(set);T().descriptorLayoutDestroyed(904);T().pipelineDestroyed(902);
+  T().beginCommands(gpuHandle(cb));T().imageDestroyed(gpuHandle(dstImage));T().unmapped(mem);T().destroyed(buf);
+  vkDestroyFence(device,fence,nullptr);vkFreeCommandBuffers(device,pool,1,&cb);
+  vkDestroyImage(device,dstImage,nullptr);vkFreeMemory(device,alloc,nullptr);
+  vkUnmapMemory(device,result.memory);vkUnmapMemory(device,staging.memory);
+  releaseSkinBuffer(device,result);releaseSkinBuffer(device,staging);
+  std::cout<<"Vulkan upload burst: PASS (2560 subresource writes, 128 tracked layer CRCs vs GPU readback)"<<std::endl;
+ }
  vkDestroyCommandPool(device,pool,nullptr);
  vkDestroyDescriptorPool(device,dev.pool,nullptr);
  for(auto& pair:dev.iniBuffers)releaseSkinBuffer(device,pair.second);

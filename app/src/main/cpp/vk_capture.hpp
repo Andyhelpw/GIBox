@@ -528,25 +528,68 @@ private:
   std::shared_ptr<const std::vector<Tile>> tiles{};
   uint32_t total=0,prefix=0;
  };
+ // Image copies carry their source digest at recording time. Independent
+ // destinations therefore need only their final subresource writes, not
+ // positions in the ordered buffer/skin journal.
+ struct ImageOp {
+  unsigned mip,layer;
+  std::optional<uint32_t> hash,legacy;
+  std::shared_ptr<const std::vector<Tile>> tiles;
+  uint32_t total,prefix;
+  void apply(ImageDigest& d)const{
+   if(tiles)d.append(*tiles,total,prefix);
+   else d={hash,legacy};
+  }
+ };
+ struct ImageJournal {
+  uint64_t generation=0;
+  bool lost=false;
+  std::vector<ImageOp> ops;
+ };
  struct PendingWrites {
   std::vector<PendingWrite> ordered;
-  std::unordered_map<uint64_t,uint32_t> buffers,images;
-  size_t shadowBytes=0,tileCount=0;
-  uint32_t last(bool image,uint64_t handle)const{
-   const auto& index=image?images:buffers;
-   const auto it=index.find(handle);return it==index.end()?noWrite:it->second;
+  std::unordered_map<uint64_t,uint32_t> buffers;
+  std::unordered_map<uint64_t,ImageJournal> images;
+  size_t shadowBytes=0,tileCount=0,imageOps=0;
+  static constexpr size_t maxImageOps=(1u<<20)/sizeof(ImageOp);
+  // Bound retained operations, not the number of copies recorded. Keep a
+  // tombstone per affected image so overflow cannot revive a stale digest.
+  bool appendImage(uint64_t handle,uint64_t generation,const ImageOp* op){
+   auto& dst=images[handle];
+   const auto release=[&](const ImageOp& old){
+    if(old.tiles)tileCount-=old.tiles->size();
+    --imageOps;
+   };
+   const auto clear=[&]{
+    for(const auto& old:dst.ops)release(old);
+    dst={};dst.generation=generation;
+   };
+   if(dst.generation!=generation)clear();
+   if(dst.lost)return false;
+   if(op&&!op->tiles){
+    // A complete replacement or an invalidation supersedes all older
+    // fragments for this mip/layer. Other layers remain independent.
+    dst.ops.erase(std::remove_if(dst.ops.begin(),dst.ops.end(),[&](const ImageOp& old){
+     if(old.mip!=op->mip||old.layer!=op->layer)return false;
+     release(old);return true;
+    }),dst.ops.end());
+   }
+   if(!op||imageOps>=maxImageOps||(op->tiles&&op->tiles->size()>32768-tileCount)){
+    clear();dst.lost=true;return true;
+   }
+   dst.ops.push_back(*op);
+   ++imageOps;if(op->tiles)tileCount+=op->tiles->size();
+   return false;
+  }
+  uint32_t last(uint64_t handle)const{
+   const auto it=buffers.find(handle);return it==buffers.end()?noWrite:it->second;
   }
   void append(PendingWrite write){
-   if(write.tiles){
-    if(write.tiles->size()>32768-tileCount)write.tiles.reset(); // invalidate, never publish incomplete data
-    else tileCount+=write.tiles->size();
-   }
    if(write.bytes){
     if(write.bytes->size()<=maxShadowBytes-shadowBytes){shadowBytes+=write.bytes->size();}
     else{write.bytes.reset();}
    }
-   auto& index=write.image?images:buffers;
-   auto it=index.try_emplace(write.handle,noWrite).first;
+   auto it=buffers.try_emplace(write.handle,noWrite).first;
    write.previous=it->second;
    ordered.push_back(std::move(write));
    it->second=uint32_t(ordered.size()-1);
@@ -577,7 +620,7 @@ private:
  std::unordered_map<uint64_t,std::optional<uint32_t>> sampledImageViews;
  std::array<unsigned,size_t(ResourceKind::Total)> windowSamples{};
  uint32_t imageUploads=0,imageTiles=0,imageUnknown=0,imageCopies=0,imageGpuWrites=0;
- uint32_t imageSamplesDropped=0;
+ uint32_t imageSamplesDropped=0,imageJournalLost=0;
  enum UploadMiss {Unsupported,NoSource,InvalidRange,JournalFull,PriorWrite,NoHost,TileLimit,MissCount};
  std::array<uint32_t,MissCount> imageMisses{};
  unsigned sampleLimit=48;
@@ -683,13 +726,27 @@ private:
   mappedHashBytes+=snapshot.data.size();
   mappedHashes.emplace(key,std::move(snapshot));
  }
+ void recordImage(uintptr_t command,uint64_t handle,uint64_t generation,const ImageOp* op){
+  auto dest=images.find(handle);
+  if(dest==images.end()||dest->second.generation!=generation||!dest->second.blockBytes)return;
+  if(!command){
+   auto& img=dest->second;
+   if(op)applyImage(img,*op);else img.hashes.clear();
+   img.readVersion=++resourceVersion;return;
+  }
+  if(auto at=commands.find(command);at!=commands.end()&&at->second.observedAt){
+   if(std::any_of(at->second.dependencies.begin(),at->second.dependencies.end(),[&](const auto& dependency){
+    return dependency.kind==DependencyKind::Image&&dependency.handle==handle;
+   }))invalidate(at->second,RenderPerf::DrawContent);
+  }
+  if(pending[command].appendImage(handle,generation,op)&&inspectResources)++imageJournalLost;
+ }
+ static void applyImage(Image& image,const ImageOp& op){
+  const auto key=std::make_pair(op.mip,op.layer);
+  if(!op.tiles&&!op.hash)image.hashes.erase(key);
+  else op.apply(image.hashes[key]);
+ }
  void remember(const PendingWrite& w){
-  if(w.image){auto i=images.find(w.handle);if(i==images.end()||i->second.generation!=w.generation)return;
-   const auto key=std::make_pair(w.mip,w.layer);
-   if(w.tiles)i->second.hashes[key].append(*w.tiles,w.total,w.prefix);
-   else if(w.hash)i->second.hashes[key]={w.hash,w.legacy};
-   else i->second.hashes.erase(key);
-   i->second.readVersion=++resourceVersion;return;}
   auto it=buffers.find(w.handle);if(it==buffers.end()||it->second.generation!=w.generation)return;
   if(it->second.skinWriteEpoch!=skinWriteEpoch){it->second.signatures.clear();}
   auto& a=it->second.signatures;a.erase(std::remove_if(a.begin(),a.end(),[&](const auto& r){return overlaps(w.offset,w.size,r.offset,r.size);}),a.end());
@@ -699,24 +756,25 @@ private:
   it->second.readVersion=++resourceVersion;
  }
  void saveWrite(uintptr_t command,PendingWrite w){
+  if(w.image){
+   const ImageOp op{w.mip,w.layer,w.hash,w.legacy,w.tiles,w.total,w.prefix};
+   recordImage(command,w.handle,w.generation,&op);return;
+  }
   if(!w.serial)w.serial=++writeSerial;
-  if(!w.image){
-   if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){
-    auto& buffer=found->second;
-    ++buffer.skinRevision;
-    // An old IB match must not drive persistent public state after a fill,
-    // alias write or partial overwrite. A tracked re-upload installs a new match.
-    if(buffer.usage&indexUsage)for(auto& upload:buffer.matches){
-     if(overlaps(upload.offset,upload.bytes,w.offset,w.size)&&
-        (w.offset!=upload.offset||w.size!=upload.bytes||w.hash!=upload.dataHash))upload.observable=false;
-    }
+  if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){
+   auto& buffer=found->second;
+   ++buffer.skinRevision;
+   // An old IB match must not drive persistent public state after a fill,
+   // alias write or partial overwrite. A tracked re-upload installs a new match.
+   if(buffer.usage&indexUsage)for(auto& upload:buffer.matches){
+    if(overlaps(upload.offset,upload.bytes,w.offset,w.size)&&
+       (w.offset!=upload.offset||w.size!=upload.bytes||w.hash!=upload.dataHash))upload.observable=false;
    }
   }
   if(!command){remember(w);return;}
   if(auto at=commands.find(command);at!=commands.end()&&at->second.observedAt){
-   const auto kind=w.image?DependencyKind::Image:DependencyKind::Buffer;
    if(std::any_of(at->second.dependencies.begin(),at->second.dependencies.end(),[&](const auto& dependency){
-    return dependency.kind==kind&&dependency.handle==w.handle;
+    return dependency.kind==DependencyKind::Buffer&&dependency.handle==w.handle;
    })){invalidate(at->second,RenderPerf::DrawContent);}
   }
   auto& writes=pending[command];
@@ -754,10 +812,10 @@ private:
   const auto journal=pending.find(command);return journal==pending.end()?0:journal->second.ordered.size();
  }
  template<class Predicate>
- const PendingWrite* latestWrite(uintptr_t command,bool image,uint64_t handle,Predicate match)const{
+ const PendingWrite* latestBufferWrite(uintptr_t command,uint64_t handle,Predicate match)const{
   const auto at=pending.find(command);if(at==pending.end())return nullptr;
   const auto& writes=at->second;
-  for(auto i=writes.last(image,handle);i!=noWrite;i=writes.ordered[i].previous){
+  for(auto i=writes.last(handle);i!=noWrite;i=writes.ordered[i].previous){
    const auto& write=writes.ordered[i];
    if(match(write))return &write;
   }
@@ -775,7 +833,7 @@ private:
    if(span)*span=size;
    return true;
   };
-  if(const auto* w=latestWrite(command,false,ref.handle,[&](const auto& write){
+  if(const auto* w=latestBufferWrite(command,ref.handle,[&](const auto& write){
    return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
   }))return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
@@ -794,26 +852,21 @@ private:
   return {};
  }
  ImageDigest imageHash(uintptr_t command,uint64_t handle,const Image& image,unsigned mip,unsigned layer){
-  if(pendingOverflow.count(command))return {};
-  const auto match=[&](const auto& w){return w.generation==image.generation&&w.mip==mip&&w.layer==layer;};
-  const auto* write=latestWrite(command,true,handle,match);
-  if(write&&!write->tiles)return {write->hash,write->legacy};
   const auto at=image.hashes.find({mip,layer});
-  if(!write)return at==image.hashes.end()?ImageDigest{}:ImageDigest{at->second.full,at->second.legacy};
-  // Replay only a split subresource, in command order. Unsubmitted fragments
-  // from other CBs must never complete this digest.
-  const auto& journal=pending.at(command);
-  std::vector<const PendingWrite*> parts;
-  while(write&&write->tiles){
-   parts.push_back(write);
-   auto prev=write->previous;
-   while(prev!=noWrite&&!match(journal.ordered[prev]))prev=journal.ordered[prev].previous;
-   write=prev==noWrite?nullptr:&journal.ordered[prev];
+  ImageDigest digest;
+  bool changed=false;
+  if(auto cb=pending.find(command);cb!=pending.end()){
+   auto found=cb->second.images.find(handle);
+   if(found!=cb->second.images.end()&&found->second.generation==image.generation){
+    if(found->second.lost)return {};
+    for(const auto& op:found->second.ops)if(op.mip==mip&&op.layer==layer){
+     if(!changed&&op.tiles&&at!=image.hashes.end())digest=at->second;
+     op.apply(digest);changed=true;
+    }
+   }
   }
-  ImageDigest d;
-  if(!write&&at!=image.hashes.end())d=at->second;
-  for(auto it=parts.rbegin();it!=parts.rend();++it)d.append(*(*it)->tiles,(*it)->total,(*it)->prefix);
-  return d;
+  if(!changed&&at!=image.hashes.end())return {at->second.full,at->second.legacy};
+  return digest;
  }
  std::optional<uint32_t> textureResource(uintptr_t command,uint64_t handle,uint64_t generation){
   const auto view=views.find(handle);if(view==views.end()||view->second.id!=generation)return {};
@@ -1202,7 +1255,7 @@ private:
   if(relative>ref.size||sizeof(uint32_t)>ref.size-relative)return 0u;
   if(!canReadShadow(ref.handle,found->second))return {};
   const auto offset=ref.offset+relative;
-  const auto* writer=latestWrite(command,false,ref.handle,[&](const auto& write){
+  const auto* writer=latestBufferWrite(command,ref.handle,[&](const auto& write){
    return write.generation==ref.generation&&overlaps(offset,sizeof(uint32_t),write.offset,write.size);
   });
   if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(uint32_t)>writer->size-(offset-writer->offset))return {};
@@ -1258,7 +1311,7 @@ public:
    }
    EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
    if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
-    const auto* newest=latestWrite(call.command,false,binding.handle,[&](const auto& write){
+    const auto* newest=latestBufferWrite(call.command,binding.handle,[&](const auto& write){
      return write.generation==binding.generation&&overlaps(binding.offset,binding.size,write.offset,write.size);
     });
     item.writer=newest?newest->serial:buffers.at(binding.handle).writer;
@@ -1343,13 +1396,13 @@ public:
    if(found==buffers.end()||!bytes||pendingOverflow.count(command)||opaqueSkinWrites.count(command)||!found->second.bound||
       offset>found->second.size||bytes>found->second.size-offset)return {};
    const auto& input=found->second;
-   if(input.skinWriteEpoch!=skinWriteEpoch&&!latestWrite(command,false,handle,[&](const auto& write){
+   if(input.skinWriteEpoch!=skinWriteEpoch&&!latestBufferWrite(command,handle,[&](const auto& write){
     return write.generation==input.generation&&write.offset==offset&&write.size==bytes&&write.hash.has_value();
    }))return {};
    identity={input.generation,input.skinRevision,bytes,{},offset};
    if(!validate)return identity;
    const auto* address=host(input,offset,bytes,&snapshot.mapping);
-   if(!address||latestWrite(command,false,handle,[&](const auto& write){
+   if(!address||latestBufferWrite(command,handle,[&](const auto& write){
     return write.generation==input.generation&&overlaps(offset,bytes,write.offset,write.size);
    })){
     identity.hash=bufferResource(command,{ResourceKind::Vertex,handle,offset,bytes},true,false);
@@ -1379,7 +1432,7 @@ public:
   const auto found=buffers.find(handle);
   if(found==buffers.end()||offset>found->second.size||length>found->second.size-offset||
      found->second.skinWriteEpoch!=skinWriteEpoch||pendingOverflow.count(command)||opaqueSkinWrites.count(command))return false;
-  if(latestWrite(command,false,handle,[&](const auto& write){
+  if(latestBufferWrite(command,handle,[&](const auto& write){
    return write.generation==found->second.generation&&overlaps(offset,length,write.offset,write.size);
   }))return false;
   const auto* address=host(found->second,offset,length);
@@ -1409,7 +1462,7 @@ public:
   if(pendingOverflow.count(command)||opaqueSkinWrites.count(command))return {};
   const auto found=buffers.find(ref.handle);
   if(found==buffers.end()||found->second.generation!=ref.generation||ref.size!=sizeof(uint32_t))return {};
-  if(latestWrite(command,false,ref.handle,[&](const auto& write){
+  if(latestBufferWrite(command,ref.handle,[&](const auto& write){
    return write.generation==ref.generation&&overlaps(ref.offset,ref.size,write.offset,write.size);
   }))return recordedBufferWord(command,ref,0);
   if(found->second.skinWriteEpoch!=skinWriteEpoch)return {};
@@ -1423,7 +1476,7 @@ public:
   if(pendingOverflow.count(command)||buffer==buffers.end()||!buffer->second.bound||
      !bytes||offset>=buffer->second.size||bytes>buffer->second.size-offset)return {};
   const auto& state=buffer->second;
-  const auto* last=latestWrite(command,false,handle,[&](const auto& write){
+  const auto* last=latestBufferWrite(command,handle,[&](const auto& write){
    return write.generation==state.generation&&overlaps(offset,bytes,write.offset,write.size);
   });
   if(recordedOnly&&!last)return {};
@@ -1438,7 +1491,7 @@ public:
   if(pendingOverflow.count(command)||found==buffers.end()||!found->second.bound||
      found->second.generation!=range.generation||!range.size||range.offset>=found->second.size||
      range.size>found->second.size-range.offset)return SkinInputIdentity{};
-  const auto* last=latestWrite(command,false,range.handle,[&](const auto& write){
+  const auto* last=latestBufferWrite(command,range.handle,[&](const auto& write){
    return write.generation==range.generation&&overlaps(range.offset,range.size,write.offset,write.size);
   });
   if(const auto opaque=opaqueSkinWrites.find(command);opaque!=opaqueSkinWrites.end()&&
@@ -1874,22 +1927,35 @@ public:
   if(const auto opaque=opaqueSkinWrites.find(secondary);opaque!=opaqueSkinWrites.end()){
    opaqueSkinWrites[primary]=pendingWriteCount(primary)+opaque->second;
   }
-  if(p!=pending.end())for(const auto& w:p->second.ordered)saveWrite(primary,w);
+  if(p==pending.end())return;
+  // Inserting the primary can rehash pending. References remain valid.
+  const auto& child=p->second;
+  for(const auto& w:child.ordered)saveWrite(primary,w);
+  for(const auto& [handle,img]:child.images){
+   if(img.lost)recordImage(primary,handle,img.generation,nullptr);
+   else for(const auto& op:img.ops)recordImage(primary,handle,img.generation,&op);
+  }
  }
  void submitted(uintptr_t command){std::lock_guard<std::mutex> l(m);
- if(pendingOverflow.count(command)){
-  ++graphicsEpoch;
-  for(auto& b:buffers){b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
-  for(auto& i:images){i.second.hashes.clear();}
-  return;
- }
+  auto journal=pending.find(command);
+  if(journal!=pending.end())for(const auto& [handle,updates]:journal->second.images){
+   auto dest=images.find(handle);
+   if(dest==images.end()||dest->second.generation!=updates.generation)continue;
+   auto& image=dest->second;
+   if(updates.lost)image.hashes.clear();
+   else for(const auto& op:updates.ops)applyImage(image,op);
+   image.readVersion=++resourceVersion;
+  }
+  if(pendingOverflow.count(command)){
+   ++graphicsEpoch;
+   for(auto& b:buffers){b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
+   return;
+  }
   const auto opaque=opaqueSkinWrites.find(command);
   if(opaque!=opaqueSkinWrites.end()){++skinWriteEpoch;}
-  auto p=pending.find(command);if(p==pending.end())return;
-  for(size_t i=0;i<p->second.ordered.size();++i){
-   const auto& write=p->second.ordered[i];
-   if(write.image||opaque==opaqueSkinWrites.end()||i>=opaque->second){remember(write);}
-  }
+  if(journal==pending.end())return;
+  const auto& writes=journal->second.ordered;
+  for(size_t i=opaque==opaqueSkinWrites.end()?0:opaque->second;i<writes.size();++i)remember(writes[i]);
  }
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
               std::optional<uint32_t> fill={}){
@@ -1978,7 +2044,7 @@ public:
     result.total=uint32_t(total);result.prefix=uint32_t(std::min(total,uint64_t(w)*h));
     if(pendingOverflow.count(command))miss=JournalFull;
     else if(n<=maxBlob&&n<=size-offset){
-     const auto* prior=latestWrite(command,false,src,[&](const auto& write){
+     const auto* prior=latestBufferWrite(command,src,[&](const auto& write){
       return write.generation==source->second.generation&&overlaps(offset,n,write.offset,write.size);
      });
      const auto* data=prior?nullptr:host(source->second,offset,n);
@@ -2116,14 +2182,14 @@ public:
  }
  std::deque<std::string> takeImageSamples(){
   std::lock_guard<std::mutex> l(m);std::deque<std::string> out;out.swap(imageSamples);
-  if(imageUploads||imageCopies||imageGpuWrites||imageSamplesDropped){
+  if(imageUploads||imageCopies||imageGpuWrites||imageSamplesDropped||imageJournalLost){
    out.push_front("uploads="+std::to_string(imageUploads)+" split="+std::to_string(imageTiles)+
     " unreadable="+std::to_string(imageUnknown)+" copies="+std::to_string(imageCopies)+" other_writes="+std::to_string(imageGpuWrites)+
     " unsupported="+std::to_string(imageMisses[Unsupported])+" no_source="+std::to_string(imageMisses[NoSource])+
     " invalid_range="+std::to_string(imageMisses[InvalidRange])+" journal_full="+std::to_string(imageMisses[JournalFull])+
     " prior_write="+std::to_string(imageMisses[PriorWrite])+" no_host="+std::to_string(imageMisses[NoHost])+
-    " tile_limit="+std::to_string(imageMisses[TileLimit])+" samples_dropped="+std::to_string(imageSamplesDropped));
-   imageMisses.fill(0);imageSamplesDropped=0;
+    " tile_limit="+std::to_string(imageMisses[TileLimit])+" image_journal_lost="+std::to_string(imageJournalLost)+" samples_dropped="+std::to_string(imageSamplesDropped));
+   imageMisses.fill(0);imageSamplesDropped=imageJournalLost=0;
    imageUploads=imageTiles=imageUnknown=imageCopies=imageGpuWrites=0;
   }
   return out;

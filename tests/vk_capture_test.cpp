@@ -110,6 +110,59 @@ int main(){
   assert(track.takeImageSamples().empty());
  }
  // Staging copy: the source bytes read when the copy is recorded; one region beyond the source is not read.
+ // A scene load can record thousands of image uploads in one CB. It must
+ // neither exhaust the buffer journal nor erase unrelated submitted images.
+ {
+  Tracker tr;tr.inspectResources=true;tr.hotReload=true;
+  std::array<uint8_t,128> bytes{};bytes[64]=7;
+  const auto a=crc32c(0,bytes.data(),64),b=crc32c(0,bytes.data()+64,64);
+  tr.created(1,128,1);tr.bound(1,2,0);tr.mapped(2,0,128,bytes.data());
+  const ImageCopy first{0,0,0,0,4,4,true},last{64,0,0,0,4,4,true};
+  const uint64_t set=4;
+  tr.pipelineCreated(5,6,{});tr.descriptorLayout(7,{},{{0,1}});tr.descriptorAllocated(set,8,7);
+  const auto read=[&](uintptr_t cb,uint64_t image){
+   tr.imageView(20,image,0,0);tr.descriptorWrite(set,0,0,{ResourceKind::Texture,20});
+   tr.bindPipeline(cb,false,5);tr.bindDescriptors(cb,false,6,0,&set,1,nullptr,0);
+   return tr.boundResource(cb,{ResourceKind::Texture,0,0});
+  };
+  const auto create=[&](uint64_t image){tr.imageCreated(image,4,4,1,1,1,1,4,37);};
+  create(21);tr.copiedImage(0,1,21,first);
+  for(unsigned i=0;i<4096;++i){create(100+i);tr.copiedImage(11,1,100+i,first);}
+  assert(read(11,4195)==a&&!read(12,4195));
+  for(unsigned i=0;i<30000;++i)tr.copiedImage(11,1,3000,i%2?last:first);
+  tr.executeCommands(12,11);tr.beginCommands(11);
+  assert(read(12,100)==a&&read(12,3000)==b&&!read(13,3000));
+  tr.submitted(12);
+  assert(read(13,100)==a&&read(13,3000)==b&&read(13,4195)==a&&read(13,21)==a);
+  const auto summary=tr.takeImageSamples();
+  assert(!summary.empty()&&summary.front().find("unreadable=0")!=std::string::npos&&
+         summary.front().find("image_journal_lost=0")!=std::string::npos);
+  // Compaction of the original must not change an earlier image copy.
+  tr.copiedImage(14,1,100,last);
+  tr.copiedTexture(14,100,101,first,first);
+  tr.copiedImage(14,1,100,first);
+  tr.submitted(14);assert(read(13,100)==a&&read(13,101)==b);
+  tr.imageDestroyed(101);create(101);tr.submitted(14);assert(!read(13,101));
+  // Even a buffer overflow must invalidate the dependent upload without
+  // losing a previously confirmed independent texture.
+  tr.created(9,4,3);
+  for(unsigned i=0;i<2200;++i)tr.updated(15,9,0,4,bytes.data());
+  tr.copiedImage(15,1,100,last);tr.submitted(15);
+  assert(!read(13,100)&&read(13,21)==a);
+  // Force the separate image budget to overflow. Never retain a stale
+  // destination digest or publish an unsubmitted change to the queue.
+  tr.takeImageSamples();
+  for(unsigned i=0;i<33000;++i){create(5000+i);tr.copiedImage(16,1,5000+i,first);}
+  tr.copiedImage(16,1,3000,first);
+  assert(read(13,3000)==b&&!read(16,3000));
+  tr.executeCommands(17,16);tr.submitted(17);
+  assert(!read(13,3000)&&read(13,21)==a&&read(13,5000)==a);
+  const auto overflow=tr.takeImageSamples();
+  assert(!overflow.empty()&&overflow.front().find("image_journal_lost=0")==std::string::npos);
+  tr.beginCommands(17);tr.copiedImage(17,1,3000,first);tr.submitted(17);
+  assert(read(13,3000)==a);
+  std::cout<<"Vulkan image journal: PASS (4096 destinations, 30000 overwrites, secondary, copy, overflow and recovery)\n";
+ }
  Tracker t;uint8_t staging[32]={};std::memcpy(staging+8,idx,sizeof idx);
  t.created(1,12,0x40);t.created(2,32,0x1);t.bound(2,9,0);t.mapped(9,0,32,staging);
  Copy c[2]={{8,0,12},{24,0,12}};t.copied(2,1,c,2);auto blobs=t.take();auto st=t.stats();
