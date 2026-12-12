@@ -2351,10 +2351,11 @@ $ticks = $\Shared\ticks
 }
 // Solve the 32 linear CRC32C equations for a suffix. Synthetic, never
 // interpreted as actual game geometry. Only the hash is a test input.
-static std::array<uint16_t,9> observerFixture(uint32_t target){
- std::array<uint16_t,9> words{};
+template<size_t N=9>static std::array<uint16_t,N> observerFixture(uint32_t target){
+ static_assert(N>=2);
+ std::array<uint16_t,N> words{};
  const auto digest=[&](uint32_t x){
-  std::memcpy(words.data()+7,&x,sizeof x);
+  std::memcpy(words.data()+N-2,&x,sizeof x);
   return ms::vkcap::crc32c(0,words.data(),sizeof words);
  };
  uint32_t basis[32]{},bits[32]{},base=digest(0);
@@ -2477,6 +2478,30 @@ static void publicResourcesTrial(){
  tracker.descriptorWrite(set,0,0,{ResourceKind::Texture,0});
  submittedCommand(queue,command);
  assert(engine->global("$mapped","Shared")->value==3);
+#ifdef VK_EXT_host_image_copy
+ // Only successful host writes with a defined linear layout are hashable.
+ tracker.beginCommands(id);
+ tracker.bindPipeline(id,false,9819);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Texture,9818});
+ tracker.bindDescriptors(id,false,9820,0,&set,1,nullptr,0);
+ const ResourceSlot slot{ResourceKind::Texture,0,0,0};
+ VkMemoryToImageCopyEXT row{};
+ row.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+ row.imageExtent={2,2,1};row.pHostPointer=data.data();
+ VkCopyMemoryToImageInfoEXT upload{};
+ upload.dstImage=fake<VkImage>(9817);upload.regionCount=1;upload.pRegions=&row;
+ auto success=[](auto,auto){return VK_SUCCESS;};
+ hostImageUpload(device,&upload,success);assert(tracker.boundResource(id,slot)==raw);
+ row.pHostPointer=data.data()+16;
+ hostImageUpload(device,&upload,[](auto,auto){return VK_ERROR_DEVICE_LOST;});
+ assert(tracker.boundResource(id,slot)==raw);
+ upload.flags=1;hostImageUpload(device,&upload,success);assert(!tracker.boundResource(id,slot));
+ upload.flags=0;hostImageUpload(device,&upload,success);assert(tracker.boundResource(id,slot)==android);
+ VkImageBlit2 blit{};blit.dstSubresource=row.imageSubresource;
+ VkBlitImageInfo2 info{};info.dstImage=upload.dstImage;info.regionCount=1;info.pRegions=&blit;
+ resourceTransformedImage(command,&info,[](auto,auto){});
+ assert(!tracker.boundResource(id,slot));
+#endif
  gpuCmdDraw=oldDraw;
  tintState().queues.erase(queue);
  tracker.beginCommands(id);tracker.unmapped(9814);
@@ -2617,6 +2642,7 @@ static void publicRegionTrial(){
  const std::vector<std::string> flags={"domain","mondstadt","liyue","dragonspine","inazuma","enkanomiya","chasm",
   "sumeru_forest","sumeru_desert","fontaine","teapot","chenyu","natlan","natlan_resort","nodkrai","temple_of_space","frost_moon","snezhnaya"};
  std::array<unsigned,18> covered{};
+ std::map<uint32_t,int> expectedByHash;
  auto input=[&](uint32_t target){
   tracker.beginCommands(id);tintBegin(command);
   const auto data=observerFixture(target);
@@ -2652,21 +2678,31 @@ static void publicRegionTrial(){
   auto current=dev.publicLogic->globals.at(key).value;
   assert(current>=0&&current<flags.size()&&current==std::floor(current));
   assert(dev.publicLogic->global("$"+flags.at(size_t(current)),"global\\region")->value==1);
-  ++covered[size_t(current)];
+  ++covered[size_t(current)];expectedByHash[hash]=int(current);
   tracker.destroyed(9874);
  }
  assert((covered==std::array<unsigned,18>{2,9,15,6,12,1,3,11,7,15,2,6,10,2,7,5,3,7}));
  // Exercise the shipped guards across consecutive frames, without resetting
  // globals. Synthetic Texture2D payloads prove routing, not asset identity.
  const auto rawDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){});
- const auto teleport=[&](uint32_t hash,int expected){
+ const auto teleport=[&](uint32_t hash,int expected,const std::string& asset="",bool wrongFormat=false){
   tracker.beginCommands(id);tintBegin(command);
-  const auto data=observerFixture(hash);
-  tracker.created(9891,sizeof data,1);tracker.bound(9891,9892,0);
-  tracker.mapped(9892,0,sizeof data,data.data());
-  tracker.imageCreated(9893,3,3,1,1,1,1,2,VK_FORMAT_R8G8_UNORM);
+  ms::Bytes data;
+  auto synthetic=[&](const auto& words){
+   data.resize(sizeof words);std::memcpy(data.data(),words.data(),data.size());
+  };
+  const auto root=std::getenv("GIBOX_TEST_TEXTURES");
+  if(asset.empty())synthetic(observerFixture(hash));
+  else if(root)data=ms::read(std::string(root)+"/"+asset+".raw");
+  else synthetic(observerFixture<14792>(hash));
+  assert(data.size()==(asset.empty()?18:29584)&&ms::vkcap::crc32c(0,data.data(),data.size())==hash);
+  tracker.created(9891,data.size(),1);tracker.bound(9891,9892,0);
+  tracker.mapped(9892,0,data.size(),data.data());
+  if(asset.empty())tracker.imageCreated(9893,3,3,1,1,1,1,2,VK_FORMAT_R8G8_UNORM);
+  else tracker.imageCreated(9893,256,256,1,1,6,6,16,wrongFormat?VK_FORMAT_ASTC_6x6_SRGB_BLOCK:VK_FORMAT_ASTC_6x6_UNORM_BLOCK,2,1,1,7);
   tracker.imageView(9894,9893,0,0);
-  tracker.copiedImage(id,9891,9893,{0,0,0,0,3,3,true});
+  const unsigned size=asset.empty()?3:256;
+  tracker.copiedImage(id,9891,9893,{0,0,0,0,size,size,true});
   tracker.pipelineCreated(9895,9896,{});tracker.bindPipeline(id,false,9895);
   tracker.descriptorLayout(9897,{},{{0,1}});
   const uint64_t set=9898;
@@ -2692,6 +2728,26 @@ static void publicRegionTrial(){
  teleport(0x4869caec,5);scene(0xe8f1a750,5);
  teleport(0x8686954c,13);scene(0xebee15d0,13);
  scene(0x25a134c6,0);
+ const auto manifest=ms::JsonParser(ms::text(std::string(pack)+"/texture.json")).parse();
+ if(manifest.at("gpuTextureAliases").type!=ms::Json::Null){
+  std::set<int> verified;
+  for(const auto& entry:ms::jarr(manifest,"gpuTextureAliases",1,4096)){
+   const auto raw=ms::vkcap::drawHash(ms::jstr(entry,"android",8)).value();
+   const auto pc=program->textureAliases.at(raw).pc;
+   if(!expectedByHash.count(pc))continue;
+   const auto expected=expectedByHash.at(pc);
+   const auto asset=ms::jstr(entry,"asset",256);
+   dev.publicLogic->start({{key,-1}});
+   scene(raw,-1); // same CRC on an index buffer is not a texture
+   teleport(raw,-1,asset,true);
+   teleport(raw,expected,asset);
+   if(expected==5)scene(0xe8f1a750,5);
+   if(expected==13)scene(0xebee15d0,13);
+   verified.insert(expected);
+  }
+  assert(verified.size()==18);
+  std::cout<<"Region texture aliases: 18 PASS ("<<(std::getenv("GIBOX_TEST_TEXTURES")?"asset":"synthetic")<<" uploads)\n";
+ }
  gpuCmdDraw=rawDraw;
  // Re-submit a secondary through a primary, then recycle the same IB
  // handle. Neither the stale generation nor a disabled session can replay.

@@ -118,8 +118,18 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(BeginCommandBuffer) X(EndCommandBuffer) \
  X(CmdCopyBufferToImage) X(CmdPipelineBarrier) X(CreateFence) X(GetFenceStatus) X(ResetFences) X(WaitForFences) X(DestroyFence) X(DeviceWaitIdle)
 #define SKIN_HOOKS(X) X(CreateComputePipelines) X(CmdDispatch) X(CmdBindVertexBuffers)
-#define RESOURCE_HOOKS(X) X(CreateImage) X(CmdCopyBufferToImage) X(CmdCopyBufferToImage2) X(CmdCopyBufferToImage2KHR) X(CmdDraw) \
- X(CmdCopyImage) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdResolveImage) X(CmdClearColorImage)
+#ifdef VK_EXT_host_image_copy
+#define HOST_IMAGE_EXT(X) X(CopyMemoryToImageEXT) X(CopyImageToImageEXT)
+#else
+#define HOST_IMAGE_EXT(X)
+#endif
+#ifdef VK_VERSION_1_4
+#define HOST_IMAGE_CORE(X) X(CopyMemoryToImage) X(CopyImageToImage)
+#else
+#define HOST_IMAGE_CORE(X)
+#endif
+#define RESOURCE_HOOKS(X) HOST_IMAGE_EXT(X) HOST_IMAGE_CORE(X) X(CreateImage) X(CmdCopyBufferToImage) X(CmdCopyBufferToImage2) X(CmdCopyBufferToImage2KHR) X(CmdDraw) \
+ X(CmdCopyImage) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdBlitImage2) X(CmdBlitImage2KHR) X(CmdResolveImage) X(CmdResolveImage2) X(CmdResolveImage2KHR) X(CmdClearColorImage)
 #define RESOURCE_BUFFER_HOOKS(X) X(CmdUpdateBuffer) X(CmdFillBuffer) X(CmdCopyBuffer2) X(CmdCopyBuffer2KHR) \
  X(CmdCopyImageToBuffer) X(CmdCopyImageToBuffer2) X(CmdCopyImageToBuffer2KHR) X(CmdCopyQueryPoolResults) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR) \
@@ -354,6 +364,8 @@ template<class R>void resourceCopyImages(VkCommandBuffer c,VkImage s,VkImage d,u
    return ms::vkcap::ImageCopy{0,0,sub.mipLevel,sub.baseArrayLayer+layer,r.extent.width,r.extent.height,
                              sub.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&!offset.x&&!offset.y&&!offset.z&&r.extent.depth==1};
   };
+  if(r.dstSubresource.layerCount>256)T().imageChanged(gpuHandle(c),gpuHandle(d),r.dstSubresource.mipLevel,1,
+                                                     r.dstSubresource.baseArrayLayer+256,r.dstSubresource.layerCount-256);
   for(unsigned layer=0;layer<std::min(r.dstSubresource.layerCount,256u);layer++){
    auto from=copy(r.srcSubresource,r.srcOffset,layer);from.whole=from.whole&&layer<r.srcSubresource.layerCount;
    T().copiedTexture(gpuHandle(c),gpuHandle(s),gpuHandle(d),from,copy(r.dstSubresource,r.dstOffset,layer));
@@ -371,6 +383,48 @@ void resourceOnCmdCopyImage2KHR(VkCommandBuffer c,const VkCopyImageInfo2* p){
  if(p){resourceCopyImages(c,p->srcImage,p->dstImage,p->regionCount,p->pRegions);}
  gpuCmdCopyImage2KHR.load()(c,p);
 }
+// Successful host copies are immediately visible. MEMCPY layouts are
+// implementation-specific, so never hash their opaque bytes as linear rows.
+template<class Info,class Fn> ::VkResult hostImageUpload(VkDevice d,const Info* p,Fn fn){
+ const auto result=fn(d,p);
+ if(result!=VK_SUCCESS||!p||!p->pRegions||!T().gpuEnabled())return result;
+ for(unsigned i=0;i<p->regionCount;i++){
+  const auto& r=p->pRegions[i];const auto& sub=r.imageSubresource;
+  const auto image=gpuHandle(p->dstImage);
+  if(p->flags||!r.pHostPointer||sub.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||r.imageOffset.x<0||r.imageOffset.y<0||
+     r.imageOffset.z||r.imageExtent.depth!=1||sub.layerCount>256){
+   T().imageChanged(0,image,sub.mipLevel,1,sub.baseArrayLayer,sub.layerCount);continue;
+  }
+  for(unsigned layer=0;layer<sub.layerCount;layer++)T().copiedImage(0,0,image,
+   {0,r.memoryRowLength,sub.mipLevel,sub.baseArrayLayer+layer,r.imageExtent.width,r.imageExtent.height,false,
+    unsigned(r.imageOffset.x),unsigned(r.imageOffset.y),r.memoryImageHeight,layer,true},r.pHostPointer);
+ }
+ return result;
+}
+template<class Info,class Fn> ::VkResult hostImageCopy(VkDevice d,const Info* p,Fn fn){
+ const auto result=fn(d,p);
+ if(result==VK_SUCCESS&&p&&p->pRegions){
+  if(p->flags)resourceImageWrites({},p->dstImage,p->regionCount,p->pRegions);
+  else resourceCopyImages({},p->srcImage,p->dstImage,p->regionCount,p->pRegions);
+ }
+ return result;
+}
+#ifdef VK_EXT_host_image_copy
+::VkResult resourceOnCopyMemoryToImageEXT(VkDevice d,const VkCopyMemoryToImageInfoEXT* p){return hostImageUpload(d,p,gpuCopyMemoryToImageEXT.load());}
+::VkResult resourceOnCopyImageToImageEXT(VkDevice d,const VkCopyImageToImageInfoEXT* p){return hostImageCopy(d,p,gpuCopyImageToImageEXT.load());}
+#endif
+#ifdef VK_VERSION_1_4
+::VkResult resourceOnCopyMemoryToImage(VkDevice d,const VkCopyMemoryToImageInfo* p){return hostImageUpload(d,p,gpuCopyMemoryToImage.load());}
+::VkResult resourceOnCopyImageToImage(VkDevice d,const VkCopyImageToImageInfo* p){return hostImageCopy(d,p,gpuCopyImageToImage.load());}
+#endif
+template<class Info,class Fn>void resourceTransformedImage(VkCommandBuffer c,const Info* p,Fn fn){
+ if(p)resourceImageWrites(c,p->dstImage,p->regionCount,p->pRegions);
+ fn(c,p);
+}
+void resourceOnCmdBlitImage2(VkCommandBuffer c,const VkBlitImageInfo2* p){resourceTransformedImage(c,p,gpuCmdBlitImage2.load());}
+void resourceOnCmdBlitImage2KHR(VkCommandBuffer c,const VkBlitImageInfo2* p){resourceTransformedImage(c,p,gpuCmdBlitImage2KHR.load());}
+void resourceOnCmdResolveImage2(VkCommandBuffer c,const VkResolveImageInfo2* p){resourceTransformedImage(c,p,gpuCmdResolveImage2.load());}
+void resourceOnCmdResolveImage2KHR(VkCommandBuffer c,const VkResolveImageInfo2* p){resourceTransformedImage(c,p,gpuCmdResolveImage2KHR.load());}
 void resourceOnCmdBlitImage(VkCommandBuffer c,VkImage s,VkImageLayout sl,VkImage d,VkImageLayout dl,uint32_t n,const VkImageBlit* p,VkFilter filter){
  resourceImageWrites(c,d,n,p);gpuCmdBlitImage.load()(c,s,sl,d,dl,n,p,filter);
 }
@@ -885,6 +939,7 @@ struct PublicIni {
  // A bare TextureOverride hash is not a declaration of a resource type.
  // A slot restriction is present only for an explicit Android selector.
  std::unordered_map<uint32_t,std::vector<Observer>> indexObservers,resourceObservers;
+ ms::vkcap::TextureAliases textureAliases;
  std::map<std::string,int> priorities;
  std::set<std::string> filterSections;
  bool observesResources()const{return !indexObservers.empty()||!resourceObservers.empty();}
@@ -6177,7 +6232,7 @@ struct PublicPass {
     }
     if(!library.resourceObservers.empty()){
      std::vector<ms::vkcap::ResourceMatch> hits;
-     T().boundObservationResources(gpuHandle(command),library.resourceObservers,hits);
+     T().boundObservationResources(gpuHandle(command),library.resourceObservers,hits,&library.textureAliases);
      for(const auto& hit:hits)collect(library.resourceObservers,hit,draw.first);
     }
     if(resourceCall){
@@ -14151,6 +14206,20 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   if(route.commands)registered();
   program->observers[stage][shader->hash].push_back(std::move(route));
  }
+ // Only the bundled manifest supplies verified cross-platform identities.
+ // A malformed alias set must not disable the original shared library.
+ const auto& manifest=libraries.front().manifest;
+ if(manifest.at("gpuTextureAliases").type!=Json::Null)try{
+  vkcap::TextureAliases verified;
+  for(const auto& entry:jarr(manifest,"gpuTextureAliases",0,4096)){
+   const auto android=vkcap::drawHash(jstr(entry,"android",8)),pc=vkcap::drawHash(jstr(entry,"pc",8));
+   require(android&&pc&&android!=pc,"纹理映射哈希无效");
+   const vkcap::TextureAlias shape{*pc,uint32_t(juint(entry,"format",1,INT32_MAX)),
+    uint32_t(juint(entry,"width",1,65536)),uint32_t(juint(entry,"height",1,65536)),uint32_t(juint(entry,"mips",1,32))};
+   require(verified.emplace(*android,shape).second,"纹理映射存在歧义");
+  }
+  program->textureAliases=std::move(verified);
+ }catch(const std::exception& ex){T().noteTextureEvent("vulkan-public-observation",ex.what());}
  try{T().rememberLogic(program->persistFile,{"",ms::readLogicPersist(program->persistFile,"")},false);}catch(const std::exception&){}
  cachedKey=key;cached=program;
  return cached;
@@ -15901,6 +15970,8 @@ bool install(std::string& detail){
 #undef UPLOAD_HOOKS
 #undef SKIN_HOOKS
 #undef RESOURCE_HOOKS
+#undef HOST_IMAGE_EXT
+#undef HOST_IMAGE_CORE
 #undef RESOURCE_BUFFER_HOOKS
 #undef SKIN_HOST_ACCESS
 #undef SKIN_EVENT_WAITS

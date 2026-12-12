@@ -108,6 +108,34 @@ int main(){
   const auto burst=track.takeImageSamples();
   assert(burst.size()==17&&burst.front().find("samples_dropped=8")!=std::string::npos);
   assert(track.takeImageSamples().empty());
+  // Unknown snapshots must not acquire another CB's unsubmitted contents.
+  track.imageCreated(20,4,4,1,1,1,1,4,37,2,1,1,7);
+  track.imageView(21,20,0,0);track.descriptorWrite(8,0,1,{ResourceKind::Texture,21});
+  const auto status=[&](const char* reason){
+   track.boundObservationResources(10,index,hits);
+   auto samples=track.takeImageSamples();
+   assert(std::any_of(samples.begin(),samples.end(),[&](const auto& row){
+    return row.find(std::string("status=")+reason)!=std::string::npos;
+   }));
+  };
+  const ImageCopy full{0,0,0,0,4,4,true};
+  track.copiedImage(14,1,20,full);
+  status("recorded_other_cb");assert(!track.boundResource(10,tex));
+  track.submitted(14);status("raw_only");
+  track.imageChanged(10,20,0,1,0,1);status("gpu_write");
+  track.copiedImage(10,1,20,left);status("incomplete_tiles");
+  track.copiedTexture(10,999,20,full,full);status("unknown_image_copy");
+  track.copiedImage(10,999,20,full);status("no_source");
+  track.imageDestroyed(20);track.imageCreated(20,4,4,1,1,1,1,4,37,2,1,1,7);
+  track.boundObservationResources(10,index,hits);assert(hits.empty());
+  assert(track.takeImageSamples().front().find("stale_image=1")!=std::string::npos);
+  track.imageView(21,20,0,0,false);track.descriptorWrite(8,0,1,{ResourceKind::Texture,21});
+  status("unsupported_view");
+  track.imageView(21,20,0,0);track.descriptorWrite(8,0,1,{ResourceKind::Texture,21});
+  status("no_tracked_upload");
+  track.imageCreated(22,4,4,1,1,0,0,0,37,2,1,1,12);
+  track.imageView(23,22,0,0);track.descriptorWrite(8,0,1,{ResourceKind::Texture,23});
+  status("writable_usage");
  }
  // Staging copy: the source bytes read when the copy is recorded; one region beyond the source is not read.
  // A scene load can record thousands of image uploads in one CB. It must

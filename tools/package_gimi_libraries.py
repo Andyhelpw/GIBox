@@ -15,6 +15,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1] / "third_party/gimi-libraries"
 TEXT_BACKEND = Path(__file__).resolve().parent / "shaders/gimi_text.hlsl"
+TEXTURE_ALIASES = Path(__file__).resolve().with_name("public_texture_aliases.json")
 TEXT_RENDER = "customshader\\gimiv8\\rendertext"
 
 
@@ -24,6 +25,25 @@ def digest(data):
 
 def document(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def public_texture_aliases():
+    # Content-addressed metadata only. Keep upstream INIs byte-for-byte intact.
+    entries = json.loads(TEXTURE_ALIASES.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or len(entries) > 4096:
+        raise ValueError("Invalid public texture aliases")
+    seen = set()
+    for item in entries:
+        for field, digits in (("android", 8), ("pc", 8), ("sha256", 64)):
+            if not re.fullmatch(r"[0-9a-f]+", item[field]) or len(item[field]) != digits:
+                raise ValueError(f"Invalid texture alias {field}")
+        for field, limit in (("width", 65536), ("height", 65536), ("mips", 32), ("format", 0x7fffffff)):
+            if type(item[field]) is not int or not 0 < item[field] <= limit:
+                raise ValueError(f"Invalid texture alias {field}")
+        if item["android"] in seen or item["android"] == item["pc"] or not item["asset"]:
+            raise ValueError(f"Ambiguous or redundant texture alias {item['android']}")
+        seen.add(item["android"])
+    return entries
 
 
 def tool(variable, *names):
@@ -279,6 +299,8 @@ def package(output):
 
         # The game loads the same component format it uses for the external Libraries directory.
         identity = hashlib.sha256(b"gibox-public-components-v2\0")
+        aliases = public_texture_aliases()
+        identity.update(json.dumps(aliases, sort_keys=True, separators=(",", ":")).encode())
         for entry in sorted(path for path in pack.rglob("*") if path.is_file()):
             identity.update(entry.relative_to(pack).as_posix().encode() + b"\0")
             identity.update(bytes.fromhex(digest(entry.read_bytes())))
@@ -291,6 +313,7 @@ def package(output):
             "gpuComponent": 2, "gpuIncludes": includes, "gpuShaderVersion": 1, "gpuShaders": modules,
             "gpuShaderSources": shader_sources,
             "giboxCpuText": 1,
+            "gpuTextureAliases": aliases,
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],
         })

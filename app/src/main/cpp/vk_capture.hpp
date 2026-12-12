@@ -167,6 +167,8 @@ struct ResourceSlot {
  bool operator<(const ResourceSlot& other)const{return std::tie(kind,set,binding,element)<std::tie(other.kind,other.set,other.binding,other.element);}
 };
 struct ResourceMatch {ResourceSlot slot;uint32_t hash;std::optional<uint32_t> raw{};};
+struct TextureAlias {uint32_t pc,format,width,height,mips;};
+using TextureAliases=std::unordered_map<uint32_t,TextureAlias>;
 struct ObservationIdentity {
  ResourceMatch resource;
  uint64_t handle=0,generation=0,offset=0,view=0,viewGeneration=0,set=0,setGeneration=0,upload=0;
@@ -461,9 +463,14 @@ private:
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Tile {uint32_t start,length,crc;};
+ enum UploadMiss : uint8_t {
+  Unsupported,NoSource,InvalidRange,JournalFull,PriorWrite,NoHost,TileLimit,
+  GpuWrite,CopyUnknown,Partial,NoUpload,InOtherCommand,MissCount
+ };
  struct ImageDigest {
   std::optional<uint32_t> full{},legacy{};
   std::vector<Tile> tiles{};
+  UploadMiss cause=NoUpload;
   void append(const std::vector<Tile>& fragment,uint32_t total,uint32_t prefix){
    if(full||tiles.size()+fragment.size()>8192){*this={};}
    if(fragment.size()>8192)return;
@@ -492,6 +499,7 @@ private:
   unsigned dimensions=2,depth=1,samples=0,usage=0,dxgi=0;
   std::optional<uint32_t> pcData{},pcLegacy{};
   std::array<uint32_t,4> candidates{};
+  uintptr_t lastRecorder=0; // diagnostic hint only, never evidence of submission
   void cacheCandidates(const ImageDigest& digest){
    if(pcData==digest.full&&pcLegacy==digest.legacy)return;
    pcData=digest.full;pcLegacy=digest.legacy;
@@ -527,18 +535,23 @@ private:
   std::optional<uint32_t> legacy{};
   std::shared_ptr<const std::vector<Tile>> tiles{};
   uint32_t total=0,prefix=0;
+  UploadMiss cause=GpuWrite;
  };
  // Image copies carry their source digest at recording time. Independent
  // destinations therefore need only their final subresource writes, not
  // positions in the ordered buffer/skin journal.
  struct ImageOp {
-  unsigned mip,layer;
+  // A 32-bit Vulkan extent has at most 32 mip levels. Keep the diagnostic
+  // code alongside the level without reducing the image journal capacity.
+  uint16_t mip;
+  UploadMiss cause;
+  unsigned layer;
   std::optional<uint32_t> hash,legacy;
   std::shared_ptr<const std::vector<Tile>> tiles;
   uint32_t total,prefix;
   void apply(ImageDigest& d)const{
-   if(tiles)d.append(*tiles,total,prefix);
-   else d={hash,legacy};
+   if(tiles){d.append(*tiles,total,prefix);d.cause=Partial;}
+   else d={hash,legacy,{},cause};
   }
  };
  struct ImageJournal {
@@ -617,18 +630,34 @@ private:
  std::array<uint64_t,2> resourcePasses{};
  std::array<std::set<std::tuple<bool,ResourceSlot,uint32_t>>,size_t(ResourceKind::Total)> sampled;
  std::deque<std::string> imageSamples;
- std::unordered_map<uint64_t,std::optional<uint32_t>> sampledImageViews;
+ std::unordered_map<uint64_t,std::pair<std::optional<uint32_t>,UploadMiss>> sampledImageViews;
+ uint32_t staleViews=0,staleImages=0;
  std::array<unsigned,size_t(ResourceKind::Total)> windowSamples{};
  uint32_t imageUploads=0,imageTiles=0,imageUnknown=0,imageCopies=0,imageGpuWrites=0;
  uint32_t imageSamplesDropped=0,imageJournalLost=0;
- enum UploadMiss {Unsupported,NoSource,InvalidRange,JournalFull,PriorWrite,NoHost,TileLimit,MissCount};
  std::array<uint32_t,MissCount> imageMisses{};
  unsigned sampleLimit=48;
- void sampleImage(const ResourceSlot& slot,const View& view,const Image& image,const ImageDigest& digest){
+ void sampleImage(uintptr_t command,const ResourceSlot& slot,const View& view,const Image& image,const ImageDigest& digest){
   if(!inspectResources||!allForms)return;
-  if(auto prev=sampledImageViews.find(view.id);prev!=sampledImageViews.end()&&prev->second==digest.full)return;
+  static constexpr const char* causes[]={"unsupported","no_source","invalid_range","journal_full","prior_write",
+   "no_host","tile_limit","gpu_write","unknown_image_copy","incomplete_tiles","no_tracked_upload","recorded_other_cb"};
+  static_assert(std::size(causes)==MissCount);
+  auto cause=digest.cause;
+  if(!digest.full&&cause==NoUpload&&image.lastRecorder&&image.lastRecorder!=command){
+   // Verify the recording still exists. Do not read an unsubmitted CRC.
+   const auto last=pending.find(image.lastRecorder);
+   if(last!=pending.end()){
+    const auto at=last->second.images.find(view.image);
+    if(at!=last->second.images.end()&&at->second.generation==image.generation&&
+       std::any_of(at->second.ops.begin(),at->second.ops.end(),[&](const auto& op){
+        return op.mip==view.mip&&op.layer==view.layer;
+       }))cause=InOtherCommand;
+   }
+  }
+  const auto stamp=std::make_pair(digest.full,digest.full?NoUpload:cause);
+  if(auto prev=sampledImageViews.find(view.id);prev!=sampledImageViews.end()&&prev->second==stamp)return;
   if(sampledImageViews.size()>=1024)sampledImageViews.clear();
-  sampledImageViews[view.id]=digest.full;
+  sampledImageViews[view.id]=stamp;
   // Retain both the beginning and end of a busy interval (e.g. scene loads).
   if(imageSamples.size()>=16){imageSamples.erase(imageSamples.begin()+8);++imageSamplesDropped;}
   char crc[16]="unknown";
@@ -636,7 +665,8 @@ private:
   imageSamples.push_back(resourceSlotName(slot)+" image_gen="+std::to_string(image.generation)+" view_gen="+std::to_string(view.id)+
    " format="+std::to_string(image.format)+" usage="+std::to_string(image.usage)+" size="+std::to_string(image.width)+"x"+std::to_string(image.height)+
    " mips="+std::to_string(image.mips)+" mip="+std::to_string(view.mip)+" layer="+std::to_string(view.layer)+" crc="+crc+" status="+
-   (!view.texture2D?"unsupported_view":!image.blockBytes?"writable_or_unknown_format":!digest.full?"missing_or_partial_upload":
+   (!view.texture2D?"unsupported_view":image.dimensions!=2||image.depth!=1||image.samples>1?"unsupported_shape":
+    (image.usage&0x38u)?"writable_usage":!image.blockBytes?"unknown_format":!digest.full?causes[cause]:
     !image.dxgi?"raw_only":"tracked"));
  }
  std::map<uint32_t,Probe> probes; // keys set once before the loader hooks are installed
@@ -739,11 +769,12 @@ private:
     return dependency.kind==DependencyKind::Image&&dependency.handle==handle;
    }))invalidate(at->second,RenderPerf::DrawContent);
   }
+  if(inspectResources)dest->second.lastRecorder=command;
   if(pending[command].appendImage(handle,generation,op)&&inspectResources)++imageJournalLost;
  }
- static void applyImage(Image& image,const ImageOp& op){
+ void applyImage(Image& image,const ImageOp& op){
   const auto key=std::make_pair(op.mip,op.layer);
-  if(!op.tiles&&!op.hash)image.hashes.erase(key);
+  if(!op.tiles&&!op.hash&&!inspectResources)image.hashes.erase(key);
   else op.apply(image.hashes[key]);
  }
  void remember(const PendingWrite& w){
@@ -757,7 +788,7 @@ private:
  }
  void saveWrite(uintptr_t command,PendingWrite w){
   if(w.image){
-   const ImageOp op{w.mip,w.layer,w.hash,w.legacy,w.tiles,w.total,w.prefix};
+   const ImageOp op{uint16_t(w.mip),w.cause,w.layer,w.hash,w.legacy,w.tiles,w.total,w.prefix};
    recordImage(command,w.handle,w.generation,&op);return;
   }
   if(!w.serial)w.serial=++writeSerial;
@@ -858,14 +889,14 @@ private:
   if(auto cb=pending.find(command);cb!=pending.end()){
    auto found=cb->second.images.find(handle);
    if(found!=cb->second.images.end()&&found->second.generation==image.generation){
-    if(found->second.lost)return {};
+    if(found->second.lost)return {{},{},{},JournalFull};
     for(const auto& op:found->second.ops)if(op.mip==mip&&op.layer==layer){
      if(!changed&&op.tiles&&at!=image.hashes.end())digest=at->second;
      op.apply(digest);changed=true;
     }
    }
   }
-  if(!changed&&at!=image.hashes.end())return {at->second.full,at->second.legacy};
+  if(!changed&&at!=image.hashes.end())return {at->second.full,at->second.legacy,{},at->second.cause};
   return digest;
  }
  std::optional<uint32_t> textureResource(uintptr_t command,uint64_t handle,uint64_t generation){
@@ -1138,7 +1169,8 @@ public:
  // The caller holds registryMutex. Cache misses as well as hits against this
  // registry, without putting pointers to library objects into command state.
  template<class Index>
- void boundObservationResources(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits){
+ void boundObservationResources(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits,
+                                const TextureAliases* aliases=nullptr){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
   hits.clear();
@@ -1150,6 +1182,24 @@ public:
     for(const auto& resource:*resources){
      if((resource.slot.kind==ResourceKind::Vertex||resource.slot.kind==ResourceKind::Texture)&&index.count(resource.hash))
       state->observerHits.push_back(resource);
+     // Only a real sampled base subresource can supply an alias. Keep the
+     // original Android CRC for descriptor and content checks at submit.
+     if(!aliases||aliases->empty()||resource.raw||resource.slot.kind!=ResourceKind::Texture)continue;
+     const auto alias=aliases->find(resource.hash);
+     if(alias==aliases->end())continue;
+     const auto& shape=alias->second;
+     const auto ref=descriptorResource(state->graphics,resource.slot);
+     if(!ref)continue;
+     const auto view=views.find(ref->handle);
+     if(view==views.end()||view->second.id!=ref->generation)continue;
+     const auto& v=view->second;
+     if(v.mip||v.layer||!v.texture2D)continue;
+     const auto image=images.find(v.image);
+     if(image==images.end())continue;
+     const auto& img=image->second;
+     if(img.generation==v.generation&&img.dimensions==2&&img.depth==1&&img.layers==1&&img.samples==1&&
+        img.format==shape.format&&img.width==shape.width&&img.height==shape.height&&img.mips==shape.mips&&
+        index.count(shape.pc))state->observerHits.push_back({resource.slot,shape.pc,resource.hash});
     }
    }
    state->observerVersion=registryVersion;
@@ -1212,14 +1262,14 @@ private:
      if(view!=views.end()){
       depend(DependencyKind::Image,view->second.image,dependencyVersion(DependencyKind::Image,view->second.image));
      }
-     if(view==views.end()||view->second.id!=resource.generation)continue;
+     if(view==views.end()||view->second.id!=resource.generation){if(inspectResources)++staleViews;continue;}
      const auto& v=view->second;
      const auto image=images.find(v.image);
-     if(image==images.end()||image->second.generation!=v.generation)continue;
+     if(image==images.end()||image->second.generation!=v.generation){if(inspectResources)++staleImages;continue;}
      auto& img=image->second;
      const ResourceSlot slot{ResourceKind::Texture,i,key.first,key.second};
      const auto digest=v.texture2D&&img.blockBytes?imageHash(command,v.image,img,v.mip,v.layer):ImageDigest{};
-     if(inspectResources)sampleImage(slot,v,img,digest);
+     if(inspectResources)sampleImage(command,slot,v,img,digest);
      hash=digest.full;
      if(!hash)continue;
      // Array descriptors are valid observation targets, but never expose
@@ -2017,9 +2067,9 @@ public:
   }
   PendingWrite result{dst,image.generation,0,0,to.mip,to.layer,true,hash.full};
   if(inspectResources)++imageCopies;
-  result.legacy=hash.legacy;saveWrite(command,result);
+  result.legacy=hash.legacy;result.cause=CopyUnknown;saveWrite(command,result);
  }
- void copiedImage(uintptr_t command,uint64_t src,uint64_t dst,const ImageCopy& copy){
+ void copiedImage(uintptr_t command,uint64_t src,uint64_t dst,const ImageCopy& copy,const void* hostBytes=nullptr){
   if(!gpuEnabled())return;
   std::lock_guard<std::mutex> l(m);const auto target=images.find(dst);if(target==images.end())return;
   auto& image=target->second;if(copy.mip>=image.mips||copy.layer>=image.layers)return;
@@ -2027,15 +2077,15 @@ public:
   const unsigned w=std::max(1u,image.width>>copy.mip),h=std::max(1u,image.height>>copy.mip);
   const auto source=buffers.find(src);
   const auto bw=image.blockWidth,bh=image.blockHeight;
-  UploadMiss miss=!image.blockBytes?Unsupported:source==buffers.end()?NoSource:InvalidRange;
+  UploadMiss miss=!image.blockBytes?Unsupported:!hostBytes&&source==buffers.end()?NoSource:InvalidRange;
   if((copy.whole||copy.rectangle)&&copy.x<w&&copy.y<h&&copy.width&&copy.height&&
-     copy.width<=w-copy.x&&copy.height<=h-copy.y&&source!=buffers.end()&&image.blockBytes&&bw&&bh&&
+     copy.width<=w-copy.x&&copy.height<=h-copy.y&&(hostBytes||source!=buffers.end())&&image.blockBytes&&bw&&bh&&
      copy.x%bw==0&&copy.y%bh==0&&(!(copy.width%bw)||copy.width==w-copy.x)&&(!(copy.height%bh)||copy.height==h-copy.y)){
    const auto cols=[&](unsigned n){return (uint64_t(n)+bw-1)/bw*image.blockBytes;};
    const auto bytes=cols(copy.width),pitch=cols(copy.rowLength?copy.rowLength:copy.width);
    const auto rows=(uint64_t(copy.height)+bh-1)/bh,layerRows=(uint64_t(copy.layerStrideRows?copy.layerStrideRows:copy.height)+bh-1)/bh;
    const auto rowBytes=cols(w),total=rowBytes*((uint64_t(h)+bh-1)/bh);
-   const auto size=source->second.size;
+   const auto size=hostBytes?uint64_t(maxBlob):source->second.size;
    if(bytes<=pitch&&pitch<=maxBlob&&rows<=layerRows&&layerRows<=maxBlob&&total<=maxBlob&&copy.offset<=size&&
       copy.layerIndex<=(size-copy.offset)/(pitch*layerRows)){
     const auto offset=copy.offset+copy.layerIndex*pitch*layerRows;
@@ -2044,10 +2094,10 @@ public:
     result.total=uint32_t(total);result.prefix=uint32_t(std::min(total,uint64_t(w)*h));
     if(pendingOverflow.count(command))miss=JournalFull;
     else if(n<=maxBlob&&n<=size-offset){
-     const auto* prior=latestBufferWrite(command,src,[&](const auto& write){
+     const auto* prior=hostBytes?nullptr:latestBufferWrite(command,src,[&](const auto& write){
       return write.generation==source->second.generation&&overlaps(offset,n,write.offset,write.size);
      });
-     const auto* data=prior?nullptr:host(source->second,offset,n);
+     const auto* data=hostBytes?static_cast<const uint8_t*>(hostBytes)+offset:prior?nullptr:host(source->second,offset,n);
      if(prior&&prior->bytes&&offset>=prior->offset&&n<=prior->bytes->size()&&
         offset-prior->offset<=prior->bytes->size()-n)data=prior->bytes->data()+(offset-prior->offset);
      miss=data?TileLimit:prior?PriorWrite:NoHost;
@@ -2076,6 +2126,7 @@ public:
     }
    }
   }
+  result.cause=miss;
   if(inspectResources){++imageUploads;if(result.tiles)++imageTiles;else if(!result.hash){++imageUnknown;++imageMisses[miss];}}
   saveWrite(command,result);
  }
@@ -2182,13 +2233,15 @@ public:
  }
  std::deque<std::string> takeImageSamples(){
   std::lock_guard<std::mutex> l(m);std::deque<std::string> out;out.swap(imageSamples);
-  if(imageUploads||imageCopies||imageGpuWrites||imageSamplesDropped||imageJournalLost){
+  if(imageUploads||imageCopies||imageGpuWrites||imageSamplesDropped||imageJournalLost||staleViews||staleImages){
    out.push_front("uploads="+std::to_string(imageUploads)+" split="+std::to_string(imageTiles)+
     " unreadable="+std::to_string(imageUnknown)+" copies="+std::to_string(imageCopies)+" other_writes="+std::to_string(imageGpuWrites)+
     " unsupported="+std::to_string(imageMisses[Unsupported])+" no_source="+std::to_string(imageMisses[NoSource])+
     " invalid_range="+std::to_string(imageMisses[InvalidRange])+" journal_full="+std::to_string(imageMisses[JournalFull])+
     " prior_write="+std::to_string(imageMisses[PriorWrite])+" no_host="+std::to_string(imageMisses[NoHost])+
-    " tile_limit="+std::to_string(imageMisses[TileLimit])+" image_journal_lost="+std::to_string(imageJournalLost)+" samples_dropped="+std::to_string(imageSamplesDropped));
+    " tile_limit="+std::to_string(imageMisses[TileLimit])+" image_journal_lost="+std::to_string(imageJournalLost)+" samples_dropped="+std::to_string(imageSamplesDropped)+
+    " stale_view="+std::to_string(staleViews)+" stale_image="+std::to_string(staleImages));
+   staleViews=staleImages=0;
    imageMisses.fill(0);imageSamplesDropped=imageJournalLost=0;
    imageUploads=imageTiles=imageUnknown=imageCopies=imageGpuWrites=0;
   }
