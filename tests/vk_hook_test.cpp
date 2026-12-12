@@ -548,6 +548,51 @@ drawindexed = 3, 3, 0
  const auto& effect=planned.draws[0].shaderRegex;
  assert(effect&&effect.params[3]==1&&effect.textures[0].kind==migoto::Ref::None);
 }
+static void packedInputReferenceTrial(){
+ ms::LogicSpec spec;
+ spec.files={{"","",R"ini(
+[Constants]
+global $active = 0
+[TextureOverrideProbe]
+hash = 10101010
+match_priority = -1
+vb0 = ResourceUndefined
+$active = 1
+[ResourcePosition]
+[TextureOverridePosition]
+hash = 10101010
+match_priority = 1
+vb0 = ResourcePosition
+[TextureOverrideExternal]
+hash = 20202020
+vb0 = Resource\External\Undefined
+[TextureOverrideCopy]
+hash = 30303030
+vb0 = copy ResourceUndefined
+[ResourceIndices]
+[TextureOverrideDraw]
+hash = 40404040
+handling = skip
+ib = ResourceIndices
+drawindexed = 3,0,0
+)ini"}};
+ spec.resources={{"resourceposition","position-buffer"},{"resourceindices","index-buffer"}};
+ spec.parts["Part"]={{"ib","Part","ib"},{"position","input","vb0"}};
+ ms::LogicDriver driver(spec,{},ms::LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo inputs;inputs.live=true;inputs.checks={"vb0"};
+ inputs.bindings["vb0"]=migoto::Ref::game(0x10101010);
+ assert(driver.core().draw(inputs).unsupported);
+ auto related=driver.observe(inputs);
+ assert(related.unsupported.empty()&&driver.value("$active")==1);
+ driver.useRelated("input",related);
+ migoto::DrawInfo draw;draw.live=true;draw.checks={"ib"};draw.bindings["ib"]=migoto::Ref::game(0x40404040);
+ auto selected=driver.drawLive("Part",draw);
+ assert(selected.packed==1&&selected.signature.find("position=position-buffer;")!=std::string::npos);
+ for(auto hash:{0x20202020,0x30303030}){
+  inputs.bindings["vb0"]=migoto::Ref::game(hash);
+  assert(!driver.observe(inputs).unsupported.empty());
+ }
+}
 static void packedInstanceTrial(){
  ms::LogicSpec spec;
  spec.files.push_back({"","",R"ini(
@@ -3313,7 +3358,9 @@ endif
  logic->assignments={{{"$vision",0}}};
  logic->choices={{{"Body","original|kind=drawindexed;count=6;start=0;base=0;ib=modib;position=rest;blend=weights;|"
                           "kind=drawindexed;count=9;start=6;base=0;ib=modib;position=rest;blend=weights;|"}}};
- profile.logic=logic;profile.logicPasses={{&logic->passes.back(),{}}};
+ char bodyHash[9];std::snprintf(bodyHash,sizeof bodyHash,"%08x",ms::vkcap::paimonBodyHash);
+ profile.logic=logic;profile.logicPasses={ms::vkhook::findSkinLogicPass(*logic,{bodyHash,0,0})};
+ assert(profile.logicPasses.front().inputPass==&logic->passes.front());
  profile.persistFile="fixture/logic-persist/Beta.json";
  profile.variants.vars.push_back({"$mode",{0,1}});
  T().setSkinChoices({{"Beta",{{"$mode",0}}}},{{"Beta",{{"$mode",1}}}});
@@ -4226,6 +4273,19 @@ static void registryReloadTrial(){
  ms::vkcap::SkinHit hit;
  meshTracker.drawIndexed(7103,26226,1,0,0,0,&hit);
  assert(hit&&hit.profile==71&&meshTracker.profileDraws.size()==72);
+ // Two components of one bundle have the same IB and draw range.
+ meshTracker.skinMods[70]="Part71";
+ meshTracker.iniSkinRules[ms::vkcap::paimonBodyHash].push_back({70,0,0,26226});
+ meshTracker.setSkinReplacement(true,true,{"Part71"});
+ for(unsigned selected:{70u,71u,72u}){
+  auto frame=std::make_shared<ms::vkcap::SkinFrameSelection>();
+  frame->version=meshTracker.skinVersion;frame->excluded.resize(72);
+  frame->excluded[70]=selected!=70;frame->excluded[71]=selected!=71;
+  meshTracker.skinFrames=frame;
+  meshTracker.indexBound(7101,0,7104+selected,0);
+  hit={};meshTracker.drawIndexed(7104+selected,26226,1,0,0,0,&hit);
+  assert(selected==72?!hit:hit&&hit.profile==selected);
+ }
  const auto version=tracker.registryVersion;
  const auto unchanged=sharedImages.front().file;
  write(selected.back(),"second-version");
@@ -5103,6 +5163,39 @@ $choice = $choice + 1
  assert(&mixed.engine()==&early.driver.core());
  early.driver.present(1);
  assert(mixed.engine().privateGlobal("$choice",main)->value==2);
+ // Separate packages can register identical game hashes. Only the branch
+ // selected by the shared INI can feed a newly recorded command buffer.
+ const auto previousActive=std::atomic_load(&T().activeSkins);
+ const auto previousFrames=std::atomic_load(&T().skinFrames);
+ auto previousSkins=std::move(sharedSkins);
+ first->geometrySelector=LogicSpec::Selector{"$\\mods\\archive\\one.ini\\choice",2};
+ second->geometrySelector=LogicSpec::Selector{first->geometrySelector->variable,3};
+ sharedSkins={a,b};guardedSkins={0,1};
+ std::atomic_store(&T().activeSkins,std::make_shared<const Profiles>(Profiles{0,1}));
+ selectSkinFrames(nullptr);
+ const uintptr_t cb=0x8f230;
+ auto frames=T().recordingSkinFrames(cb);
+ assert(!frames->allows(0)&&!frames->allows(1));
+ T().beginCommands(cb);
+ selectSkinFrames(&device,true);
+ frames=T().recordingSkinFrames(cb);
+ assert(frames->allows(0)&&!frames->allows(1));
+ early.driver.present(2);
+ selectSkinFrames(&device,true);
+ assert(T().recordingSkinFrames(cb)==frames);
+ T().beginCommands(cb);
+ frames=T().recordingSkinFrames(cb);
+ assert(!frames->allows(0)&&frames->allows(1));
+ early.driver.present(3);
+ selectSkinFrames(&device,true);
+ T().beginCommands(cb);
+ frames=T().recordingSkinFrames(cb);
+ assert(!frames->allows(0)&&!frames->allows(1));
+ T().beginCommands(cb);
+ guardedSkins.clear();sharedSkins=std::move(previousSkins);
+ std::atomic_store(&T().activeSkins,previousActive);
+ std::atomic_store(&T().skinFrames,previousFrames);
+
 
  SharedSkin identified;
  identified.requireInputEvidence=true;
@@ -5159,6 +5252,7 @@ int main(){
  deferredReplayStateTrial();
  temporaryAttachmentFormatTrial();
  shaderViewportTrial();
+ packedInputReferenceTrial();
  packedInstanceTrial();
  packedComputeTrial();
  packedResourceRowsTrial();

@@ -128,7 +128,8 @@ public:
  void present(double seconds,bool preHandled=false){engine.frame(seconds,preHandled);stats.presents++;}
  void releasePublicReferences(){engine.releasePublicReferences();}
  // A related pass (for example skinning) can supply resource bindings for the indexed draw.
- RelatedDraw observe(const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
+ RelatedDraw observe(migoto::DrawInfo d,migoto::DrawUndo* undo=nullptr){
+  d.packedSkinInputs=true;
   auto r=engine.draw(d,undo);
   if(!r.customShaders.empty()||!r.shaderCalls.empty()||!r.clears.empty()||!r.copies.empty()||!r.outputs.empty()||r.unsupported){
    auto problems=std::move(r.unsupportedCommands);

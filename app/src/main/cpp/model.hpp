@@ -312,6 +312,8 @@ inline MaterialCalls materialCallsOf(const Json& j){
  return result;
 }
 struct LogicSpec {
+ struct Selector {std::string variable;int value;};
+ std::optional<Selector> geometrySelector{};
  MaterialCalls materialCalls;
  struct File {std::string ns,file,text;};
  struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;};
@@ -334,6 +336,12 @@ inline const std::vector<std::string>& logicFields(){static const std::vector<st
 inline bool logicSlot(const std::string& s){return !s.empty()&&s.size()<=16&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")==s.npos;}
 inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpec& animation,const Variants& variants){LogicSpec l;const auto& j=m.at("logic");if(j.type==Json::Null)return l;
  require(j.type==Json::Object,"logic：不是对象");
+ const auto& selector=j.at("geometrySelector");
+ if(selector.type!=Json::Null){
+  auto variable=jstr(selector,"variable",512);
+  require(variable.compare(0,2,"$\\")==0&&variable.size()>2&&!animation.present(),"logic：几何选择变量无效");
+  l.geometrySelector=LogicSpec::Selector{std::move(variable),jint(jfield(selector,"value"),"几何选择值")};
+ }
  if(j.at("signature").type==Json::Null){require(animation.present(),"logic：仅用于动画模型");l.unsupported="0.7.34 版的 logic 数据（资源仅按段名记录，没有绘制范围和隐藏部件）：请重新转换此 MOD";return l;}
  if(juint(j,"signature",2,3)==3)l.materialCalls=materialCallsOf(jfield(j,"materialCalls"));
  uint64_t total=0;std::set<std::string> files;l.mainNs=jstr(j,"main",512);
@@ -500,7 +508,7 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
  if(animationFrame<0){
   try{out->logic=logicOf(m,dir,animation,out->variants);}
   catch(const std::exception& e){
-   if(!allowIncompleteLogic)throw;
+   if(!allowIncompleteLogic||m.at("logic").at("geometrySelector").type!=Json::Null)throw;
    out->logic.driven=m.at("logic").at("driven").boolean;
    out->logic.unsupported=e.what();
   }

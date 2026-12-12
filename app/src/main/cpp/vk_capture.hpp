@@ -204,6 +204,9 @@ using Profiles=std::set<unsigned>;
 struct SkinFrameSelection {
  uint64_t version=0;
  std::vector<unsigned> profiles;
+ std::vector<uint8_t> excluded{};
+ uint64_t choiceRevision=0;
+ bool allows(unsigned profile)const{return profile>=excluded.size()||!excluded[profile];}
  unsigned resolve(unsigned profile)const{return profile<profiles.size()?profiles[profile]:profile;}
 };
 struct Registration {
@@ -2272,7 +2275,7 @@ public:
   bool frameRead=false;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
    if(!frameRead){pinned=pinSkinFrames(command,std::atomic_load(&skinFrames));frameRead=true;}
-   if(pinned){profile=pinned->resolve(profile);}
+   if(pinned){if(!pinned->allows(profile))return;profile=pinned->resolve(profile);}
    if(hit&&(hit.profile!=profile||hit.slot!=slot)){
     const bool previous=skinActive(hit.profile),next=skinActive(profile);
     if(previous&&!next)return;

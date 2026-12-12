@@ -203,6 +203,7 @@ struct DrawInfo {
  bool shaderRegex=false;
  bool shaderRegexOutline=false;
  bool packedMaterials=false;
+ bool packedSkinInputs=false;
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
@@ -1140,7 +1141,18 @@ struct CustomShaderRun:Command {
  ListSection* target=nullptr;
  void run(RunState& s)override;
 };
-struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
+struct Unported:Command {
+ Kind kind()const override{return Kind::Unported;}
+ std::string where,what;
+ bool missingLocalVertexRef=false;
+ void run(RunState& s)override{
+  s.e.note(Event::Unported,where,what);
+  // XXMI rejects an undeclared resource at parse time. In a related skin pass
+  // the final VB identities must still match the packed draw before any replay.
+  if(missingLocalVertexRef&&s.draw&&s.draw->packedSkinInputs)return;
+  if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}
+ }
+};
 struct TriggerPreset:Command {
  Kind kind()const override{return Kind::Preset;}
  FramePreset* preset=nullptr;
@@ -2307,6 +2319,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    auto missingResource=[&](const std::string& resource){
     if(!referenceOnly)return false;
     auto unsupported=std::make_shared<Unported>();unsupported->where=where;unsupported->what=line.raw;unsupported->line=line.raw;
+    unsupported->missingLocalVertexRef=startsWith(key,"vb")&&slotName(key)&&resource.find('\\')==resource.npos&&
+                                      (c->options==0||c->options==CopyReference);
     diag.add(Diagnostic::Notice,where,"找不到 INI 资源："+resource);
     target.commands.push_back(unsupported);return true;
    };

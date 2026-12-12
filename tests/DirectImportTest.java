@@ -166,6 +166,59 @@ public final class DirectImportTest {
                 require(Json.arr(logic.get("files"),"files",2,2).size()==2,"original INI scope was split");
             }
 
+            File malformed=new File(root,"Section boundary");
+            write(malformed,"mixed.ini","[TextureOverrideMesh]\nhash = 12121212\n[Broken\nhash = 32323232\n");
+            ModelConverter.Ini parsed=new ModelConverter.Ini(malformed,new File(malformed,"mixed.ini"));
+            require(parsed.section("TextureOverrideMesh").lines.equals(Collections.singletonList("hash = 12121212")),
+                "broken header changed the preceding hash");
+
+            // A controller owns an absolute selector shared by independent mesh files.
+            File switched=new File(root,"Switched models");
+            write(switched,"controller.ini","namespace = Menu\\Current\n[Constants]\nglobal persist $choice = -1\n"+
+                "[KeyChoose]\nkey = x\ntype = cycle\n$choice = 2,7\n");
+            for(int value:new int[]{2,7}){
+                String guard="if $\\Menu\\Current\\choice == "+value+"\n";
+                StringBuilder guarded=new StringBuilder();
+                boolean inside=false;
+                for(String line:GimiPatternsTest.ini("","","","").split("\n")){
+                    if(inside&&line.startsWith("[")){guarded.append("endif\n");inside=false;}
+                    guarded.append(line).append('\n');
+                    if(line.startsWith("hash = ")){guarded.append(guard);inside=true;}
+                }
+                String otherMesh=guarded.substring(guarded.indexOf("[TextureOverride"))
+                    .replace("Citlali","Accessory").replace("11111111","11111112").replace("22222222","22222223")
+                    .replace("33333333","33333334").replace("44444444","44444445");
+                File folder=GimiPatternsTest.mod(switched,"part"+value,guarded+"\n"+otherMesh);
+                for(File asset:folder.listFiles())if(!asset.getName().endsWith(".ini"))
+                    Files.copy(asset.toPath(),new File(folder,asset.getName().replace("Citlali","Accessory")).toPath());
+            }
+            File selectedOutput=Importer.convertAuto(switched,models,emptyBones,decoder,new StringBuilder(),false).model;
+            Set<Integer> enabled=new HashSet<>();
+            for(File child:ModelManifest.bundleParts(selectedOutput)){
+                Map<String,Object> manifestPart=Json.obj(Json.read(new File(child,"model.json"),4L<<20),"model");
+                Map<String,Object> logic=Json.obj(manifestPart.get("logic"),"logic");
+                Map<String,Object> selector=Json.obj(logic.get("geometrySelector"),"selector");
+                require("$\\menu\\current\\choice".equals(selector.get("variable")),"qualified reference truncated");
+                enabled.add(((Number)selector.get("value")).intValue());
+                Set<String> inputs=new HashSet<>();
+                for(Object rawPass:Json.arr(logic.get("passes"),"passes",1,32)){
+                    Map<String,Object> bindings=Json.obj(Json.obj(rawPass,"pass").get("bindings"),"bindings");
+                    if(!bindings.containsKey("ib"))inputs.add(bindings.get("vb0")+":"+bindings.get("vb1"));
+                }
+                require(inputs.equals(new HashSet<>(Arrays.asList("11111111:22222222","11111112:22222223"))),
+                    "mixed independent skin sources "+inputs);
+                require(Json.arr(logic.get("files"),"files",3,3).size()==3,"lost controller or sibling INI");
+            }
+            require(enabled.equals(new HashSet<>(Arrays.asList(2,7))),"wrong gated models "+enabled);
+            require(new ModelConverter.Expr("$\\Menu\\Current\\choice == 7",
+                Collections.singletonMap("$\\menu\\current\\choice",7)).eval()==1,"qualified expression");
+            try{
+                new ModelConverter.Expr("$\\missing\\choice",Collections.emptyMap()).eval();
+                throw new AssertionError("undefined reference silently accepted");
+            }catch(IllegalArgumentException expected){
+                require(expected.getMessage().contains("$\\missing\\choice"),expected.toString());
+            }
+
             File uiCollection=new File(root,"Texture and profile");
             write(uiCollection,"Texture.ini","[TextureOverrideDiffuse]\nhash = 1d1a05b8\nthis = ResourceDiffuse\n[ResourceDiffuse]\nfilename = Diffuse.png\n");
             write(uiCollection,"Profile.ini","[ShaderOverrideAvatar]\nhash = 683a3517523f9dee\nps-t0 = ResourceAvatar\n[ResourceAvatar]\nfilename = Avatar.png\n");
