@@ -115,6 +115,16 @@ void vulkanLog(const std::string& shared,const std::string& event,const std::str
   if(int(level)>=logThresholdOf(shared)){appendLog(shared,logLine("vulkan-control",level,event+' '+detail));}
  } catch(const std::exception&) {}
 }
+std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);return b;}
+// Loading screens continue to submit Vulkan work even while Runtime::tick is suspended.
+// Drain each bounded window exactly once, from the independent control loop when present.
+template<class Emit> void reportVulkanResources(vkcap::Tracker& capture,Emit emit){
+  for(const auto& sample:capture.takeImageSamples())emit("vulkan-image-resource",sample);
+  for(const auto& sample:capture.takeResourceSamples())
+   emit("vulkan-resource",std::string(sample.compute?"dispatch #":"draw #")+std::to_string(sample.pass)+" "+
+    vkcap::resourceSlotName(sample.identity.slot)+":"+hex8(sample.identity.hash)+
+    (sample.count?"，firstIndex "+std::to_string(sample.first)+"，indexCount "+std::to_string(sample.count):""));
+}
 void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,bool finishLogic){
  auto& capture=vkcap::tracker();
  std::unique_lock<std::shared_mutex> lock(capture.registryMutex);
@@ -218,7 +228,7 @@ struct VulkanControl::Impl {
  explicit Impl(std::string path):shared(std::move(path)){}
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
- uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,unverifiedSkin=0;
+ uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
   try {
@@ -255,6 +265,14 @@ struct VulkanControl::Impl {
     writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
+   if(capture.inspectResources&&now>=resourceAt){
+    resourceAt=now+1000;
+    std::string lines;
+    reportVulkanResources(capture,[&](const std::string& event,const std::string& detail){
+     lines+=logLine("vulkan-control",Level::Info,event+' '+detail);
+    });
+    if(!lines.empty()&&int(Level::Info)>=logThresholdOf(shared))appendLog(shared,lines);
+   }
    if(now>=perfAt){
     for(const auto& [event,detail]:capture.takeTextureEvents()){vulkanLog(shared,event,detail);}
     const auto blocked=capture.skinMisses[unsigned(vkcap::SkinMiss::InputEvidence)].load(std::memory_order_relaxed);
@@ -563,7 +581,6 @@ struct Runtime::Impl {
  // An upload whose hash a rule names, until it is tied to one mesh of the mod's character (or said why not).
  struct IbHit {uint64_t seq=0;uint32_t value=0,bytes=0,max16=0,max32=0;uint8_t variant=0;std::string via;bool done=false;};std::vector<IbHit> ibHits;
  std::vector<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
- static std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);return b;}
  std::string shaderCaptureDir;
  std::string evidenceLabel;
  size_t shaderCaptureCount=0;
@@ -663,11 +680,7 @@ struct Runtime::Impl {
  }
  uint64_t drawProbeReportAt=0;
  void drawProbeTick(vkcap::Tracker& capture,uint64_t now){
-  for(const auto& sample:capture.takeImageSamples())log("vulkan-image-resource",sample);
-  for(const auto& sample:capture.takeResourceSamples())
-   log("vulkan-resource",std::string(sample.compute?"dispatch #":"draw #")+std::to_string(sample.pass)+" "+
-    vkcap::resourceSlotName(sample.identity.slot)+":"+hex8(sample.identity.hash)+
-    (sample.count?"，firstIndex "+std::to_string(sample.first)+"，indexCount "+std::to_string(sample.count):""));
+  if(!externalVulkan)reportVulkanResources(capture,[&](const auto& event,const auto& message){log(event,message);});
   for(const auto& draw:capture.takeDraws()){
    log("vulkan-draw",hex8(draw.hash)+"：索引上传 #"+std::to_string(draw.upload)+"，缓冲 "+hex(draw.buffer)+"，上传偏移 "+std::to_string(draw.uploadOffset)+
     "，绑定偏移 "+std::to_string(draw.bindOffset)+"，firstIndex "+std::to_string(draw.first)+"，上传内起点 "+std::to_string(draw.relativeFirst)+

@@ -181,6 +181,21 @@ int main(){
   write(file,state(true,3));control.poll(2200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   assert(JsonParser(text(shared+"/vulkan-status.json")).parse().at("active").boolean);
+  // Loading screens can suspend Runtime ticks while the Vulkan queue keeps
+  // presenting. Only the independent control loop polls during this interval.
+  capture.inspectResources=true;
+  capture.imageCreated(400,4,4,1,1,1,1,4);
+  for(unsigned i=0;i<27;++i){
+   capture.copiedImage(0,401,400,{0,0,0,0,4,4,true});
+   control.poll(3000+i*1000);
+   assert(capture.takeImageSamples().empty());
+  }
+  const auto samples=text(shared+"/GIBox Log.txt");
+  size_t windows=0;
+  for(auto pos=samples.find("vulkan-image-resource uploads=1 ");pos!=std::string::npos;
+      pos=samples.find("vulkan-image-resource uploads=1 ",pos+1))++windows;
+  assert(windows==27&&samples.find("no_source=1")!=std::string::npos);
+  capture.imageDestroyed(400);capture.inspectResources=false;
   capture.setSkinReplacement(false,true,{});
   capture.setRenderReplacement(false,{},"original");
   capture.routesReady.store(true);capture.renderMods.clear();capture.skinMods.clear();

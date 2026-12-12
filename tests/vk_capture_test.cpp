@@ -91,6 +91,23 @@ int main(){
    const auto samples=track.takeResourceSamples();
    assert(!samples.empty()&&samples.size()<=48);
   }
+  track.takeImageSamples();
+  track.created(90,128,3);track.allocatedDedicatedBuffer(91,90);track.bound(90,91,0);
+  track.updated(10,90,0,data.size(),data.data());
+  track.copiedImage(10,90,12,{32,4,0,1,4,4,true});
+  assert(track.boundResource(10,tex)==crc32c(0,data.data()+32,64));
+  track.updated(10,90,40,4,data.data());
+  track.copiedImage(10,90,12,{32,4,0,1,4,4,true});
+  assert(!track.boundResource(10,tex));
+  const auto report=track.takeImageSamples();
+  assert(!report.empty()&&report.front().find("prior_write=1")!=std::string::npos);
+  for(unsigned i=0;i<24;i++){
+   track.imageView(100+i,12,0,1);track.descriptorWrite(8,0,1,{ResourceKind::Texture,100+i});
+   track.boundObservationResources(10,index,hits);
+  }
+  const auto burst=track.takeImageSamples();
+  assert(burst.size()==17&&burst.front().find("samples_dropped=8")!=std::string::npos);
+  assert(track.takeImageSamples().empty());
  }
  // Staging copy: the source bytes read when the copy is recorded; one region beyond the source is not read.
  Tracker t;uint8_t staging[32]={};std::memcpy(staging+8,idx,sizeof idx);

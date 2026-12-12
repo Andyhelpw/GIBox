@@ -577,17 +577,21 @@ private:
  std::unordered_map<uint64_t,std::optional<uint32_t>> sampledImageViews;
  std::array<unsigned,size_t(ResourceKind::Total)> windowSamples{};
  uint32_t imageUploads=0,imageTiles=0,imageUnknown=0,imageCopies=0,imageGpuWrites=0;
+ uint32_t imageSamplesDropped=0;
+ enum UploadMiss {Unsupported,NoSource,InvalidRange,JournalFull,PriorWrite,NoHost,TileLimit,MissCount};
+ std::array<uint32_t,MissCount> imageMisses{};
  unsigned sampleLimit=48;
  void sampleImage(const ResourceSlot& slot,const View& view,const Image& image,const ImageDigest& digest){
   if(!inspectResources||!allForms)return;
   if(auto prev=sampledImageViews.find(view.id);prev!=sampledImageViews.end()&&prev->second==digest.full)return;
   if(sampledImageViews.size()>=1024)sampledImageViews.clear();
   sampledImageViews[view.id]=digest.full;
-  if(imageSamples.size()>=16)imageSamples.pop_front();
+  // Retain both the beginning and end of a busy interval (e.g. scene loads).
+  if(imageSamples.size()>=16){imageSamples.erase(imageSamples.begin()+8);++imageSamplesDropped;}
   char crc[16]="unknown";
   if(digest.full)std::snprintf(crc,sizeof crc,"%08x",*digest.full);
   imageSamples.push_back(resourceSlotName(slot)+" image_gen="+std::to_string(image.generation)+" view_gen="+std::to_string(view.id)+
-   " format="+std::to_string(image.format)+" size="+std::to_string(image.width)+"x"+std::to_string(image.height)+
+   " format="+std::to_string(image.format)+" usage="+std::to_string(image.usage)+" size="+std::to_string(image.width)+"x"+std::to_string(image.height)+
    " mips="+std::to_string(image.mips)+" mip="+std::to_string(view.mip)+" layer="+std::to_string(view.layer)+" crc="+crc+" status="+
    (!view.texture2D?"unsupported_view":!image.blockBytes?"writable_or_unknown_format":!digest.full?"missing_or_partial_upload":
     !image.dxgi?"raw_only":"tracked"));
@@ -1957,6 +1961,7 @@ public:
   const unsigned w=std::max(1u,image.width>>copy.mip),h=std::max(1u,image.height>>copy.mip);
   const auto source=buffers.find(src);
   const auto bw=image.blockWidth,bh=image.blockHeight;
+  UploadMiss miss=!image.blockBytes?Unsupported:source==buffers.end()?NoSource:InvalidRange;
   if((copy.whole||copy.rectangle)&&copy.x<w&&copy.y<h&&copy.width&&copy.height&&
      copy.width<=w-copy.x&&copy.height<=h-copy.y&&source!=buffers.end()&&image.blockBytes&&bw&&bh&&
      copy.x%bw==0&&copy.y%bh==0&&(!(copy.width%bw)||copy.width==w-copy.x)&&(!(copy.height%bh)||copy.height==h-copy.y)){
@@ -1971,12 +1976,15 @@ public:
     const auto n=(rows-1)*pitch+bytes;
     const bool complete=copy.width==w&&copy.height==h;
     result.total=uint32_t(total);result.prefix=uint32_t(std::min(total,uint64_t(w)*h));
-    if(n<=maxBlob&&n<=size-offset&&!pendingOverflow.count(command)){
+    if(pendingOverflow.count(command))miss=JournalFull;
+    else if(n<=maxBlob&&n<=size-offset){
      const auto* prior=latestWrite(command,false,src,[&](const auto& write){
       return write.generation==source->second.generation&&overlaps(offset,n,write.offset,write.size);
      });
      const auto* data=prior?nullptr:host(source->second,offset,n);
-     if(prior&&prior->bytes&&prior->offset==offset&&prior->bytes->size()>=n)data=prior->bytes->data();
+     if(prior&&prior->bytes&&offset>=prior->offset&&n<=prior->bytes->size()&&
+        offset-prior->offset<=prior->bytes->size()-n)data=prior->bytes->data()+(offset-prior->offset);
+     miss=data?TileLimit:prior?PriorWrite:NoHost;
      if(data&&(complete||rows<=4096)){
       uint32_t digest=0;
       std::shared_ptr<std::vector<Tile>> tiles;
@@ -2002,7 +2010,7 @@ public:
     }
    }
   }
-  if(inspectResources){++imageUploads;if(result.tiles)++imageTiles;else if(!result.hash)++imageUnknown;}
+  if(inspectResources){++imageUploads;if(result.tiles)++imageTiles;else if(!result.hash){++imageUnknown;++imageMisses[miss];}}
   saveWrite(command,result);
  }
  void shaderCreated(uint64_t handle,const void* data,size_t size){std::lock_guard<std::mutex> l(m);shaders.erase(handle);
@@ -2103,14 +2111,19 @@ public:
   std::vector<ResourceSample> result;result.swap(resourceSamples);
   // Deduplication is per reporting window, not per game session.
   for(auto& seen:sampled)if(seen.size()>=192)seen.clear();
-  windowSamples.fill(0);sampleLimit=6;
+  windowSamples.fill(0);if(!result.empty())sampleLimit=6;
   return result;
  }
  std::deque<std::string> takeImageSamples(){
   std::lock_guard<std::mutex> l(m);std::deque<std::string> out;out.swap(imageSamples);
-  if(imageUploads||imageCopies||imageGpuWrites){
+  if(imageUploads||imageCopies||imageGpuWrites||imageSamplesDropped){
    out.push_front("uploads="+std::to_string(imageUploads)+" split="+std::to_string(imageTiles)+
-    " unreadable="+std::to_string(imageUnknown)+" copies="+std::to_string(imageCopies)+" other_writes="+std::to_string(imageGpuWrites));
+    " unreadable="+std::to_string(imageUnknown)+" copies="+std::to_string(imageCopies)+" other_writes="+std::to_string(imageGpuWrites)+
+    " unsupported="+std::to_string(imageMisses[Unsupported])+" no_source="+std::to_string(imageMisses[NoSource])+
+    " invalid_range="+std::to_string(imageMisses[InvalidRange])+" journal_full="+std::to_string(imageMisses[JournalFull])+
+    " prior_write="+std::to_string(imageMisses[PriorWrite])+" no_host="+std::to_string(imageMisses[NoHost])+
+    " tile_limit="+std::to_string(imageMisses[TileLimit])+" samples_dropped="+std::to_string(imageSamplesDropped));
+   imageMisses.fill(0);imageSamplesDropped=0;
    imageUploads=imageTiles=imageUnknown=imageCopies=imageGpuWrites=0;
   }
   return out;
