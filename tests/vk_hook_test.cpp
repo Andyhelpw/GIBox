@@ -3760,11 +3760,13 @@ static void ordinaryTextureTrial(){
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
+ // A PC material slot may refer to a different Vulkan set and binding.
+ ini.materialWrites[paimonBodyHash].push_back({"TextureOverrideIndex","ps-t0","resourcecolor",26226,4386,0});
  direct.images["resourcebody"].push_back({1,1,1});
  const std::string source="[Constants]\nglobal persist $rejected = 0\n"
   "[ResourceColor]\n[ResourceBody]\n[ResourceAlias]\n[CommandListReplace]\nResourceAlias = ref ResourceColor\nthis = ref ResourceAlias\n"
   "[TextureOverrideRaw]\nhash = "+rawHash(hash)+"\nmatch_vertex_count = 6\nrun = CommandListReplace\n"
-  "[TextureOverrideIndex]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_first_index = 26226\n"+sampledSlot+" = ResourceColor\n"
+  "[TextureOverrideIndex]\nhash = "+rawHash(paimonBodyHash)+"\nmatch_first_index = 26226\nps-t0 = ResourceColor\n"
   "[TextureOverrideVertex]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 12\n"
   "Resource\\GIMI\\Diffuse = ref ResourceColor\nrun = CommandList\\GIMI\\SetTextures\n"
   "[TextureOverrideUnmappedSlot]\nhash = "+rawHash(vertexHash)+"\nmatch_vertex_count = 14\n"

@@ -996,6 +996,8 @@ struct TextureProgram {
   std::map<std::string,std::string> images;
   std::map<std::string,std::string> copies;
   std::map<uint32_t,unsigned> staticTextures;
+  struct MaterialWrite {std::string section,slot,resource;int64_t first,count;unsigned role;};
+  std::map<uint32_t,std::vector<MaterialWrite>> materialWrites;
   std::map<std::string,customShader::ShaderPtr> customShaders;
   bool usesLibraries=false;
   bool shaderRegex=false;
@@ -10758,6 +10760,32 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   }
  };
  changed(selected.bindings);
+ // Resolve only the final resource written by a matched, ordinary material rule.
+ // Keep direct texture/this, explicitly mapped rules and custom draw layouts intact.
+ if(draw.indexed&&material&&!selected.skip&&selected.draws.empty()&&selected.shaderCalls.empty()&&
+    !original.materialWrites.empty()){
+  const auto ib=observed.bindings.find("ib");
+  if(ib!=observed.bindings.end()&&ib->second.hashKnown){
+   const auto rules=original.materialWrites.find(ib->second.hash);
+   if(rules!=original.materialWrites.end())for(const auto& [slot,ref]:selected.bindings){
+    if(ref.kind!=migoto::Ref::Mod)continue;
+    std::optional<unsigned> role;
+    for(const auto& rule:rules->second){
+     if(rule.slot!=slot||rule.resource!=ref.resource||(rule.first>=0&&rule.first!=first)||
+        (rule.count>=0&&rule.count!=draw.count)||
+        std::find(selected.matched.begin(),selected.matched.end(),rule.section)==selected.matched.end())continue;
+     if(role&&*role!=rule.role){targets.erase(slot);role.reset();break;}
+     role=rule.role;
+    }
+    if(!role)continue;
+    const auto& to=(*material)[*role];
+    if(to&&to->set<sets.size()&&sets[to->set]&&to->binding<tintBindings&&
+       (imageMask(*sets[to->set])&writtenMask(*sets[to->set])&(1u<<to->binding))){
+     targets[slot]={to->set,to->binding};
+    }else{targets.erase(slot);}
+   }
+  }
+ }
  for(auto& replay:selected.draws){changed(replay.bindings);}
  for(auto& request:selected.texFxRequests){changed(request.draw.bindings);}
  return selected;
@@ -14250,6 +14278,9 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  return cached;
 }
 struct TextureImport {
+ static int materialRole(const std::string& role){
+  return role=="diffuse"?0:role=="lightmap"?1:role=="normal"?2:role=="ramp"?3:-1;
+ }
  TextureProgram program;
  std::vector<std::string> skipped;
  unsigned imageBase;
@@ -14669,6 +14700,30 @@ struct TextureImport {
    }
    };
    addResources(doc,parsed,file,nullptr);
+   // Preserve the original INI slots for command evaluation. An IB draw identifies
+   // the material, not the device's descriptor numbering.
+   for(const auto& rule:parsed.doc.rules){
+    if(!rule.gpu.empty()||(rule.kind!="segment"&&rule.kind!="whole-ib")||!rule.draws.empty())continue;
+    const auto hash=vkcap::drawHash(rule.hash);
+    if(!hash||!original.hashes.count(*hash))continue;
+    const auto entries=verifier.overrides.find(*hash);
+    if(entries==verifier.overrides.end())continue;
+    std::string qualified;
+    migoto::namespacedSection(rule.section,original.mainNs,qualified);
+    const auto section=std::find_if(entries->second.begin(),entries->second.end(),[&](const auto& entry){
+     return entry.vulkanMatch.empty()&&(migoto::lower(entry.name)==migoto::lower(rule.section)||
+                                       (!qualified.empty()&&migoto::lower(entry.name)==migoto::lower(qualified)));
+    });
+    if(section==entries->second.end())continue;
+    for(const auto& binding:rule.textures){
+     if(!migoto::startsWith(binding.slot,"ps-t")||binding.slot=="ps-t69"||binding.slot=="ps-t70")continue;
+     const auto role=materialRole(binding.role);
+     if(role<0)continue;
+     const auto asset=resource(binding.resource);
+     if(asset==verifier.resources.end()||!original.images.count(asset->first))continue;
+     original.materialWrites[*hash].push_back({section->name,binding.slot,asset->first,rule.first,rule.count,unsigned(role)});
+    }
+   }
    for(const auto& pack:libraries){
     if(std::any_of(componentPaths.begin(),componentPaths.end(),[&](const auto& entry){return entry.second==&pack;})){
      addResources(pack.manifest,pack.parsed,pack.storage,&pack);
@@ -14775,7 +14830,7 @@ struct TextureImport {
     std::string target=binding.slot;
     const auto& roleName=semanticRole.empty()?binding.role:semanticRole;
     if(route.semantic||target.rfind("resource",0)==0){
-     const auto role=roleName=="diffuse"?0:roleName=="lightmap"?1:roleName=="normal"?2:roleName=="ramp"?3:-1;
+     const auto role=materialRole(roleName);
      require(role>=0,"贴图角色没有可用的安卓着色器绑定");
      target="ps-t"+std::to_string(20+role);
     }else if(target=="this"){require(route.thisBinding!=~0u,"this 缺少唯一的采样纹理");}
