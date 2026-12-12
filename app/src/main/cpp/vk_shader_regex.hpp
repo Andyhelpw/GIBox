@@ -628,7 +628,7 @@ struct Patch : Module {
   emit(code,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
   return fractional;
  }
- uint32_t materialCoverage(std::vector<uint32_t>& code,uint32_t opacity,uint32_t flags,uint32_t normalization){
+ uint32_t materialCoverage(std::vector<uint32_t>& code,uint32_t opacity,uint32_t flags){
   // DebugShaderOutput blends with SRC_ALPHA = 1 - rt6.w. Approximate
   // only the visible emission when the ordinary Component draw survives.
   // Committed compositions discard these pixels in patchCutout instead.
@@ -637,15 +637,7 @@ struct Patch : Module {
   emit(code,SpvOpCompositeExtract,{floatType,enabled,flags,0});
   emit(code,SpvOpFSub,{floatType,visible,oneFloat,opacity});
   emit(code,SpvOpFMul,{floatType,scale,enabled,visible});
-  // The fallback approximates linear radiance on a retained opaque pixel.
-  // Use the same normalization as the native store before its sqrt encoding.
-  // Forward lighting and the dedicated layer shader have no such conversion.
-  auto encoded=scale;
-  if(normalization){
-   encoded=id();
-   emit(code,SpvOpFMul,{floatType,encoded,scale,normalization});
-  }
-  emit(code,SpvOpSelect,{floatType,result,fractional,encoded,oneFloat});
+  emit(code,SpvOpSelect,{floatType,result,fractional,scale,oneFloat});
   return result;
  }
  uint32_t applyCoverage(std::vector<uint32_t>& code,uint32_t amount,uint32_t scale){
@@ -1020,7 +1012,7 @@ struct Patch : Module {
     emit(sampling,SpvOpAccessChain,{vecPointer,hsvPtr,params,one});
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
     if(hsv){patchHsv(pixel,hsvTune);}
-    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune,normalization);}
+    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune);}
    }
    if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,coverageScale);}
    uint32_t compositionReady=0;
@@ -1047,7 +1039,11 @@ struct Patch : Module {
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
     emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
     emit(sampling,SpvOpFAdd,{floatType,combined,glowDelta,bloomDelta});
-    delta=applyCoverage(sampling,combined,coverageScale);
+    // Visibility and storage encoding are independent. Both native branches
+    // normalize linear emission, including opaque pixels and layer draws.
+    const auto visible=applyCoverage(sampling,combined,coverageScale);
+    delta=id();
+    emit(sampling,SpvOpFMul,{floatType,delta,visible,normalization});
    }
    for(const auto& [clamp,store]:deferred)if(lighting){
     const auto sum=id(),clamped=id();

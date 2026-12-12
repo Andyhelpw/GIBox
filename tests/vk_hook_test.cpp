@@ -156,6 +156,70 @@ OpFunctionEnd
   }
  };
  patch(fragment,Bloom,cutoutChannel);
+ // Both material branches store sqrt(clamp(linear * 0.05)). Visibility
+ // may change the contribution, but never its units at either store.
+ auto deferred=fragment;
+ deferred.insert(deferred.find("OpExecutionMode")-1," %albedo");
+ deferred.insert(deferred.find("OpDecorate"),R"spv(
+OpMemberName %material 3 "_EnableEmissionBloom"
+OpMemberName %material 4 "_EmissionBloomScale"
+OpDecorate %albedo Location 1
+OpMemberDecorate %material 3 Offset 12
+OpMemberDecorate %material 4 Offset 16
+)spv");
+ deferred.insert(deferred.find("%inputPtr")-1," %float %float");
+ deferred.insert(deferred.find("%main ="),R"spv(
+%c4 = OpConstant %int 4
+%norm = OpConstant %float 0.05
+%packed = OpVariable %pixelPtr Private
+%amount = OpVariable %channelPtr Private
+%albedo = OpVariable %outputPtr Output
+)spv");
+ std::string branches=R"spv(
+OpStore %packed %sample
+%onPtr = OpAccessChain %uniformFloat %uniform %c3
+%on = OpLoad %float %onPtr
+%active = OpFOrdLessThan %bool %zero %on
+OpSelectionMerge %finish None
+OpBranchConditional %active %yes %no
+%yes = OpLabel
+%scalePtr = OpAccessChain %uniformFloat %uniform %c4
+%scale = OpLoad %float %scalePtr
+)spv";
+ for(const bool first:{true,false}){
+  if(!first){branches+="%no = OpLabel\n";}
+  std::string body=R"spv(
+%baseX = OpFMul %float %scale %norm
+OpStore %amount %baseX
+%valueX = OpLoad %float %amount
+%clampX = OpExtInst %float %glsl FClamp %valueX %zero %one
+OpStore %amount %clampX
+%inputX = OpLoad %float %amount
+%encodedX = OpExtInst %float %glsl Sqrt %inputX
+%ptrX = OpAccessChain %channelPtr %packed %c3
+OpStore %ptrX %encodedX
+OpBranch %finish
+)spv";
+  if(!first){body.replace(body.find("%scale"),6,"%ao");}
+  std::replace(body.begin(),body.end(),'X',first?'A':'B');
+  branches+=body;
+ }
+ deferred.insert(deferred.find("OpReturn"),branches+"%finish = OpLabel\n%lit = OpLoad %v4 %packed\nOpStore %albedo %lit\n");
+ std::vector<uint32_t> native;
+ assert(validator.Assemble(deferred,&native)&&validator.Validate(native));
+ for(const unsigned effect:{unsigned(Bloom),unsigned(BackLayer),unsigned(FrontLayer)}){
+  unsigned channels=0;
+  const auto patched=Patch(native,"main").build(effect,2,&channels,false,3,true,{1.f/255.f,254.f/255.f});
+  assert((channels&(emissiveChannel|bloomChannel))==(emissiveChannel|bloomChannel)&&validator.Validate(patched));
+  const Patch parsed(patched,"main");
+  std::set<uint32_t> normalized;
+  unsigned stores=0;
+  for(const auto& op:parsed.instructions){
+   if(op.is(SpvOpFMul,5)&&parsed.constant(op[4],0x3d4ccccd,parsed.floatType)){normalized.insert(op[2]);}
+   if(op.is(SpvOpFAdd,5)&&normalized.count(op[4])){++stores;}
+  }
+  assert(stores==2);
+ }
  auto forwarded=fragment;
  const std::string load="%tex = OpLoad %sampled %texture";
  forwarded.replace(forwarded.find(load),load.size(),
