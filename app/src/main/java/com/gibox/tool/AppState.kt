@@ -521,7 +521,7 @@ class AppState private constructor(private val context: Context) {
                 when {
                     t.id in 10000000..10001999 -> Characters.nameOf(t.id) + " · " +
                         (t.outfit.takeIf(String::isNotEmpty)?.let(Outfits.current()::label)
-                            ?: if (Outfits.current().of(t.id).isEmpty()) "" else "未识别衣装")
+                            ?: "未识别衣装")
                     t.id != 0 -> Characters.nameOf(t.id)
                     else -> t.kind
                 }.trimEnd(' ', '·')
@@ -950,8 +950,7 @@ class AppState private constructor(private val context: Context) {
     }
     fun outfits(id: Int): List<Outfits.Outfit> = Outfits.current().of(id)
     fun suggestedOutfit(pick: Screen.Pick, id: Int): String {
-        val tags = pick.source?.let(ModTargets::read)?.display().orEmpty()
-        return tags.filter { it.id == id }.map { it.outfit }.distinct().singleOrNull().orEmpty()
+        return pick.source?.let(ModTargets::read)?.manual?.takeIf { it.id == id }?.outfit.orEmpty()
     }
     /** "冷花幽露" for a skin's prefab, "原皮" for the original, "" for none. */
     fun outfitLabel(prefab: String): String = Outfits.current().label(prefab)
