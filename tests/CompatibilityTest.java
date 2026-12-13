@@ -714,7 +714,7 @@ public final class CompatibilityTest {
         ok(special.equals(Arrays.asList(
             Json.of("file",0,"section","KeyLook","type","cycle","bind",Arrays.asList("1"),"presets",Arrays.asList(
                 Json.of("values",Json.of("$a","0","$b","1"),"special",false),Json.of("values",Json.of("$a","1"),"special",true),
-                Json.of("values",Json.of("$b","1"),"special",true),Json.of("values",Json.of("$a","2"),"special",false))),
+                Json.of("values",Json.of("$b","1"),"special",true),Json.of("values",Json.of("$a","2","$b","1"),"special",true))),
             Json.of("file",0,"section","KeyExpr","type","activate","bind",Arrays.asList("2"),"presets",Arrays.asList(Json.of("values",empty,"special",true))))),"cycle presets by position, special ones: "+special);
     }
     private static void avatarColorSpace(File base)throws Exception{

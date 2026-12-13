@@ -532,7 +532,7 @@ struct KeySection {
  std::vector<std::string> keys,backs;
  std::vector<Preset> presets;
  Physical forward,back;
- int current=-1;bool wrap=true,smart=true,singleGuard=false;int delay=0,releaseDelay=0;
+ int current=-1;bool wrap=true,smart=true,singleGuard=false,library=false;int delay=0,releaseDelay=0;
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
@@ -879,7 +879,7 @@ public:
  enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
  bool appKey(const KeySection& key,KeyInput in,int index=-1){
   switch(in){
-   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;keyBack(key.name);break;
+   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;appShortcut(key,true);break;
    case KeyInput::Select:{
     if(key.type!="cycle"||index<0||size_t(index)>=key.presets.size())return false;
     const auto& first=key.presets.front();
@@ -893,7 +893,7 @@ public:
     keySelect(key.name,index);break;}
    case KeyInput::HoldDown:if(key.type!="hold")return false;keyDown(key.name);break;
    case KeyInput::HoldUp:if(key.type!="hold")return false;keyUp(key.name);break;
-   case KeyInput::Press:if(key.type=="hold")return false;keyDown(key.name);keyUp(key.name);break;
+   case KeyInput::Press:if(key.type=="hold")return false;appShortcut(key,false);break;
   }
   return true;
  }
@@ -1008,6 +1008,32 @@ private:
   }
  }
  struct Scope {std::deque<std::map<std::string,Var*>> levels;};
+ // One App step represents the first advertised shortcut. Dispatch all sections sharing
+ // that exact chord in engine order, without changing held hardware keys or other MODs.
+ // Numeric selection and explicit Hold events stay local to their named section.
+ void appShortcut(const KeySection& key,bool reverse){
+  const auto& bindings=reverse?key.back.chords:key.forward.chords;
+  if(bindings.empty()){
+   if(reverse)keyBack(key.name);
+   else{keyDown(key.name);keyUp(key.name);}
+   return;
+  }
+  const auto& chord=bindings.front();
+  const auto bound=[&](const KeySection::Physical& state){
+   return std::any_of(state.chords.begin(),state.chords.end(),[&](const auto& candidate){
+    return candidate.down==chord.down&&candidate.up==chord.up;
+   });
+  };
+  const auto start=queued.size();
+  for(size_t i=0;i<keys.size();++i){
+   const auto& other=keys[i];
+   if(other.library!=key.library)continue;
+   if(!other.forward.pressed&&other.type!="hold"&&bound(other.forward))queued.push_back({i,Input::Down});
+   if(other.type=="cycle"&&!other.back.pressed&&bound(other.back))queued.push_back({i,Input::Back});
+  }
+  const auto end=queued.size();
+  for(size_t i=start;i<end;++i)if(queued[i].kind==Input::Down)queued.push_back({queued[i].key,Input::Up});
+ }
  // section: the namespaced name, or the name as the MOD writes it when only one file has a key of that name.
  void queue(const std::string& section,Input::Kind k,int index=-1){std::vector<size_t> hits;
   for(size_t i=0;i<keys.size();i++){std::string full;if(lower(keys[i].name)==lower(section)){hits={i};break;}
@@ -2672,7 +2698,9 @@ inline void Engine::parseKey(const Section& s){
   auto tr=split(get("transition")),rtr=split(get("release_transition")),tt=split(get("transition_type")),rtt=split(get("release_transition_type")),cond=split(get("condition")),run=split(get("run"));
   k.singleGuard=cond.size()==1&&!cond.front().empty()&&run.empty();
   size_t n=0;for(auto& c:columns)n=std::max(n,c.second.size());for(auto* c:{&tr,&rtr,&tt,&rtt,&cond,&run})n=std::max(n,c->size());
-  auto at=[](const std::vector<std::string>& c,size_t i){return i<c.size()?c[i]:std::string();};
+  // XXMI KeyOverrideCycleParam::next retains its current cell when another column
+  // advances past the end. An explicit empty cell still clears that column.
+  auto at=[](const std::vector<std::string>& c,size_t i){return c.empty()?std::string():c[std::min(i,c.size()-1)];};
   for(size_t i=0;i<n;i++){Preset p;
    for(auto& c:columns){std::string cell=at(c.second,i);if(cell.empty())continue;char* end=nullptr;float f=std::strtof(cell.c_str(),&end);if(end==cell.c_str())continue;   // sscanf("%f"): a blank entry leaves it alone
     int pi;char pc;if(iniParam(c.first,pi,pc))p.params[{pi,pc}]=f;else if(Var* var=lookupVar(c.first,k.ns))p.vars[var]=f;}
@@ -2799,6 +2827,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   const auto first=diag.list.size(),keyCount=keys.size();
   parseKey(*section);
   if(!libraryPaths.count(section->path))continue;
+  if(keys.size()!=keyCount)keys.back().library=true;
   // Public libraries can include PC-only hotkeys. Keep their unrelated commands and resources available.
   const auto diagnostics=diag.list.begin()+first;
   if(std::any_of(diagnostics,diag.list.end(),[](const auto& item){return item.level!=Diagnostic::Notice;})){
@@ -2907,13 +2936,7 @@ inline void Engine::advanceFrame(){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
-    // The first preset checks its own guard in activate(). A direct jump
-    // to any later entry must not bypass the single key-wide guard.
-    if(k.singleGuard&&in.index!=0){
-     auto& guard=k.presets.front();
-     RunState s(*this);s.bindings=&contextBindings;
-     if(!guard.conditional||guard.condition(s)==0){note(Event::Key,k.name,"condition not met");continue;}
-    }
+    // Each position carries its own guard, including a repeated single condition.
     k.current=in.index;
     note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))

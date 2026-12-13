@@ -1432,6 +1432,77 @@ static void keys(){
  press("KeyCond");CHECK_EQ(var(e,"$cond"),0.0f);CHECK(!state("KeyCond").matches);e.globals["$enabled"].value=1;press("KeyCond");CHECK_EQ(var(e,"$cond"),1.0f);CHECK(state("KeyCond").matches);
  e.keyDown("KeyTrans");e.frame(t=10.0);CHECK_EQ(var(e,"$tr"),0.0f);e.frame(10.25);CHECK_EQ(var(e,"$tr"),2.5f);e.frame(10.5);CHECK_EQ(var(e,"$tr"),5.0f);e.frame(11.0);CHECK_EQ(var(e,"$tr"),10.0f);}
 
+// A single physical shortcut initializes several independent conditional cycles on first use.
+// Later presses must only change the enabled group, even at positions after the first.
+static void sharedShortcut(){
+ const std::string ini=R"ini([Constants]
+global persist $first = 1
+global persist $left = -1
+global persist $right = -1
+global $side = 0
+global $other = 0
+global $chosen = -1
+[KeyA]
+key = alt 9
+back = ctrl 9
+type = cycle
+condition = $first || $side == 0
+$left = 2,3,4
+[KeyB]
+key = X
+key = 9 VK_MENU
+back = 9 VK_CONTROL
+type = cycle
+condition = $first || $side == 1
+$right = 7,8,9
+$first = 0
+[KeyOther]
+key = no_modifiers 9
+$other = 1
+[Present]
+if $side == 0
+ $chosen = $left
+else
+ $chosen = $right
+endif
+)ini";
+ auto app=loaded({{"",ini}}),keyboard=loaded({{"",ini}});
+ using In=Engine::KeyInput;
+ double time=0;
+ const auto step=[&](In action){
+  CHECK(app.appKey(app.keys.front(),action));
+  Buttons buttons;buttons.set(action==In::Back?162:164);buttons.set('9');
+  keyboard.physicalInput(buttons,time);keyboard.physicalInput({},time);
+  for(int i=0;i<2;i++){time+=0.01;app.frame(time);keyboard.frame(time);}
+  for(const auto* name:{"$first","$left","$right","$other","$chosen"})CHECK_EQ(var(app,name),var(keyboard,name));
+ };
+ step(In::Press);
+ CHECK_EQ(var(app,"$first"),0.f);CHECK_EQ(var(app,"$left"),2.f);CHECK_EQ(var(app,"$right"),7.f);
+ step(In::Press);
+ CHECK_EQ(var(app,"$left"),3.f);CHECK_EQ(var(app,"$right"),7.f);
+ app.globals["$side"].value=keyboard.globals["$side"].value=1;
+ step(In::Press);
+ CHECK_EQ(var(app,"$left"),3.f);CHECK_EQ(var(app,"$chosen"),8.f);
+ step(In::Back);
+ CHECK_EQ(var(app,"$chosen"),7.f);CHECK_EQ(var(app,"$other"),0.f);
+ CHECK(app.appKey(app.keys.front(),In::Select,2));app.frame(time+=0.01);
+ CHECK_EQ(var(app,"$left"),3.f);CHECK_EQ(var(app,"$right"),7.f);
+ // Multiple files can share a shortcut. A bundled library's independently
+ // routed key and a direct numeric choice must not take part in that step.
+ Engine files;
+ files.load({{"","[Constants]\nglobal $a = -1\n[KeyA]\nkey = H\ntype = cycle\n$a = 1,2\n"},
+             {"parts.ini","namespace = Parts\n[Constants]\nglobal $b = -1\n[KeyB]\nkey = H\nkey = VK_H\ntype = cycle\n$b = 5,6\n"},
+             {"common.ini","namespace = Common\n[Constants]\nglobal $c = 0\n[KeyC]\nkey = H\n$c = 1\n",true}},true);
+ files.start();
+ const auto a=std::find_if(files.keys.begin(),files.keys.end(),[](const auto& k){return k.ns.empty();});
+ CHECK(a!=files.keys.end());if(a==files.keys.end())return;
+ CHECK(files.appKey(*a,In::Select,1));files.frame(0);
+ CHECK_EQ(var(files,"$a"),2.f);CHECK_EQ(files.global("$b","Parts")->value,-1.f);
+ CHECK(files.appKey(*a,In::Press));files.frame(0.01);
+ CHECK_EQ(var(files,"$a"),1.f);CHECK_EQ(files.global("$b","Parts")->value,5.f);
+ CHECK_EQ(files.global("$c","Common")->value,0.f);
+}
+
 static void physicalInput(){
  const std::string ini="[Constants]\nglobal $menu = 0\nglobal $style = 0\nglobal $drag = 0\nglobal $saved = 0\nglobal $slider = 0\n"
   "[Present]\nif $drag\n $slider = cursor_x\nendif\n"
@@ -2079,7 +2150,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

@@ -2261,15 +2261,18 @@ public final class ModelConverter {
                 if(section==null||line.startsWith(";"))continue;int eq=line.indexOf('=');if(eq<0)continue;String k=lower(line.substring(0,eq).trim()),v=line.substring(eq+1).trim();
                 if(k.equals("key")){if(!v.isEmpty()&&v.length()<=64)binds.add(v);}else if(k.equals("back"))back=true;else first.putIfAbsent(k,k.equals("type")?lower(v):v);}}
         return out;}
+    // XXMI keeps the previous cell when a shorter column runs out, including an explicit blank.
+    private static String cycleCell(List<String> column,int i){return column.get(Math.min(i,column.size()-1)).trim();}
     private static List<Object> keyPresets(Map<String,String> first,boolean cycle){List<Object> out=new ArrayList<>();
         Map<String,List<String>> vars=new LinkedHashMap<>();for(Map.Entry<String,String> e:first.entrySet())if(e.getKey().startsWith("$")&&e.getKey().length()>1&&e.getKey().length()<=64)vars.put(e.getKey(),cycle?Arrays.asList(e.getValue().split(",",-1)):Collections.singletonList(e.getValue()));
         List<String> cond=cycle?Arrays.asList(first.getOrDefault("condition","").split(",",-1)):Collections.singletonList(first.getOrDefault("condition","")),
             run=cycle?Arrays.asList(first.getOrDefault("run","").split(",",-1)):Collections.singletonList(first.getOrDefault("run",""));
         int n=1;if(cycle){n=0;for(List<String> c:vars.values())n=Math.max(n,c.size());n=Math.max(n,Math.max(first.containsKey("condition")?cond.size():0,first.containsKey("run")?run.size():0));}
         for(int i=0;i<Math.min(n,64);i++){Map<String,Object> values=new LinkedHashMap<>();boolean special=false;
-            for(Map.Entry<String,List<String>> e:vars.entrySet()){if(values.size()>=16)break;String cell=i<e.getValue().size()?e.getValue().get(i).trim():"";if(cell.isEmpty())continue;
+            for(Map.Entry<String,List<String>> e:vars.entrySet()){if(values.size()>=16)break;String cell=cycleCell(e.getValue(),i);if(cell.isEmpty())continue;
                 if(cell.length()<=32&&cell.matches("-?\\d+(?:\\.\\d+)?"))values.put(e.getKey(),cell);else if(!cycle)special=true;}   // a cycle skips what does not read as a number, like sscanf
-            String c=i<cond.size()?cond.get(i).trim():"",r=i<run.size()?run.get(i).trim():"";if(!c.isEmpty()||!r.isEmpty())special=true;
+            // A single condition has one key-wide marker for existing guarded controls.
+            if(((i==0||cond.size()>1)&&!cycleCell(cond,i).isEmpty())||!cycleCell(run,i).isEmpty())special=true;
             out.add(Json.of("values",values,"special",special));}
         return out;}
     /** The same source slot identifies a game's draw even when one frame has no transparent layer for it. */
