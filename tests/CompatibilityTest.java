@@ -499,6 +499,10 @@ public final class CompatibilityTest {
         boolean back=false;for(ModelManifest.Key k:read.keys)back|=k.section.equals("KeySel")&&k.back;ok(back,"the cycle key with back = is listed with back");
         ok(log.toString().contains("Present 程序跟随游戏")&&log.toString().contains("读取了 time"),"the conversion log says why and what the core does: "+log);
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native driver picks every converted outfit of a driven model");
+        // The live engine knows whether all columns are safe even when a package has stale metadata.
+        ModelManifest.Key cycle=read.keys.get(0);
+        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==0,
+            "live direct selection overrides stale choices, with a bounded count");
         // Old metadata cannot distinguish a single guard from run=. Only the saved INI can.
         String guarded=text.replace("$sel = 0,1","condition = $press == 1\n$sel = 0,1");
         List<Object> oldKeys=ModelConverter.logicKeys(Arrays.asList(guarded));

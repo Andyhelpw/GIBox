@@ -455,6 +455,7 @@ class AppState private constructor(private val context: Context) {
             for (i in 0 until selected.length()) add(selected.optString(i))
         }
         enabled = control.optBoolean("enabled", false)
+        if (!enabled || keyRequest?.let { it.game != game || it.model !in selectedMods } == true) keyRequest = null
         logLevel = control.optString("logLevel", "info").takeIf { it in Control.LOG_LEVELS } ?: "info"
         boneRefreshRequest = control.optLong("refreshBones", 0)
         boneRefreshCharacter = control.optInt("refreshBonesCharacter", 0)
@@ -669,24 +670,46 @@ class AppState private constructor(private val context: Context) {
         }) { pkg -> Control.setVariable(pkg, mod.name, variable, value) }
     }
 
-    /** Serialize game commands with other preference writes, including repeated taps on the same key. */
-    fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, back: Boolean = false) = savePreference("按键") { pkg ->
-        Control.pressKey(pkg, mod.name, key.file, key.section, back)
-        AppLog.info(pkg, LOGGER, "key-press ${mod.name} ${key.section}" + if (back) "（上一个）" else "")
+    internal class KeyRequest(val game: String, val model: String, val file: Int, val section: String, val select: Int) {
+        val created = android.os.SystemClock.elapsedRealtime()
+        var sequence by mutableStateOf(0L)
     }
-    /** A cycle key's preset chosen directly (0-based), activated in the game as if stepped to. */
-    fun selectKey(mod: Importer.Mod, key: ModelManifest.Key, index: Int) {
-        if (!key.selectable() || index !in key.presets.indices) return
-        savePreference("按键") { pkg ->
-            Control.keyInput(pkg, mod.name, key.file, key.section, false, index, null)
-            AppLog.info(pkg, LOGGER, "key-select ${mod.name} ${key.section} $index")
+    internal var keyRequest by mutableStateOf<KeyRequest?>(null)
+        private set
+    internal fun pendingKey(name: String, key: ModelManifest.Key): KeyRequest? = keyRequest?.takeIf {
+        it.game == game && it.model == name && it.file == key.file && it.section == key.section &&
+            android.os.SystemClock.elapsedRealtime() - it.created < 16000L &&
+            (it.sequence == 0L || status.keySequences[name] != it.sequence)
+    }
+    internal fun clearRequest(request: KeyRequest) {
+        if (keyRequest === request) keyRequest = null
+    }
+    private fun sendKey(mod: Importer.Mod, key: ModelManifest.Key, back: Boolean = false, select: Int = -1, hold: String? = null) {
+        if (!enabled && hold != "up") { notifyUser("请先开启 MOD 总开关"); return }
+        val request = KeyRequest(game, mod.name, key.file, key.section, select)
+        keyRequest = request
+        var sent = 0L
+        savePreference("按键", settled = {
+            if (sent == 0L) clearRequest(request) else request.sequence = sent
+        }) { pkg ->
+            sent = Control.keyInput(pkg, mod.name, key.file, key.section, back, select, hold)
+            val action = when {
+                select >= 0 -> "select $select"
+                hold != null -> "hold $hold"
+                back -> "back"
+                else -> "press"
+            }
+            AppLog.info(pkg, LOGGER, "key-$action ${mod.name} ${key.section} #$sent")
         }
     }
-    /** A hold key held (down) or released (up). */
-    fun holdKey(mod: Importer.Mod, key: ModelManifest.Key, down: Boolean) = savePreference("按键") { pkg ->
-        Control.keyInput(pkg, mod.name, key.file, key.section, false, -1, if (down) "down" else "up")
-        AppLog.info(pkg, LOGGER, "key-hold ${mod.name} ${key.section}：" + if (down) "按住" else "松开")
+    fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, back: Boolean = false) = sendKey(mod, key, back)
+    fun selectKey(mod: Importer.Mod, key: ModelManifest.Key, index: Int) {
+        if (pendingKey(mod.name, key)?.select == index) return
+        val live = status.keys[mod.name]?.firstOrNull { it.file == key.file && it.section.equals(key.section, true) }
+        if (index in 0 until key.directChoices(live?.choices ?: -1)) sendKey(mod, key, select = index)
     }
+    fun holdKey(mod: Importer.Mod, key: ModelManifest.Key, down: Boolean) =
+        sendKey(mod, key, hold = if (down) "down" else "up")
     /** Settings → 通用: the UID in the game's UI hidden (takes effect at the next game start). */
     fun hideUid(): Boolean = currentControl.optBoolean("hideUid", false)
     fun setHideUid(on: Boolean) = savePreference("保存") { pkg ->
