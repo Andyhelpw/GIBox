@@ -57,9 +57,10 @@ struct BufferRef {
  uint64_t handle=0,generation=0,offset=0,size=0;
  uint32_t stride=0; // Raw access uses four bytes, which is not a D3D StructureByteStride.
  uint32_t misc=0; // Declared BUFFER_STRUCTURED / BUFFER_ALLOW_RAW_VIEWS only.
+ uint32_t format=0; // Optional backend texel format.
  explicit operator bool()const{return handle&&generation;}
  bool operator==(const BufferRef& other)const{
-  return std::tie(handle,generation,offset,size,stride,misc)==std::tie(other.handle,other.generation,other.offset,other.size,other.stride,other.misc);
+  return std::tie(handle,generation,offset,size,stride,misc,format)==std::tie(other.handle,other.generation,other.offset,other.size,other.stride,other.misc,other.format);
  }
 };
 // Resources include packed assets, observed game bindings and tracked Vulkan attachment views.
@@ -89,11 +90,13 @@ struct Ref {
 struct ResourceAllocation {Ref ref;const char* error=nullptr;};
 using AttachmentAllocation=ResourceAllocation;
 
+enum class BufferTexel {None,Float,UInt,SInt};
 struct BufferDeclaration {
  uint64_t size=0;
  uint32_t stride=0;
  const char* error=nullptr;
  uint32_t misc=0;
+ BufferTexel texel=BufferTexel::None;
 };
 struct FrameLimit {
  uint64_t frame=UINT64_MAX;
@@ -141,14 +144,30 @@ inline std::string attachmentFormat(const ResourceDef& definition){
     (type!=fields.end()&&lower(trim(type->second))!="texture2d"))return {};
  return lower(trim(format->second));
 }
+inline std::string bufferKind(std::string type){
+ type=lower(trim(type));
+ if(type=="rwbuffer")return "buffer";
+ if(type=="rwstructuredbuffer")return "structuredbuffer";
+ if(type=="rwbyteaddressbuffer"||type=="byteaddressbuffer"||type=="rwrawbuffer")return "rawbuffer";
+ return type;
+}
 inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& definition){
  const auto& fields=definition.values;
  const auto type=fields.find("type");
  if(type==fields.end()||fields.count("filename")||fields.count("data"))return {};
- const auto kind=lower(trim(type->second));
- if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
+ const auto kind=bufferKind(type->second);
+ BufferTexel texel=BufferTexel::None;
+ if(kind=="buffer"&&fields.count("format")&&(fields.count("array")||fields.count("byte_width"))){
+  auto format=lower(trim(fields.at("format")));
+  if(startsWith(format,"dxgi_format_"))format.erase(0,12);
+  if(format=="r32_float")texel=BufferTexel::Float;
+  else if(format=="r32_uint")texel=BufferTexel::UInt;
+  else if(format=="r32_sint")texel=BufferTexel::SInt;
+  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT 和 R32_SINT"};
+ }else if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
  for(const auto& field:fields){
   const auto& name=field.first;
+  if(name=="format"&&texel!=BufferTexel::None)continue;
   if(name!="type"&&name!="stride"&&name!="array"&&name!="byte_width"){
    return BufferDeclaration{0,0,"声明式 Vulkan Buffer 含有尚未支持的资源属性"};
   }
@@ -162,13 +181,13 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   const auto result=std::from_chars(value.data(),end,out);
   return result.ec==std::errc{}&&result.ptr==end?out:0;
  };
- const auto stride=number("stride",kind=="rawbuffer"?4:0);
+ const auto stride=number("stride",kind=="structuredbuffer"?0:4);
  const auto length=number("array",0);
  const uint64_t size=fields.count("byte_width")?number("byte_width",0):uint64_t(stride)*length;
- if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind=="rawbuffer"&&stride!=4)||!size||size%stride){
+ if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=4)||!size||size%stride){
   return BufferDeclaration{0,0,"声明式 Vulkan Buffer 的 stride、array 或 byte_width 无效"};
  }
- return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:0x20u};
+ return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:kind=="rawbuffer"?0x20u:0u,texel};
 }
 using CpuBuffer=std::shared_ptr<const std::vector<uint8_t>>;
 using CpuBuffers=std::map<std::string,CpuBuffer>;
@@ -1661,15 +1680,18 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   }
   const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(plainCopy()||(resolve&&!description));
   bool bufferOperation=false;
-  if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy())&&s.draw){
+  // File assets are immutable seeds. A UAV reference materialises a private instance;
+  // an explicit slot copy is independent of the source resource's mutable identity.
+  const bool privateView=!dstResource&&startsWith(to,"cs-u")&&!copies()&&r.kind==Ref::Mod&&!r.buffer;
+  if(live&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy()||privateView)&&s.draw){
    ResourceAllocation found;
    if(r.buffer){found.ref=r;}
    else if(s.draw->resolveBuffer){found=s.draw->resolveBuffer(r);}
    if(found.error){resourceUnsupported(s,where,found.error);return;}
    if(found.ref.buffer){
-    const auto* definition=s.e.resourceDefinition(to);
+    const auto* definition=dstResource?s.e.resourceDefinition(to):nullptr;
     const auto* declared=definition&&definition->buffer?&*definition->buffer:nullptr;
-    if(!definition||(!definition->values.empty()&&!declared)||!s.draw->allocateBuffer){
+    if((dstResource&&(!definition||(!definition->values.empty()&&!declared)))||!s.draw->allocateBuffer){
      resourceUnsupported(s,where,"Buffer 操作需要可由后端创建的资源定义");return;
     }
     if(declared&&(declared->error||!s.draw->declaredBuffer||declared->size!=found.ref.buffer.size)){
@@ -1681,9 +1703,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      }
      if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
     }
-    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
-    auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),to,*declared):
-                             s.draw->allocateBuffer(scope.runtimeResourceScope(),to,found.ref);
+    const auto key=dstResource?to:privateView?r.resource:
+                   "@copy/"+where+"/"+to+"/"+std::to_string(s.result?s.result->copies.size():0);
+    auto& refs=dstResource||privateView?s.e.resourceBindings(key):s.e.customResources;
+    auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
+    auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),key,*declared):
+                             s.draw->allocateBuffer(scope.runtimeResourceScope(),key,found.ref);
     if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
@@ -1695,6 +1720,10 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     }
     scope.ownAllocation(allocation.ref);
     r=std::move(allocation.ref);
+    if(privateView){
+     if(s.undo)s.undo->remember(refs,key);
+     refs.insert_or_assign(key,r);
+    }
     bufferOperation=true;
    }
   }
@@ -2394,7 +2423,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     if(!(bind||fetch)||c->all)throw ResourceSyntaxError("Shader 槽范围与 Pool 范围必须成对且具有明确边界",0);
     hasRuntimeResources=true;
    }
-   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())||c->dstPool||c->srcPool){hasRuntimeResources=true;}
+   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||c->copies()||startsWith(c->dst,"cs-u")||c->dstPool||c->srcPool){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource&&!c->dstPool){
     const auto plainSource=c->plainCopy()&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);

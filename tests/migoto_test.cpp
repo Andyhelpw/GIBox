@@ -849,6 +849,76 @@ post cs-u0 = null
  CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
 }
 
+static void writableFileBuffers(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[TextureOverrideVertex]
+hash = 778899aa
+ResourceWork = copy this
+run = CustomShaderAdjust
+this = ResourceWork
+
+[ResourceWork]
+[ResourceA]
+type = RWBuffer
+stride = 40
+filename = a.buf
+[ResourceB]
+type = RWStructuredBuffer
+stride = 40
+filename = b.buf
+[ResourceTyped]
+type = RWBuffer
+format = R32_FLOAT
+array = 16
+[ResourceScratch]
+type = RWByteAddressBuffer
+byte_width = 120
+[CustomShaderAdjust]
+cs = adjust.hlsl
+cs-u1 = copy ResourceWork
+cs-t0 = copy ResourceA
+cs-t1 = copy ResourceB
+cs-u2 = ref ResourceA
+cs-u3 = ref ResourceB
+dispatch = 3,1,1
+ResourceWork = copy cs-u1
+post cs-u1 = null
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"vb0",Ref::game(0x778899aa)}},{"vb0"});
+ draw.live=true;
+ draw.bindings.at("vb0").buffer={1,2,0,120,40};
+ draw.resolveBuffer=[](const Ref& r){
+  auto seed=r;seed.buffer={2,3,0,120,40};
+  return ResourceAllocation{seed};
+ };
+ draw.checkBufferCopy=[](const Ref&)->const char*{return nullptr;};
+ std::map<std::string,uint64_t> instances;
+ draw.allocateBuffer=[&](uint64_t scope,const std::string& key,const Ref& source){
+  CHECK(scope&&source.buffer.size==120);
+  auto ref=source;
+  ref.kind=Ref::Buffer;
+  ref.buffer.handle=instances.try_emplace(key,10+instances.size()).first->second;
+  ref.bufferLease=std::make_shared<int>(0);
+  return ResourceAllocation{ref};
+ };
+ auto result=engine.draw(draw);
+ for(const auto& line:result.unsupportedCommands)std::cerr<<line<<'\n';
+ CHECK(!result.unsupported&&result.draws.size()==1&&result.copies.size()==7);
+ CHECK(engine.resourceDefinition("resourcescratch")->buffer->size==120);
+ const auto& typed=engine.resourceDefinition("resourcetyped")->buffer;
+ CHECK(typed&&typed->size==64&&typed->texel==BufferTexel::Float);
+ if(result.draws.size()!=1||result.copies.size()!=7)return;
+ const auto& dispatch=result.draws[0];
+ CHECK(dispatch.kind=="dispatch"&&result.copies.front().source.buffer.handle==1);
+ const auto& slots=dispatch.bindings;
+ CHECK(slots.at("cs-u2").buffer.handle!=slots.at("cs-u3").buffer.handle);
+ CHECK(slots.at("cs-t0").buffer.handle!=slots.at("cs-u2").buffer.handle);
+ CHECK(slots.at("cs-u1").buffer.handle==result.copies.back().source.buffer.handle);
+ CHECK(result.copies.back().beforeDraw==1&&result.copies.front().beforeDraw==0);
+ CHECK(result.bindings.at("vb0").buffer.handle==result.copies.back().destination.buffer.handle);
+}
 static void declaredBuffers(){
  const std::string ini=R"ini(
 [Constants]
@@ -2009,7 +2079,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

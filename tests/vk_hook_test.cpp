@@ -4478,6 +4478,28 @@ static void partialTextureTrial(){
  assert(texturePrograms.size()==1&&T().ownsRenderMod(name)&&sharedImages.empty());
  const auto& asset=*texturePrograms[0].original->buffers.at("resourcegeometry");
  assert(asset.range(1,2)==std::make_optional(IniGeometry::Range{1,7})&&!asset.range(1,3));
+ // A malformed header must not reject unrelated active sections.
+ write(dir+"/source.ini","[Trunc = run\nureOverrideIgnored]\nhash = 01234567\n"
+                         "[TextureOverrideGeometry]\nhash = 98765432\nvb0 = ResourceA\n"
+                         "[ResourceA]\ntype=RWStructuredBuffer\nstride=40\nfilename=seed.buf\n"
+                         "[ResourceB]\ntype=RWBuffer\nstride=40\nfilename=alias.buf\n"
+                         "[ResourceWords]\ntype=RWByteAddressBuffer\nfilename=words.buf\n"
+                         "[ResourceBits]\ntype=RWBuffer\nformat=R32_UINT\ndata=R32_UINT 0x11223344 7\n");
+ write(dir+"/buffers/0.bin",std::string(70800,'s'));
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g7","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[],
+  "gpuBuffers":[{"resource":"resourcea","file":"buffers/0.bin","bytes":70800},
+    {"resource":"resourceb","file":"buffers/0.bin","storageIndex":0,"bytes":70800},
+    {"resource":"resourcewords","file":"buffers/0.bin","storageIndex":0,"bytes":70800}],
+  "diag":{"format":"gibox-texture-diag","version":1,"rules":[]}})json");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ vkhook::publishVulkanRegistry(true,{name},{}, "original");
+ assert(texturePrograms.size()==1&&texturePrograms[0].original);
+ const auto& loaded=texturePrograms[0].original->buffers;
+ assert(loaded.at("resourcea")==loaded.at("resourceb")&&loaded.at("resourcea")->stride==40);
+ assert(loaded.at("resourcewords")!=loaded.at("resourcea")&&loaded.at("resourcewords")->stride==4);
+ assert(loaded.at("resourcebits")->texels&&loaded.at("resourcebits")->bytes.size()==8&&
+        loaded.at("resourcebits")->typedFormat==VK_FORMAT_R32_UINT&&loaded.at("resourcebits")->bytes[0]==0x44);
  IniGeometry large;large.indexWidth=2;large.bytes.resize(512*2,0);
  large.bytes[128*2]=3;large.bytes[257*2]=9;large.bytes[384*2]=20;
  large.buildIndexRanges();
