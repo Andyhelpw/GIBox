@@ -5029,6 +5029,10 @@ static void skinSubmissionTrial(){
  restoreSkinGate(consumer);
  assert(args[0].instanceCount==2&&args[1].instanceCount==0);
  std::array<uint8_t,120> hostOutput{};
+ tracker.mapped(9530,hostOutput.size(),hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9530);
+ check({{consumer}},true,queue);
  tracker.mapped(9530,0,hostOutput.size(),hostOutput.data());
  check({{consumer}},false,queue);
  dev.trackedSkinHostAccess=true;
