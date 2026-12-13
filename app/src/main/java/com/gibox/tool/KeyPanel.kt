@@ -1,7 +1,5 @@
 package com.gibox.tool
 
-import android.os.Build
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -16,10 +14,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import com.itos.coui.backdrop.couiBackdrop
-import com.itos.coui.backdrop.rememberCouiBackdrop
-import com.itos.coui.chip.ChipTabRow
-import com.itos.coui.chip.CouiChipTabItem
 import com.itos.coui.effect.couiButtonFeedback
 import com.itos.coui.menu.couiMenuAnchor
 import com.itos.coui.menu.rememberCouiMenuAnchor
@@ -129,7 +123,6 @@ private fun CycleRow(state: AppState, mod: Importer.Mod, entry: ModelManifest.Ke
         count < 2 && current != null -> "当前 $current"
         else -> ""
     }).ifEmpty { null }
-    val select = { index: Int -> state.selectKey(mod, entry, index) }
     if (count < 2) {
         ActionRow(title, summary, trailing = {
             Row {
@@ -137,30 +130,24 @@ private fun CycleRow(state: AppState, mod: Importer.Mod, entry: ModelManifest.Ke
                 KeyAction(if (count == 1) "触发" else "下一个") { state.pressKey(mod, entry) }
             }
         })
-    } else if (Build.VERSION.SDK_INT >= 34) {
+    } else {
         val items = remember(count, steps, entry.back) {
             buildList {
-                repeat(count) { add(CouiChipTabItem(it, it.toString())) }
-                if (steps && entry.back) add(CouiChipTabItem(-2, "上一个"))
-                if (steps) add(CouiChipTabItem(-1, "下一个"))
+                addAll(0 until count)
+                if (steps && entry.back) add(-2)
+                if (steps) add(-1)
             }
         }
         ActionRow(title, summary, trailing = {
-            val backdrop = rememberCouiBackdrop()
-            Box(Modifier.widthIn(max = 184.dp)) {
-                Box(Modifier.matchParentSize().couiBackdrop(backdrop).background(CouiTheme.colorScheme.card))
-                ChipTabRow(items = items, selectedKey = current ?: -3, backdrop = backdrop,
-                    onSelectedKeyChange = { value ->
-                        val index = value as Int
-                        if (index < 0) state.pressKey(mod, entry, index == -2) else select(index)
-                    })
+            NumberedChipStrip(
+                items, ModelManifest.Key.selectedChoice(snapshot?.current, count),
+                Modifier.widthIn(max = 184.dp), 0.dp,
+                label = { when (it) { -2 -> "上一个"; -1 -> "下一个"; else -> it.toString() } },
+            ) { index ->
+                if (index < 0) state.pressKey(mod, entry, index == -2)
+                else state.selectKey(mod, entry, index)
             }
         })
-    } else {
-        NumberedChips(title, (0 until count).toList(), current, summary, select = select)
-        if (steps) ActionRow("下一个", trailing = {
-            if (entry.back) KeyAction("上一个") { state.pressKey(mod, entry, true) }
-        }) { state.pressKey(mod, entry) }
     }
 }
 

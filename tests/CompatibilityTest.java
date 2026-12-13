@@ -503,6 +503,12 @@ public final class CompatibilityTest {
         ModelManifest.Key cycle=read.keys.get(0);
         ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==0,
             "live direct selection overrides stale choices, with a bounded count");
+        ok(ModelManifest.Key.selectedChoice(null,2)==null&&ModelManifest.Key.selectedChoice(-1,2)==null
+                &&ModelManifest.Key.selectedChoice(-2,2)==null&&ModelManifest.Key.selectedChoice(0,0)==null,
+            "opening before the first status or with no preset selected must leave every chip unselected");
+        ok(ModelManifest.Key.selectedChoice(0,2)==0&&ModelManifest.Key.selectedChoice(2,3)==2
+                &&ModelManifest.Key.selectedChoice(2,2)==null&&ModelManifest.Key.selectedChoice(1,2)==1,
+            "a shrinking choice list clears the stale preset until the next valid snapshot");
         // Old metadata cannot distinguish a single guard from run=. Only the saved INI can.
         String guarded=text.replace("$sel = 0,1","condition = $press == 1\n$sel = 0,1");
         List<Object> oldKeys=ModelConverter.logicKeys(Arrays.asList(guarded));
