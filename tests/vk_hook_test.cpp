@@ -16,6 +16,69 @@ static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFF
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void publicShaderProofTrial(){
+ using namespace ms::vkshader::evidence;
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string shader=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %tex DescriptorSet 2
+OpDecorate %tex Binding 9
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 0
+%uv = OpTypeVector %float 2
+%vec = OpTypeVector %float 4
+%img = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampler = OpTypeSampledImage %img
+%two = OpConstant %int 2
+%one = OpConstant %int 1
+%arr = OpTypeArray %sampler %two
+%ptr = OpTypePointer UniformConstant %arr
+%elem = OpTypePointer UniformConstant %sampler
+%result = OpTypePointer Output %vec
+%fn = OpTypeFunction %void
+%zero = OpConstant %float 0
+%null = OpConstantNull %vec
+%coord = OpConstantComposite %uv %zero %zero
+%tex = OpVariable %ptr UniformConstant
+%out = OpVariable %result Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%address = OpAccessChain %elem %tex %one
+%t = OpLoad %sampler %address
+%read = OpImageSampleImplicitLod %vec %t %coord
+OpStore %out %read
+OpReturn
+OpFunctionEnd
+)spv";
+ std::vector<uint32_t> code;
+ auto verify=[&](const std::string& text){
+  assert(tools.Assemble(text,&code)&&tools.Validate(code));
+  const auto bytes=uint32_t(code.size()*4);
+  const auto id=ms::vkcap::crc32c(0,code.data(),bytes);
+  Fragment route;
+  route.module={id,ms::crc32(reinterpret_cast<const uint8_t*>(code.data()),bytes),bytes,"main"};
+  route.textures.push_back({"ps-t0",{ResourceKind::Texture,2,9,1}});
+  assert(!verified(route,code,"other",id));
+  assert(!verified(route,code,"main",id+1));
+  route.textures[0].slot.element=0;
+  assert(!verified(route,code,"main",id));
+  route.textures[0].slot.element=1;
+  ++route.module.crc32;
+  assert(!verified(route,code,"main",id));
+  --route.module.crc32;
+  return verified(route,code,"main",id);
+ };
+ assert(verify(shader));
+ auto unused=shader;
+ unused.replace(unused.rfind("%read"),5,"%null");
+ assert(!verify(unused));
+ std::cout<<"Public shader evidence: PASS (entry, digest, descriptor array element, sampled color dataflow)\n";
+}
 static void vertexRegexModuleTrial(){
  using namespace ms::vkshader::regex;
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
@@ -5411,7 +5474,7 @@ int main(){
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- vertexRegexModuleTrial();
+ publicShaderProofTrial();vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();

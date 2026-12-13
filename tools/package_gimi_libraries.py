@@ -15,6 +15,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1] / "third_party/gimi-libraries"
 TEXT_BACKEND = Path(__file__).resolve().parent / "shaders/gimi_text.hlsl"
+SHADER_ALIASES = Path(__file__).resolve().with_name("public_shader_aliases.json")
 TEXTURE_ALIASES = Path(__file__).resolve().with_name("public_texture_aliases.json")
 TEXT_RENDER = "customshader\\gimiv8\\rendertext"
 
@@ -43,6 +44,35 @@ def public_texture_aliases():
         if item["android"] in seen or item["android"] == item["pc"] or not item["asset"]:
             raise ValueError(f"Ambiguous or redundant texture alias {item['android']}")
         seen.add(item["android"])
+    return entries
+
+
+def public_shader_aliases():
+    # Only reviewed captures enter the default pack. One PC shader may have
+    # multiple device variants, but an Android module cannot pick two rules.
+    catalog = json.loads(SHADER_ALIASES.read_text(encoding="utf-8"))
+    entries = catalog["fragments"]
+    if catalog["version"] != 1 or not isinstance(entries, list) or len(entries) > 512:
+        raise ValueError("Invalid public shader aliases")
+    seen = set()
+    for item in entries:
+        for field, digits in (("android", 8), ("crc32", 8), ("pc", 16)):
+            if not re.fullmatch(r"[0-9a-f]+", item[field]) or len(item[field]) != digits:
+                raise ValueError(f"Invalid shader alias {field}")
+        if (item["android"] in seen or not item["evidence"] or not item["entry"]
+                or not 20 <= item["bytes"] <= 4 << 20 or item["bytes"] % 4):
+            raise ValueError("Invalid or ambiguous public shader evidence")
+        seen.add(item["android"])
+        slots = set()
+        for texture in item["textures"]:
+            if texture["slot"] in slots or texture["region"] != "full":
+                raise ValueError("Ambiguous slot or unverified atlas")
+            for field, limit in (("slot", 127), ("set", 7), ("binding", 65535), ("element", 65535)):
+                if type(texture[field]) is not int or not 0 <= texture[field] <= limit:
+                    raise ValueError(f"Invalid texture binding {field}")
+            slots.add(texture["slot"])
+        if not 1 <= len(slots) <= 16:
+            raise ValueError("Missing public shader resource contract")
     return entries
 
 
@@ -300,6 +330,9 @@ def package(output):
         # The game loads the same component format it uses for the external Libraries directory.
         identity = hashlib.sha256(b"gibox-public-components-v2\0")
         aliases = public_texture_aliases()
+        shader_aliases = public_shader_aliases()
+        if shader_aliases:
+            identity.update(json.dumps(shader_aliases, sort_keys=True, separators=(",", ":")).encode())
         identity.update(json.dumps(aliases, sort_keys=True, separators=(",", ":")).encode())
         for entry in sorted(path for path in pack.rglob("*") if path.is_file()):
             identity.update(entry.relative_to(pack).as_posix().encode() + b"\0")
@@ -314,6 +347,7 @@ def package(output):
             "gpuShaderSources": shader_sources,
             "giboxCpuText": 1,
             "gpuTextureAliases": aliases,
+            **({"gpuShaderAliases": shader_aliases} if shader_aliases else {}),
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],
         })

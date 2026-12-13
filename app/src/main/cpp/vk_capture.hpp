@@ -526,6 +526,7 @@ private:
   uint64_t observedAt=0,checkedAt=0;
   std::vector<ResourceMatch> observed,vertexDescriptors,observerHits;
   uint64_t observerVersion=~0ull;
+  std::optional<uint32_t> fragmentHash;
   std::vector<Dependency> dependencies;
  };
  static constexpr uint32_t noWrite=~0u;
@@ -1184,16 +1185,17 @@ public:
  // registry, without putting pointers to library objects into command state.
  template<class Index>
  void boundObservationResources(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits,
-                                const TextureAliases* aliases=nullptr){
+                                const TextureAliases* aliases=nullptr,std::optional<uint32_t>* fragment=nullptr){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
   hits.clear();
   auto* state=drawResourcesLocked(command);
   if(!state)return;
   if(state->observerVersion!=registryVersion){
-   state->observerHits.clear();
+   state->observerHits.clear();state->fragmentHash.reset();
    for(const auto* resources:{&state->observed,&state->vertexDescriptors}){
     for(const auto& resource:*resources){
+     if(resource.slot.kind==ResourceKind::Shader&&resource.slot.binding==0x10)state->fragmentHash=resource.hash;
      if((resource.slot.kind==ResourceKind::Vertex||resource.slot.kind==ResourceKind::Texture)&&index.count(resource.hash))
       state->observerHits.push_back(resource);
      // Only a real sampled base subresource can supply an alias. Keep the
@@ -1219,6 +1221,7 @@ public:
    state->observerVersion=registryVersion;
   }
   hits=state->observerHits;
+  if(fragment)*fragment=state->fragmentHash;
  }
 private:
  Command* drawResourcesLocked(uintptr_t command){
@@ -1939,6 +1942,43 @@ public:
   if(command&&(!dst.matches.empty()||gpuEnabled())&&(indexType==0||indexType==1)&&drawBindings.size()<512)
    drawBindings.emplace(command,IndexBinding{buffer,dst.generation,offset,indexType==0?2u:4u});
  }
+ // A sampled descriptor may itself be an array element. Never treat an
+ // arbitrary image layer, mip, atlas rectangle, or another binding as ps-tN.
+ std::optional<ObservationIdentity> sampledObservation(uintptr_t command,const ResourceSlot& slot,const TextureAliases& aliases,
+                                                        const std::vector<ResourceMatch>& hits){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);
+  if(cmd==commands.end()||pendingOverflow.count(command)||slot.kind!=ResourceKind::Texture)return {};
+  const auto& graphics=cmd->second.graphics;
+  const auto ref=descriptorResource(graphics,slot);
+  if(!ref)return {};
+  const auto at=views.find(ref->handle);
+  if(at==views.end()||at->second.id!=ref->generation)return {};
+  const auto& v=at->second;
+  if(v.mip||v.layer||!v.texture2D)return {};
+  const auto image=images.find(v.image);
+  if(image==images.end())return {};
+  const auto& img=image->second;
+  if(img.generation!=v.generation||img.dimensions!=2||img.layers!=1||img.depth!=1||img.samples!=1)return {};
+  const auto hash=textureResource(command,ref->handle,ref->generation);
+  if(!hash)return {};
+  std::optional<uint32_t> pc;
+  // A full D3D resource descriptor hash and its raw CRC can both exist. A
+  // collision between two distinct filter rules is not a slot mapping.
+  for(const auto& hit:hits){
+   if(!(hit.slot==slot)||hit.raw.value_or(hit.hash)!=*hash)continue;
+   if(pc&&pc!=hit.hash)return {};
+   pc=hit.hash;
+  }
+  if(const auto alias=aliases.find(*hash);alias!=aliases.end()){
+   const auto& shape=alias->second;
+   if(img.format!=shape.format||img.width!=shape.width||img.height!=shape.height||img.mips!=shape.mips)return {};
+   if(pc&&pc!=shape.pc)return {};
+   pc=shape.pc;
+  }
+  const auto& set=graphics.sets.at(slot.set);
+  return ObservationIdentity{{slot,pc.value_or(*hash),*hash},v.image,v.generation,0,ref->handle,ref->generation,set.handle,set.generation};
+ }
  std::optional<ObservationIdentity> observationIdentity(uintptr_t command,const ResourceMatch& match){
   std::lock_guard<std::mutex> lock(m);
   ObservationIdentity result{match};
@@ -2147,8 +2187,13 @@ public:
   if(inspectResources){++imageUploads;if(result.tiles)++imageTiles;else if(!result.hash){++imageUnknown;++imageMisses[miss];}}
   saveWrite(command,result);
  }
- void shaderCreated(uint64_t handle,const void* data,size_t size){std::lock_guard<std::mutex> l(m);shaders.erase(handle);
-  if(data&&size&&size<=maxBlob)shaders.emplace(handle,crc32c(0,data,size));}
+ std::optional<uint32_t> shaderCreated(uint64_t handle,const void* data,size_t size){
+  std::optional<uint32_t> digest;
+  if(data&&size&&size<=maxBlob)digest=crc32c(0,data,size);
+  std::lock_guard<std::mutex> l(m);
+  if(digest)shaders.insert_or_assign(handle,*digest);else shaders.erase(handle);
+  return digest;
+ }
  void shaderDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);shaders.erase(handle);}
  void pipelineCreated(uint64_t handle,uint64_t layout,const std::vector<std::pair<unsigned,uint64_t>>& stages){std::lock_guard<std::mutex> l(m);
   auto& pipeline=pipelines[handle];pipeline={layout,{},++resourceVersion};

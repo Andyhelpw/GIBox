@@ -221,6 +221,7 @@ struct Stage {
  std::vector<uint32_t> code;
  Interface bindings;
  bool positiveViewport=false;
+ std::optional<uint32_t> capturedHash{};
  std::shared_ptr<std::atomic<size_t>> capturedBytes;
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };

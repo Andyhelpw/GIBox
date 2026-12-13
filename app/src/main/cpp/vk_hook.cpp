@@ -52,6 +52,7 @@
 #include "ui_input.hpp"
 #include "vk_attachments.hpp"
 #include "vk_custom_shader.hpp"
+#include "vk_public_shader.hpp"
 #endif
 
 #if !defined(VK_VERSION_1_4) && defined(VK_KHR_map_memory2)
@@ -972,6 +973,11 @@ struct PublicIni {
    return true;
   }
  };
+ struct Fragment {
+  customShader::evidence::Fragment evidence;
+  std::vector<Observer> observers;
+ };
+ std::unordered_map<uint32_t,Fragment> fragments;
  std::vector<migoto::IniFile> files;
  std::string persistFile;
  std::shared_ptr<const migoto::CpuBuffers> cpuBuffers;
@@ -986,7 +992,7 @@ struct PublicIni {
  ms::vkcap::TextureAliases textureAliases;
  std::map<std::string,int> priorities;
  std::set<std::string> filterSections;
- bool observesResources()const{return !indexObservers.empty()||!resourceObservers.empty();}
+ bool observesResources()const{return !indexObservers.empty()||!resourceObservers.empty()||!fragments.empty();}
  std::array<uint32_t,2> observerStages{};
  std::set<std::string> observedSections;
  std::set<std::string> observationScopes,namespaces;
@@ -1002,6 +1008,8 @@ struct PublicIni {
 struct PublicResourceCall {
  struct Hit {const PublicIni::Observer* rule;ms::vkcap::ObservationIdentity id;};
  std::vector<Hit> hits;
+ const PublicIni::Fragment* shader=nullptr; // owned by PublicRecording::program
+ std::vector<ms::vkcap::ObservationIdentity> samples;
  migoto::DrawArguments args;
  std::optional<std::array<uint32_t,2>> extent;
  std::map<std::string,float> filters;
@@ -1691,6 +1699,7 @@ struct ShaderPipelines {
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
  struct EvidenceStage {customShader::StagePtr module;std::string entry;};
  std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
+ std::unordered_map<VkPipeline,const PublicIni::Fragment*> verifiedFragments;
  std::map<VkPipeline,SceneShader> sceneShaders;
  std::unordered_set<VkPipeline> dynamicFragmentRate;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
@@ -1852,12 +1861,37 @@ struct TintDevice {
  double nextLogicStatus=0;
  std::chrono::steady_clock::time_point logicEpoch=std::chrono::steady_clock::now();
 };
+// Protected by the same lock as pipeline publication. No reflection or
+// structural analysis on the draw path, including after hot reload.
+void verifyPublicFragment(ShaderPipelines& shaders,VkPipeline pipeline,const customShader::Graphics& recipe,
+                          const PublicIni& program){
+ const auto& stage=recipe.stages[1];
+ if(!stage.module||!stage.module->capturedHash||!stage.entries.empty()||!stage.specialization.empty())return;
+ const auto id=*stage.module->capturedHash;
+ const auto it=program.fragments.find(id);
+ if(it==program.fragments.end())return;
+ if(customShader::evidence::verified(it->second.evidence,stage.module->code,stage.entry,id)){
+  shaders.verifiedFragments[pipeline]=&it->second;
+ }else{T().noteTextureEvent("vulkan-public-observation","着色器入口、资源槽或数据流无法验证，跳过 "+it->second.evidence.pc);}
+}
 struct TintState {
+ std::shared_ptr<const PublicIni> fragmentProgram;
  std::mutex mutex;std::map<VkDevice,TintDevice> devices;
  std::map<VkCommandBuffer,std::pair<VkDevice,TintCmd>> commands;
  std::map<VkQueue,std::pair<VkDevice,uint32_t>> queues;
 };
 TintState& tintState(){static TintState state;return state;}
+void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicIni>& program){
+ const auto* next=program&&!program->fragments.empty()?program.get():nullptr;
+ if(next==state.fragmentProgram.get())return;
+ for(auto& device:state.devices)device.second.shaders.verifiedFragments.clear();
+ state.fragmentProgram=next?program:nullptr;
+ if(!next)return;
+ for(auto& device:state.devices){
+  auto& shaders=device.second.shaders;
+  for(auto& [pipeline,recipe]:shaders.originals)verifyPublicFragment(shaders,pipeline,*recipe,*next);
+ }
+}
 std::array<std::shared_ptr<ms::Texture>,2> paimonPixels; // immutable after startup
 ms::VulkanSkinPayload paimonSkin; // immutable after startup
 std::vector<SharedSkin> sharedSkins;
@@ -4551,7 +4585,8 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
 }
 ::VkResult tintOnCreateShaderModule(VkDevice d,const VkShaderModuleCreateInfo* p,const VkAllocationCallbacks* a,VkShaderModule* out){
  auto r=tintCreateShaderModule.load()(d,p,a,out);
- if(r==VK_SUCCESS&&T().gpuEnabled()&&p&&out)T().shaderCreated(gpuHandle(*out),p->pCode,p->codeSize);
+ std::optional<uint32_t> hash;
+ if(r==VK_SUCCESS&&T().gpuEnabled()&&p&&out)hash=T().shaderCreated(gpuHandle(*out),p->pCode,p->codeSize);
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& modules=dev.materialShaders;modules.erase(*out);
   auto& capture=dev.shaders;
   capture.modules.erase(*out);
@@ -4559,7 +4594,7 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
      p->codeSize<=customShader::maxModuleBytes&&
      capture.capturedBytes->load(std::memory_order_relaxed)+p->codeSize<=ShaderPipelines::maxCapturedBytes){
    auto stage=std::make_shared<customShader::Stage>();
-   stage->code.assign(p->pCode,p->pCode+p->codeSize/4);
+   stage->code.assign(p->pCode,p->pCode+p->codeSize/4);stage->capturedHash=hash;
    stage->capturedBytes=capture.capturedBytes;capture.capturedBytes->fetch_add(p->codeSize,std::memory_order_relaxed);
    capture.modules.emplace(*out,std::move(stage));
   }
@@ -5201,7 +5236,7 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
  }
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];for(uint32_t i=0;i<n;i++)if(out[i]){
   dev.pipelines.erase(out[i]);dev.textureSlots.erase(out[i]);dev.vertexFormats.erase(out[i]);dev.skin.graphics.erase(out[i]);
-  dev.shaders.evidenceStages.erase(out[i]);
+  dev.shaders.evidenceStages.erase(out[i]);dev.shaders.verifiedFragments.erase(out[i]);
   dev.shaders.sceneShaders.erase(out[i]);
   if(T().renderTextures){
    dev.pipelines[out[i]]=p[i].layout;
@@ -5222,6 +5257,7 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
     const auto* attachments=pass!=recipes.attachments.end()&&p[i].subpass<pass->second.size()?&pass->second[p[i].subpass]:nullptr;
     if(auto recipe=customShader::Graphics::capture(p[i],recipes.modules,attachments)){
      if(auto layout=recipes.layouts.find(p[i].layout);layout!=recipes.layouts.end()){recipe->layout=layout->second;}
+     if(s.fragmentProgram)verifyPublicFragment(recipes,out[i],*recipe,*s.fragmentProgram);
      recipes.originals.emplace(out[i],std::move(recipe));
     }
    }
@@ -5254,7 +5290,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
   dev.shaders.sceneShaders.erase(pipeline);
-  dev.shaders.evidenceStages.erase(pipeline);
+  dev.shaders.evidenceStages.erase(pipeline);dev.shaders.verifiedFragments.erase(pipeline);
   dev.shaders.dynamicFragmentRate.erase(pipeline);
   if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
@@ -6231,6 +6267,18 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
    draw.call["instance_count"]=float(args.instances);draw.call["first_instance"]=float(args.firstInstance);
    if(call->extent)draw.renderTargetSize=[size=call->extent]{return size;};
    std::vector<const PublicResourceCall::Hit*> valid;
+   std::vector<PublicResourceCall::Hit> shaderRules;
+   if(call->shader&&std::all_of(call->samples.begin(),call->samples.end(),[](const auto& id){return T().observationCurrent(id);})){
+    const auto& shader=*call->shader;
+    for(size_t i=0;i<call->samples.size();++i)
+     draw.bindings.emplace(shader.evidence.textures.at(i).pc,migoto::Ref::game(call->samples[i].resource.hash));
+    const ms::vkcap::ObservationIdentity identity{{{ResourceKind::Shader,0,VK_SHADER_STAGE_FRAGMENT_BIT},shader.evidence.module.crc32c}};
+    for(const auto& rule:shader.observers){
+     if(rule.filter)draw.call["ps"]=*rule.filter;
+     shaderRules.push_back({&rule,call->samples.empty()?identity:call->samples.front()});
+    }
+    for(const auto& hit:shaderRules)valid.push_back(&hit);
+   }
    for(const auto& hit:call->hits){
     if(!T().observationCurrent(hit.id)){
      if(debug)warn(hit.rule->section+"：提交时资源身份或内容已变化");
@@ -6388,14 +6436,35 @@ struct PublicPass {
      collect(library.indexObservers,hit,index.first,index.upload);
      collect(library.resourceObservers,hit,index.first,index.upload);
     }
-    if(!library.resourceObservers.empty()){
-     std::vector<ms::vkcap::ResourceMatch> hits;
-     T().boundObservationResources(gpuHandle(command),library.resourceObservers,hits,&library.textureAliases);
-     for(const auto& hit:hits)collect(library.resourceObservers,hit,draw.first);
+    std::optional<uint32_t> fragment;
+    std::vector<ms::vkcap::ResourceMatch> resources;
+    if(!library.resourceObservers.empty()||!library.fragments.empty()){
+     T().boundObservationResources(gpuHandle(command),library.resourceObservers,resources,&library.textureAliases,&fragment);
+     for(const auto& hit:resources)collect(library.resourceObservers,hit,draw.first);
+    }
+    if(fragment&&!library.fragments.empty()&&library.fragments.count(*fragment)){
+     tintObserve([&](auto& state){
+      if(state.fragmentProgram!=publicObservers)return;
+      const auto at=state.commands.find(command);
+      if(at==state.commands.end())return;
+      auto& projections=state.devices.at(at->second.first).shaders.verifiedFragments;
+      const auto it=projections.find(at->second.second.pipeline);
+      if(it==projections.end()||it->second->evidence.module.crc32c!=*fragment)return;
+      const auto& shader=*it->second;
+      std::vector<ms::vkcap::ObservationIdentity> samples;
+      for(const auto& sample:shader.evidence.textures){
+       const auto id=T().sampledObservation(gpuHandle(command),sample.slot,library.textureAliases,resources);
+       if(!id)return;
+       samples.push_back(*id);
+      }
+      if(!resourceCall)resourceCall=std::make_shared<PublicResourceCall>();
+      resourceCall->shader=&shader;
+      resourceCall->samples=std::move(samples);
+     });
     }
     if(resourceCall){
      auto& hits=resourceCall->hits;
-     if(std::none_of(hits.begin(),hits.end(),[](const auto& hit){return hit.rule->commands;})){
+     if(!resourceCall->shader&&std::none_of(hits.begin(),hits.end(),[](const auto& hit){return hit.rule->commands;})){
       resourceCall.reset();
      }else{
       const auto priority=[&](const std::string& name){
@@ -14396,9 +14465,11 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   cpuBuffers->try_emplace(name,std::shared_ptr<const Bytes>(asset,&asset->bytes));
  }
  if(!cpuBuffers->empty()){program->cpuBuffers=std::move(cpuBuffers);}
+ std::map<std::string,std::vector<PublicIni::Observer>> shaderCandidates;
  for(const auto& entry:program->prepared->ini.sections){
   const auto& key=entry.first;
   const auto& section=entry.second;
+  std::string pcShader;
   const bool shaderOverride=migoto::istarts(key,"ShaderOverride");
   if(!shaderOverride&&!migoto::istarts(key,"TextureOverride"))continue;
   std::string selector;
@@ -14409,6 +14480,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
    const auto name=migoto::lower(line.key);
    if(name=="match_vulkan"){mapped=true;selector=migoto::lower(migoto::trim(line.val));}
    else if(name=="hash"&&!shaderOverride){hash=vkcap::drawHash(migoto::trim(line.val));}
+   else if(name=="hash"){pcShader=migoto::lower(migoto::trim(line.val));}
    else if(name=="filter_index"&&shaderOverride){
     float value;size_t used=0;
     const auto number=migoto::trim(line.val);
@@ -14442,6 +14514,12 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
    program->observedSections.insert(key);
    program->observationScopes.insert(migoto::lower(section.ns));
   };
+  if(!mapped&&shaderOverride){
+   if(pcShader.size()!=16||!commands||!migoto::observationCommands(*commands))continue;
+   route.commands=true;route.filter=filter;
+   shaderCandidates[pcShader].push_back(std::move(route));
+   continue;
+  }
   if(!mapped){
    if(!hash||!commands||!migoto::observationCommands(*commands))continue;
    route.commands=true;
@@ -14518,6 +14596,34 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
    require(verified.emplace(*android,shape).second,"纹理映射存在歧义");
   }
   program->textureAliases=std::move(verified);
+ }catch(const std::exception& ex){T().noteTextureEvent("vulkan-public-observation",ex.what());}
+ if(manifest.at("gpuShaderAliases").type!=Json::Null)try{
+  std::unordered_map<uint32_t,PublicIni::Fragment> verified;
+  for(const auto& entry:jarr(manifest,"gpuShaderAliases",0,512)){
+   PublicIni::Fragment route;
+   auto& mapping=route.evidence;
+   mapping.pc=jstr(entry,"pc",16);
+   const auto android=vkcap::drawHash(jstr(entry,"android",8)),check=vkcap::drawHash(jstr(entry,"crc32",8));
+   require(android&&check&&mapping.pc.size()==16&&mapping.pc.find_first_not_of("0123456789abcdef")==std::string::npos&&
+           !jstr(entry,"evidence",256).empty(),"着色器映射缺少可信来源");
+   mapping.module={*android,*check,uint32_t(juint(entry,"bytes",20,customShader::maxModuleBytes)),jstr(entry,"entry",128)};
+   std::set<std::string> slots;
+   for(const auto& sample:jarr(entry,"textures",0,16)){
+    const auto pc="ps-t"+std::to_string(juint(sample,"slot",0,127));
+    require(slots.insert(pc).second&&jstr(sample,"region",16)=="full","公共纹理槽存在歧义或缺少有效采样范围");
+    mapping.textures.push_back({pc,{ResourceKind::Texture,uint32_t(juint(sample,"set",0,7)),
+      uint32_t(juint(sample,"binding",0,65535)),uint32_t(juint(sample,"element",0,65535))}});
+   }
+   const auto found=shaderCandidates.find(mapping.pc);
+   if(found==shaderCandidates.end())continue;
+   route.observers=found->second;
+   require(!mapping.textures.empty()&&verified.emplace(*android,std::move(route)).second,"公共着色器映射冲突或为空");
+  }
+  program->fragments=std::move(verified);
+  for(const auto& fragment:program->fragments)for(const auto& route:fragment.second.observers){
+   program->observedSections.insert(migoto::lower(route.section));
+   if(const auto* section=program->prepared->ini.find(route.section))program->observationScopes.insert(migoto::lower(section->ns));
+  }
  }catch(const std::exception& ex){T().noteTextureEvent("vulkan-public-observation",ex.what());}
  try{T().rememberLogic(program->persistFile,{"",ms::readLogicPersist(program->persistFile,"")},false);}catch(const std::exception&){}
  cachedKey=key;cached=program;
@@ -16179,6 +16285,7 @@ std::vector<std::string> publishVulkanRegistry(bool enabled,const std::vector<st
  texturePrograms.swap(next->textures);textureIBPrograms.swap(next->textureIB);
  indexTextureHashes();
  publicObservers=std::move(next->observers);
+ tintObserve([&](auto& state){publishPublicFragments(state,publicObservers);});
  ++T().registryVersion;
  T().setSkinReplacement(enabled,true,selected);T().setRenderReplacement(enabled,selected,fit);
  if(resetAnimation||!guardedSkins.empty()){
