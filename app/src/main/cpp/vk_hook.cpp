@@ -1056,6 +1056,7 @@ struct TextureProgram {
  std::map<std::string,std::vector<std::array<unsigned,3>>> images;
  std::map<std::string,std::string> linearAlternative;
  std::string persistFile,bundleSession;
+ std::shared_ptr<const ms::MaterialCalls> bundleMaterials;
  bool loading=false;
  std::optional<Original> original;
 };
@@ -1526,6 +1527,7 @@ struct SharedSkin {
   return {};
  }
  std::string persistFile,bundleSession;
+ std::shared_ptr<const ms::MaterialCalls> bundleMaterials;
  std::vector<SkinLogicPass> logicPasses;
  bool requireInputEvidence=false;
  std::optional<std::pair<uint32_t,uint32_t>> pcSkinInputs;
@@ -1900,6 +1902,19 @@ Profiles selectedProfiles(const Profiles& candidates,const Profiles& selected){
  std::set_intersection(candidates.begin(),candidates.end(),selected.begin(),selected.end(),std::inserter(out,out.end()));
  return out;
 }
+// The same IB upload can identify every mutually exclusive branch in a bundle.
+// Demand loading must respect the same selection as the draw and warm paths.
+Profiles selectedSkinUploads(const Profiles& candidates){
+ if(candidates.empty())return {};
+ const auto active=std::atomic_load(&T().activeSkins);
+ const auto frames=std::atomic_load(&T().skinFrames);
+ Profiles out;
+ for(auto profile:candidates){
+  if(!active->count(profile)||(frames&&!frames->allows(profile)))continue;
+  out.insert(frames?frames->resolve(profile):profile);
+ }
+ return out;
+}
 VkImageView skinImage(TextureUpload& upload,unsigned id);
 std::set<unsigned> selectedSkinImages(TintDevice& device,unsigned profile);
 std::optional<size_t> desiredSkinFrame(const ms::AnimationSpec& spec,const SharedSkin& skin,ms::LogicDriver& driver){
@@ -1991,6 +2006,23 @@ struct Catalog : ms::vkcap::Registration {
  std::vector<uint32_t> probes;
  std::vector<std::string> notes;
 };
+// A texture companion can start the shared engine before any mesh is drawn.
+// Resolve the complete package ABI before Engine::load compiles run commands.
+void prepareBundleMaterials(Catalog& package,const std::string& session){
+ if(session.empty())return;
+ auto calls=std::make_shared<ms::MaterialCalls>();
+ std::set<const ms::LogicSpec*> seen;
+ for(const auto& skin:package.skins){
+  if(skin.bundleSession!=session||!skin.logic||!seen.insert(skin.logic.get()).second)continue;
+  for(const auto& [name,fields]:skin.logic->materialCalls){
+   const auto [at,added]=calls->emplace(name,fields);
+   if(!added&&at->second!=fields)throw std::runtime_error("共享 INI 材质入口定义冲突："+name);
+  }
+ }
+ if(calls->empty())return;
+ for(auto& skin:package.skins)if(skin.bundleSession==session)skin.bundleMaterials=calls;
+ for(auto& program:package.textures)if(program.bundleSession==session)program.bundleMaterials=calls;
+}
 struct StagedCatalog : Catalog {
  std::shared_ptr<const PublicIni> observers;
  std::vector<std::string> selected,compatibility;
@@ -4044,7 +4076,7 @@ void serviceUploads(VkQueue queue){
    if(staging){serviceStagedCatalog(d,it->second);}
    if(!staging){prepareIniBuffer(d,dev,dev.warmIniBuffers);}
    prepareTexelView(d,dev);
-   const auto interested=selectedProfiles(seen,*std::atomic_load(&T().activeSkins));
+   const auto interested=selectedSkinUploads(seen);
    if(!interested.empty()){
     for(unsigned profile:interested){
      if(sharedSkins[profile].animated){it->second.skinPreload.insert(profile);}
@@ -6838,7 +6870,8 @@ std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles&
  }
  return T().publicEnabled?publicObservers:nullptr;
 }
-std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,const std::string& session){
+std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,const std::string& session,
+                                                         const std::shared_ptr<const ms::MaterialCalls>& materials){
  if(session.empty())return {std::make_shared<migoto::Engine>(),false};
  for(auto it=device.bundleLogic.begin();it!=device.bundleLogic.end();){
   if(it->second.expired()){it=device.bundleLogic.erase(it);}else{++it;}
@@ -6846,12 +6879,13 @@ std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,
  auto& cached=device.bundleLogic[session];
  if(auto ready=cached.lock())return {std::move(ready),true};
  auto engine=std::make_shared<migoto::Engine>();
+ if(materials)engine->materialCalls=*materials;
  cached=engine;
  return {std::move(engine),false};
 }
 SkinLogic& skinLogicFor(TintDevice& device,const SharedSkin& skin){
  if(auto previous=device.logic.find(skin.logic.get());previous!=device.logic.end())return previous->second;
- auto [engine,ready]=bundleEngine(device,skin.bundleSession);
+ auto [engine,ready]=bundleEngine(device,skin.bundleSession,skin.bundleMaterials);
  const auto source=liveLogic(skin)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
  return device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,
   source,publicLogic(device,skin.publicIni),skin.bundleSession,std::move(engine),ready).first->second;
@@ -7699,7 +7733,7 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
  const bool initial=!logic.initialized;
  std::map<std::string,float> saved;
  if(initial){
-  auto [engine,ready]=bundleEngine(device,original?program.bundleSession:std::string{});
+  auto [engine,ready]=bundleEngine(device,original?program.bundleSession:std::string{},program.bundleMaterials);
   logic.instance=std::move(engine);
   saved=T().savedLogic(program.persistFile,"").value_or(std::map<std::string,float>{});
   if(original){
@@ -16012,8 +16046,9 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
     else{
      const auto session=name+"@"+jstr(JsonParser(text(dir+"/bundle.json")).parse(),"generation",64);
      for(const auto& part:modelBundleParts(dir)){registerPart(part,session);}
+     prepareBundleMaterials(prepared.content,session);
     }
-   }catch(const std::exception& e){prepared.content.notes.push_back("vulkan-reload-error "+name+"："+e.what());}
+   }catch(const std::exception& e){prepared.content=Catalog{};prepared.content.notes.push_back("vulkan-reload-error "+name+"："+e.what());}
    cached=std::move(prepared);
   }
   auto buffers=sharedBuffers;

@@ -114,10 +114,15 @@ public:
    if(source==Source::Replay){migoto::texFx::addComponentGeometry(files);}
    files.insert(files.end(),libraries.begin(),libraries.end());
    engine.linkPublic(std::move(publicScope));
-   engine.materialCalls=spec.materialCalls;engine.load(files,source==Source::VulkanModel);engine.start(persisted);
+   engine.materialCalls.insert(spec.materialCalls.begin(),spec.materialCalls.end());
+   engine.load(files,source==Source::VulkanModel);engine.start(persisted);
   }else{
    require(source==Source::VulkanModel,"共享 INI 只支持实时模型");
-   engine.materialCalls.insert(spec.materialCalls.begin(),spec.materialCalls.end());
+   // A compiled run command cannot be relinked by adding entries after load.
+   for(const auto& [name,fields]:spec.materialCalls){
+    const auto declared=engine.materialCalls.find(name);
+    require(declared!=engine.materialCalls.end()&&declared->second==fields,"共享 INI 尚未登记材质入口："+name);
+   }
   }
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);

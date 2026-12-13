@@ -5223,6 +5223,41 @@ endif
 }
 static void sharedBundleIniTrial(){
  using namespace ms;
+ // A texture package can run Present first. Its sibling's packed material ABI
+ // must be available when the shared INI is parsed, not after the first draw.
+ {
+  Catalog package;
+  const std::string source=R"ini([TextureOverridePart]
+hash = 1234abba
+Resource\Shared\Albedo = ref ResourcePaint
+run = CommandList\Shared\Apply
+drawindexed = 3,0,0
+[ResourcePaint]
+filename = paint.dds
+)ini";
+  auto mesh=std::make_shared<LogicSpec>();
+  mesh->files={{"parts.ini","logic/0.ini",source}};
+  mesh->materialCalls["commandlist\\shared\\apply"]["mat-diffuse"]="resource\\shared\\albedo";
+  auto& skin=package.skins.emplace_back();
+  skin.logic=mesh;skin.bundleSession="mixed";
+  auto& texture=package.textures.emplace_back();
+  texture.bundleSession="mixed";texture.original.emplace();
+  texture.original->files.push_back({"parts.ini",source});
+  prepareBundleMaterials(package,"mixed");
+  for(bool textureFirst:{false,true}){
+   TintDevice test;
+   TintDevice::TextureLogic layer;
+   if(textureFirst)syncTextureLogic(test,layer,texture,0,true);
+   auto& driver=skinLogicFor(test,skin).driver;
+   if(!textureFirst)syncTextureLogic(test,layer,texture,0,true);
+   assert(&driver.core()==&layer.engine());
+   migoto::DrawInfo draw;draw.live=true;draw.packedMaterials=true;
+   draw.bindings["ib"]=migoto::Ref::game(0x1234abba);draw.checks={"ib"};
+   const auto result=driver.core().draw(draw);
+   assert(!result.unsupported&&result.draws.size()==1);
+   assert(result.draws.front().bindings.at("mat-diffuse").kind==migoto::Ref::Mod);
+  }
+ }
  TintDevice device;
  SharedSkin a,b;
  a.bundleSession=b.bundleSession="same-archive";
@@ -5264,16 +5299,19 @@ $choice = $choice + 1
  const uintptr_t cb=0x8f230;
  auto frames=T().recordingSkinFrames(cb);
  assert(!frames->allows(0)&&!frames->allows(1));
+ assert(selectedSkinUploads({0,1}).empty());
  T().beginCommands(cb);
  selectSkinFrames(&device,true);
  frames=T().recordingSkinFrames(cb);
  assert(frames->allows(0)&&!frames->allows(1));
+ assert(selectedSkinUploads({0,1,2})==Profiles{0});
  early.driver.present(2);
  selectSkinFrames(&device,true);
  assert(T().recordingSkinFrames(cb)==frames);
  T().beginCommands(cb);
  frames=T().recordingSkinFrames(cb);
  assert(!frames->allows(0)&&frames->allows(1));
+ assert(selectedSkinUploads({0,1,2})==Profiles{1});
  early.driver.present(3);
  selectSkinFrames(&device,true);
  T().beginCommands(cb);
