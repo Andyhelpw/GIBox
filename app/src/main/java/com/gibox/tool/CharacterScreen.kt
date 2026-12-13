@@ -42,7 +42,7 @@ internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
         }
     }
     Page(title, state::back, topContent = {
-        if (!group?.mods.isNullOrEmpty()) SearchControl(query, { query = it }, "搜索这个角色的 MOD")
+        if (!group?.mods.isNullOrEmpty()) SearchControl(query, { query = it }, "搜索该角色的 MOD")
     }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding),
             overscrollEffect = rememberCouiOverscrollEffect()) {
@@ -52,13 +52,13 @@ internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
                     ActionRow(if (pending) "等待采集" else "重新采集骨骼", state.boneRefreshMessage(id),
                         enabled = !pending && state.busy == null) { state.confirmBoneRefresh(id) }
                     Divider()
-                    ActionRow("导出骨骼（可补充内置表）", enabled = state.busy == null) { state.exportCharacterBones(id) }
+                    ActionRow("导出骨骼", enabled = state.busy == null) { state.exportCharacterBones(id) }
                 }
             }
             if (mods.isEmpty()) item {
                 Footer(text = when {
                     !state.libraryReady -> "正在读取模组…"
-                    filter.isEmpty() -> "这个角色下没有 MOD 了"
+                    filter.isEmpty() -> "这个角色没有 MOD"
                     else -> "没有找到“$filter”"
                 })
             }

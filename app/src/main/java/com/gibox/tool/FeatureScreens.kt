@@ -98,7 +98,7 @@ internal fun FeatureResults(state: AppState, query: String, open: (Feature) -> U
         }
     }
     ClientRow(state)
-    if (results.isEmpty()) Footer(text = if (query.isBlank()) "搜索模组管理、辅助功能、设置或关于" else "没有找到相关功能")
+    if (results.isEmpty()) Footer(text = if (query.isBlank()) "可搜索模组 辅助功能以及设置" else "没有找到相关功能")
     else Group {
         results.forEachIndexed { index, feature ->
             if (index > 0) Divider()
@@ -155,9 +155,9 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {
-                    "match" -> "模型上传时计算 hash，匹配角色、NPC 和怪物部件；可常开"
-                    "collect" -> "匹配并记录出现过的网格；采集完成后改回匹配"
-                    "full" -> "计算全部 hash 并记录诊断报告，开销较大"
+                    "match" -> "模型上传时计算 hash 匹配角色 NPC 和怪物部件"
+                    "collect" -> "匹配并记录出现过的网格"
+                    "full" -> "计算全部 hash 并记录诊断报告"
                     else -> "仅使用内置和本机已采集的 hash 表"
                 } + "。重启游戏后生效", modifier = focusRow("hash 模式", target), change = state::setHashMode)
         }

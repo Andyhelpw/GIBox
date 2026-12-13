@@ -88,7 +88,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 }.distinct()
                 if (candidates.isNotEmpty()) Footer(text = "候选目标 ${candidates.joinToString("、")}")
                 Divider()
-                ActionRow(if (mod.converted) "重新转换" else "转换", "源文件变更后重新转换") { state.reconvert(mod) }
+                ActionRow(if (mod.converted) "重新转换" else "转换", "mod修改后需重新转换") { state.reconvert(mod) }
             }
             if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 方案") {
                 ChoiceRow("转换方案", modelDetails.scheme, modelDetails.schemes,
@@ -135,12 +135,12 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 Divider()
             }
             ActionRow(
-                "删除", if (source != null) "删除 Mods 里的副本和转换好的模型" else "删除转换好的模型",
+                "删除", if (source != null) "删除原 Mod 和已转换的模型" else "删除转换完成的模型",
                 Glyph.Delete, titleColor = CouiDialogDefaults.themeColors().destructive,
             ) {
                 state.delete(mod)
             }
         }
-        if (source == null) Footer(text = "手动转换的模型没有源文件，可以启停及删除。要重新转换请重新导入 MOD。")
+        if (source == null) Footer(text = "手动转换的模型不保存源文件 如需再次转换请重新导入")
     }
 }
