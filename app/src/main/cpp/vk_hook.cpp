@@ -1306,6 +1306,7 @@ struct SkinLogicPass {
  std::map<std::string,SharedSkinDraw,std::less<>> convertedLayers{};
  struct Slice {ms::Submesh source;size_t row;};
  std::map<std::string,std::optional<size_t>,std::less<>> drawRows{};
+ std::map<std::string,std::optional<size_t>,std::less<>> withoutAttributes{};
  std::map<std::string,std::vector<Slice>,std::less<>> drawSlices{};
  bool resourceRowsOnly=false;
  const ms::LogicSpec::Pass* inputPass=nullptr;
@@ -1454,14 +1455,41 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
    }
   }
  }
+ // Depth and motion passes can omit the attribute stream. Index the exact
+ // remaining inputs once, without synthesizing a VB hash or running its INI.
+ const auto fields=logic.parts.find(route.pass->name);
+ if(!route.inputPass||fields==logic.parts.end()||!route.pass->bindings.count("vb1"))return;
+ if(std::none_of(fields->second.begin(),fields->second.end(),[&](const auto& f){
+  return f.name=="texcoord"&&f.pass==route.pass->name&&f.slot=="vb1";
+ }))return;
+ constexpr std::string_view marker=";texcoord=";
+ for(const auto& [key,row]:route.drawRows){
+  const auto at=key.find(marker);
+  if(at==key.npos||key.find('|')!=key.size()-1||!migoto::startsWith(key,"kind=drawindexed;")||
+     size_t(std::count(key.begin(),key.end(),';'))!=fields->second.size()+4)continue;
+  const auto start=at+marker.size(),end=key.find(';',start);
+  if(end==key.npos||key.compare(start,5,"file:")!=0)continue;
+  auto projected=key;projected.replace(start,end-start,"-");
+  auto [prior,added]=route.withoutAttributes.try_emplace(std::move(projected),row);
+  if(!added&&prior->second&&(!row||!samePackedRange(draws[*prior->second],draws[*row])))prior->second.reset();
+ }
 }
 bool selectPackedRows(const SkinLogicPass& route,const ms::LogicDriver::LiveDraw& draw,
-                      const std::vector<SharedSkinDraw>& rows,std::vector<SharedSkinDraw>& selected){
+                      const std::vector<SharedSkinDraw>& rows,std::vector<SharedSkinDraw>& selected,unsigned vertexBindings=~0u){
  if(draw.packedSignatureEnds.size()!=draw.packed)return false;
  size_t begin=draw.original?9:0;
  for(const auto end:draw.packedSignatureEnds){
   if(end<=begin||end>draw.signature.size())return false;
-  const auto row=findPackedRow(route,std::string_view(draw.signature).substr(begin,end-begin),rows);
+  const auto key=std::string_view(draw.signature).substr(begin,end-begin);
+  auto row=findPackedRow(route,key,rows);
+  if(!row&&(vertexBindings&3u)==1u&&draw.shaderCalls.empty()&&draw.texFxRequests.empty()&&
+     !route.withoutAttributes.empty()&&!route.drawRows.count(key)){
+   const auto at=route.withoutAttributes.find(key);
+   if(at!=route.withoutAttributes.end()&&at->second){
+    const auto& source=rows[*at->second];
+    row=SharedSkinDraw{source.range,{},source.images,source.flippedUv};
+   }
+  }
   if(!row)return false;
   selected.push_back(std::move(*row));
   begin=end;
@@ -13045,7 +13073,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selection.packed){
      const auto& route=profile.logicPasses[shared.slot];
      const auto& converted=profile.iniDraws[shared.slot];
-     if(!selectPackedRows(route,selection,converted,liveRows)){
+     if(!selectPackedRows(route,selection,converted,liveRows,plan.bindings)){
       liveRows.clear();
       const auto selected=route.rows.find(selection.signature);
       const std::vector<size_t>* legacy=nullptr;

@@ -772,6 +772,44 @@ static void packedResourceRowsTrial(){
  rows[1].resourceKeys.push_back(a);
  SkinLogicPass ambiguous;ambiguous.pass=&pass;indexLogicRows(ambiguous,logic,rows);
  assert(!findPackedRow(ambiguous,a,rows)&&!findPackedRow(ambiguous,slice,rows));
+
+ // A depth-only pipeline cannot trigger the attribute VB override. All other
+ // fields and the converted range must still uniquely identify the draw.
+ ms::LogicSpec::Pass input;
+ pass.name="Part";pass.bindings["vb1"]=42;
+ logic.parts[pass.name]={{"ib","Part","ib"},{"position","Input","vb0"},{"blend","Input","vb1"},
+                         {"texcoord","Part","vb1"},{"ps-t0","Part","ps-t0"}};
+ const auto signature=[](const std::string& uv){
+  return "kind=drawindexed;count=12;start=0;base=0;ib=file:a;position=file:p;blend=file:b;texcoord="+uv+";ps-t0=file:d;|";
+ };
+ std::vector<SharedSkinDraw> variants{{{50,12},{},{1,2,3},true,{signature("file:uv")}}};
+ SkinLogicPass depth;depth.pass=&pass;depth.inputPass=&input;
+ indexLogicRows(depth,logic,variants);
+ ms::LogicDriver::LiveDraw request;
+ request.original=false;request.packed=1;
+ auto matches=[&](const SkinLogicPass& passRoute,unsigned mask,const std::string& key){
+  request.signature=key;request.packedSignatureEnds={key.size()};
+  selected.clear();
+  return selectPackedRows(passRoute,request,variants,selected,mask);
+ };
+ assert(matches(depth,1,signature("-"))&&samePackedRange(selected.at(0),variants[0]));
+ assert(matches(depth,5,signature("-"))&&!matches(depth,3,signature("-"))&&!matches(depth,7,signature("-")));
+ assert(!matches(depth,1,signature("file:unknown")));
+ auto changed=signature("-");changed.replace(changed.find("file:p"),6,"file:q");
+ assert(!matches(depth,1,changed));
+ changed=signature("-");changed.replace(changed.find("file:d"),6,"file:e");
+ assert(!matches(depth,1,changed));
+ request.shaderCalls={"customshader"};
+ assert(!matches(depth,1,signature("-")));
+ request.shaderCalls.clear();
+ request.texFxRequests.emplace_back();
+ assert(!matches(depth,5,signature("-"))&&matches(depth,7,signature("file:uv")));
+ request.texFxRequests.clear();
+ variants.push_back({{62,12},{},{1,2,3},true,{signature("file:uv2")}});
+ SkinLogicPass collision;collision.pass=&pass;collision.inputPass=&input;
+ indexLogicRows(collision,logic,variants);
+ assert(!matches(collision,1,signature("-")));
+ assert(matches(collision,7,signature("file:uv2"))&&selected.at(0).range.start==62);
 }
 
 static void indirectRecordingTrial(){
