@@ -11,6 +11,7 @@ import java.util.regex.Pattern;
 final class ModConfig {
     private ModConfig() {}
     private static final Pattern INDEX = Pattern.compile("(?i)^ib\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
+    private static final Pattern OVERRIDE = Pattern.compile("(?im)^\\s*\\[(?:textureoverride|shaderoverride)");
     private static final Pattern VERTEX = Pattern.compile("(?i)^vb[0-9]+\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
     private static final Pattern DRAW = Pattern.compile("(?i)^(?:drawindexed\\s*=|run\\s*=\\s*commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?\\s*$).*");
     static List<File> inis(File dir) {
@@ -43,8 +44,11 @@ final class ModConfig {
      *  offered: that is how old versions and backups are kept. */
     static List<File> schemeInis(File dir) {
         List<File> out = geometryInis(dir); Set<String> seen = new HashSet<>(); for (File f : out) seen.add(source(f));
+        int active = out.size();
         List<File> off = new ArrayList<>(); disabled(dir, off, 0, false);
         for (File f : off) if (geometry(f) && seen.add(source(f))) out.add(f);
+        if (active > 1 && active == out.size() && ModLibrary.overrides(dir).getOrDefault("ini", "").isEmpty()
+                && ModelConverter.sharedGeometrySelector(out)) return Collections.emptyList();
         return out;
     }
     /** Where a scheme sits once switched on: a switched-off one (its file, or a folder on its path, named "disabled...")
@@ -66,13 +70,24 @@ final class ModConfig {
     static List<File> geometryInis(File dir) { List<File> out = new ArrayList<>(); for (File f : allInis(dir)) if (geometry(f)) out.add(f); return out; }
     /** The scheme's path as stored in modelswap.txt ("ini"): relative to the mod folder, with forward slashes. */
     static String relative(File dir, File ini) { return dir.toPath().toAbsolutePath().normalize().relativize(ini.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/'); }
+    /** Both arguments are canonical. Bind mounts can still give the same directory two names. */
+    static String relativeInside(File root, File target) throws IOException {
+        if (target.toPath().startsWith(root.toPath())) return root.toPath().relativize(target.toPath()).toString();
+        for (File dir = target; dir != null; dir = dir.getParentFile()) {
+            if (dir.isDirectory() && Files.isSameFile(root.toPath(), dir.toPath())) {
+                return dir.toPath().relativize(target.toPath()).toString();
+            }
+        }
+        return null;
+    }
     /** A stored scheme, only if it is still a model INI inside dir. */
     static File scheme(File dir, String rel) {
         if (rel == null || rel.isEmpty() || rel.startsWith("/") || rel.contains("..")) return null;
         try {
-            File f = new File(dir, rel).getCanonicalFile(); String root = dir.getCanonicalPath() + File.separator;
-            if (!f.getPath().startsWith(root) || !f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".ini") || !geometry(f)) return null;
-            return f;
+            File f = new File(dir, rel).getCanonicalFile();
+            String path = relativeInside(dir.getCanonicalFile(), f);
+            if (path == null || !f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".ini") || !geometry(f)) return null;
+            return new File(dir, path);
         } catch (IOException e) { return null; }
     }
     /** The model INI to convert: the stored scheme, else the only one. Several without a choice ask for one. */
@@ -84,12 +99,52 @@ final class ModConfig {
         List<File> models = new ArrayList<>(); for (File f : files) if (geometry(f)) models.add(f);
         if (models.size() == 1) return models.get(0);
         if (models.size() > 1) throw new IllegalArgumentException("这个 MOD 有 " + models.size() + " 套 INI 方案，请先选择要用哪一套");
+        List<File> overrides = new ArrayList<>();
+        for (File f : files) if (OVERRIDE.matcher(source(f)).find()) overrides.add(f);
+        if (overrides.size() == 1) return overrides.get(0);
         if (files.size() == 1) return files.get(0); // Preserve a precise converter error for texture-only inputs.
         throw new IllegalArgumentException(files.isEmpty() ? "找不到 MOD 的 INI 文件"
             : "只有帮助或贴图配置，没有可确定的模型主 INI：" + files);
     }
     static File mainIni(File dir) { return choose(inis(dir)); }
     static File find(File dir) { return choose(allInis(dir)); }
+    static List<File> activeInis(File root) {
+        List<File> files=allInis(root);
+        String choice=ModLibrary.overrides(root).get("ini");
+        files.sort(Comparator.comparing(f->relative(root,f),String.CASE_INSENSITIVE_ORDER));
+        if(choice==null||choice.isEmpty())return files;
+        File selected=scheme(root,choice);
+        if(selected==null)return files;
+        files.removeIf(f->geometry(f)&&!relative(root,f).equals(choice));
+        if(!files.contains(selected))files.add(selected);
+        return files;
+    }
+    static boolean standaloneTextures(File ini) {
+        boolean textureOverride=false;
+        for(String raw:source(ini).split("\\R")){
+            String line=ModelConverter.clean(raw).toLowerCase(Locale.ROOT);
+            if(line.startsWith("["))textureOverride=line.startsWith("[textureoverride");
+            else if(textureOverride&&line.matches("(?:(?:pre|post)\\s+)?this\\s*=.*"))return true;
+        }
+        return false;
+    }
+    static boolean libraryOnly(File root) {
+        List<File> files=allInis(root);
+        if(files.isEmpty())return false;
+        boolean exported=false;
+        for(File file:files){
+            String body=source(file);
+            if(OVERRIDE.matcher(body).find()||Pattern.compile("(?im)^\\s*\\[(?:present|key[^\\]]*)\\]").matcher(body).find())return false;
+            exported|=Pattern.compile("(?im)^\\s*namespace\\s*=").matcher(body).find()&&
+                Pattern.compile("(?im)^\\s*\\[(?:commandlist|customshader|builtincustomshader|resource)").matcher(body).find();
+        }
+        return exported;
+    }
+    static boolean executable(File ini) {
+        String body=source(ini);
+        return OVERRIDE.matcher(body).find()||Pattern.compile(
+            "(?im)^\\s*\\[(?:present|customshader[^\\]]*|builtincustomshader[^\\]]*)\\]").matcher(body).find();
+    }
     static List<File> allInis(File dir) {
         if (!dir.isDirectory()) throw new IllegalArgumentException("不是文件夹：" + dir);
         List<File> files = new ArrayList<>(), level = new ArrayList<>(Collections.singletonList(dir));

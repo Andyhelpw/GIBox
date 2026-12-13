@@ -52,7 +52,10 @@ public final class ModernEntry extends XposedModule {
             hook(resume).intercept(chain -> {
                 Object result = chain.proceed();
                 Activity activity = (Activity) chain.getThisObject();
-                if (Control.supported(activity.getPackageName())) { Loader.install(activity, apk, log); }
+                if (Control.supported(activity.getPackageName())) {
+                    Loader.install(activity, apk, log);
+                    GameInput.install(activity);
+                }
                 return result;
             });
             step("hooks installed (Instrumentation.callApplicationOnCreate, Activity.onResume); module APK " + apk, null);

@@ -38,6 +38,7 @@ public final class Entry implements IXposedHookLoadPackage, IXposedHookZygoteIni
                 final Activity activity = (Activity) hook.thisObject;
                 if (!Control.supported(activity.getPackageName())) return;
                 install(activity);
+                GameInput.install(activity);
             }
         });
     }
