@@ -519,7 +519,7 @@ struct TextureOverride {ListSection* list=nullptr;std::string name;uint32_t hash
 struct Transition {float start=0,target=0;double activation=0;int time=-1;bool cosine=false;};
 struct Preset {
  std::map<Var*,float> vars,saved;std::map<std::pair<int,char>,float> params,savedParams;int transition=0,releaseTransition=0;bool cosine=false,releaseCosine=false;
- bool conditional=false,active=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
+ bool conditional=false,active=false,inspectable=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
 };
 struct FramePreset {
  Preset settings;
@@ -532,6 +532,7 @@ struct KeySection {
  std::vector<std::string> keys,backs;
  std::vector<Preset> presets;
  Physical forward,back;
+ int available=-1;
  int current=-1;bool wrap=true,smart=true,singleGuard=false,library=false;int delay=0,releaseDelay=0;
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
@@ -605,7 +606,15 @@ public:
  std::vector<CommandList*> pendingPost;
  // Select (GIBox, not upstream): a cycle key's preset by its index, activated as a press reaching it would activate it
  // (condition, transition, run); upstream only steps (Down / Back), and mods offer direct jumps as activate keys.
- struct Input {size_t key;enum Kind {Down,Up,Back,Select} kind;int index=-1;};std::vector<Input> queued;
+ struct Input {size_t key;enum Kind {Down,Up,Back,Select} kind;int index=-1;uint64_t seq=0;};std::vector<Input> queued;
+ // Only the latest App event drives UI feedback. Several INI sections may share the same chord.
+ enum class KeyResult {Rejected,Blocked,Applied,Expired};
+ uint64_t appSeq=0;KeyResult appResult=KeyResult::Rejected;
+ bool sampleKeyGuards=false;
+ void appRequest(uint64_t seq,bool expired=false){
+  if(!seq)return;
+  appSeq=seq;appResult=expired?KeyResult::Expired:KeyResult::Rejected;
+ }
 
  void note(Event::Kind k,const std::string& where,const std::string& detail,float before=0,float after=0){if(trace)trace->push_back({k,where,detail,before,after});}
  void limitation(const std::string& where,const std::string& m){diag.add(Diagnostic::Limitation,where,m);}
@@ -877,11 +886,8 @@ public:
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
- bool appKey(const KeySection& key,KeyInput in,int index=-1){
-  switch(in){
-   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;appShortcut(key,true);break;
-   case KeyInput::Select:{
-    if(key.type!="cycle"||index<0||size_t(index)>=key.presets.size())return false;
+ static bool directCycle(const KeySection& key){
+    if(key.type!="cycle"||key.presets.empty())return false;
     const auto& first=key.presets.front();
     const auto sameTargets=[](const auto& a,const auto& b){
      return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](const auto& x,const auto& y){return x.first==y.first;});
@@ -890,10 +896,23 @@ public:
     if(std::any_of(key.presets.begin(),key.presets.end(),[&](const auto& preset){
         return (preset.conditional&&!key.singleGuard)||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
        }))return false;
+    return true;
+ }
+ bool appKey(const KeySection& key,KeyInput in,int index=-1,uint64_t seq=0){
+  const auto begin=queued.size();
+  appRequest(seq);
+  switch(in){
+   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;appShortcut(key,true);break;
+   case KeyInput::Select:{
+    if(key.type!="cycle"||index<0||size_t(index)>=key.presets.size())return false;
+    if(!directCycle(key))return false;
     keySelect(key.name,index);break;}
    case KeyInput::HoldDown:if(key.type!="hold")return false;keyDown(key.name);break;
    case KeyInput::HoldUp:if(key.type!="hold")return false;keyUp(key.name);break;
    case KeyInput::Press:if(key.type=="hold")return false;appShortcut(key,false);break;
+  }
+  if(seq)for(size_t i=begin;i<queued.size();++i){
+   if(queued[i].kind!=Input::Up||in==KeyInput::HoldUp)queued[i].seq=seq;
   }
   return true;
  }
@@ -927,10 +946,12 @@ public:
  }
  // What each key shows now: a cycle's preset matching the variables (smart's resync, without changing anything; -1 none),
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
- struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;};
+ struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0;};
  bool matchesCurrent(const Preset& p){if(p.vars.empty()&&p.params.empty())return false;for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;}
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
+   st.available=k.available;
+   if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
     else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}}
    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
@@ -966,7 +987,7 @@ public:
   if(recursive)s.recursion--;
   s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
- void activate(const std::string& name,Preset& p,bool hold);
+ bool activate(const std::string& name,Preset& p,bool hold);
  void deactivate(Preset& p);
  void releasePublicOverrides();
  void resetFramePresets(){
@@ -2619,6 +2640,15 @@ inline void Engine::parsePool(const Section& s){
 inline void Engine::parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run){
  const auto where="["+s.name+"]";
  if(!condition.empty()){
+  // Reporting must not evaluate random(), resource lookups or commands a second time.
+  // Only inspect plain variable comparisons and Boolean operators at the input boundary.
+  p.inspectable=true;
+  for(size_t i=0;i<condition.size();){
+   const auto ch=condition[i++];
+   if(ch=='$'){
+    while(i<condition.size()&&(std::isalnum(static_cast<unsigned char>(condition[i]))||condition[i]=='_'||condition[i]=='\\'))++i;
+   }else if(std::string_view(" \t0123456789.()!<>=&|+-").find(ch)==std::string_view::npos){p.inspectable=false;break;}
+  }
   try{p.condition=expression(condition,s.ns,nullptr,false);p.conditional=true;}
   catch(const SyntaxError& e){warning(where,"无效的 condition = \""+condition+"\"："+e.what());}
  }
@@ -2837,6 +2867,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
+ appSeq=0;sampleKeyGuards=false;
+ for(auto& key:keys)key.available=-1;
  if(hasFrameLimits){
   for(auto& row:lists)row.second->limit.used=0;
   for(auto& row:resources)row.second.limit.used=0;
@@ -2859,13 +2891,15 @@ inline void Engine::start(const std::map<std::string,float>& persisted){
  persistDirty=false;   // upstream: [Constants] pre does not make the user config dirty
  RunState post(*this);post.post=true;post.bindings=&contextBindings;if(it!=lists.end())runList(it->second->post,post);}
 
-inline void Engine::activate(const std::string& name,Preset& p,bool hold){
- if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return;}}
+inline bool Engine::activate(const std::string& name,Preset& p,bool hold){
+ if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return false;}}
  note(Event::Key,name,hold?"activate (hold)":"activate");
  if(hold){p.active=true;for(auto& v:p.vars){float val=currentOrTarget(v.first);p.saved[v.first]=val;auto& g=variableScope(v.first).globalSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}
   for(auto& v:p.params){float val=currentOrTarget(v.first);p.savedParams[v.first]=val;auto& g=globalParamSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}}
  schedule(p.vars,p.params,p.transition,p.cosine);
- if(p.run){RunState s(*this);s.bindings=&contextBindings;runList(p.run->pre,s);if(!hold)pendingPost.push_back(&p.run->post);}}
+ if(p.run){RunState s(*this);s.bindings=&contextBindings;runList(p.run->pre,s);if(!hold)pendingPost.push_back(&p.run->post);}
+ return true;
+}
 
 inline void Engine::deactivate(Preset& p){
  if(!p.active)return;
@@ -2930,30 +2964,44 @@ inline DrawResult Engine::planPublicCpuPresent(const DrawInfo& context,DrawUndo&
  return result;
 }
 inline void Engine::advanceFrame(){
+ if(sampleKeyGuards){
+  sampleKeyGuards=false;
+  for(auto& key:keys){
+   key.available=-1;
+   if(key.presets.empty())continue;
+   auto& guard=key.presets.front();
+   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
+   if(!guard.conditional){key.available=1;continue;}
+   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
+  }
+ }
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
+  const auto result=[&](bool applied){
+   if(in.seq&&in.seq==appSeq&&appResult!=KeyResult::Applied)appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+  };
   if(k.type=="cycle"){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
     // Each position carries its own guard, including a repeated single condition.
     k.current=in.index;
-    note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
+    note(Event::Key,k.name,"select -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
    int n=int(k.presets.size());
    if(in.kind==Input::Down){if(k.current==-1)k.current=0;else if(k.wrap)k.current=(k.current+1)%n;else if(k.current<n-1)k.current++;else continue;}
    else{if(k.current==-1)k.current=n-1;else if(k.wrap)k.current=(k.current?k.current:n)-1;else if(k.current>0)k.current--;else continue;}
-   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
+   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
   Preset& p=k.presets[0];
   if(in.kind==Input::Back)continue;
   if(in.kind==Input::Select)in.kind=Input::Down;   // one preset: selecting it is pressing it
   if(in.kind==Input::Down){
-   if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");continue;}}
-    if(p.active)deactivate(p);else activate(k.name,p,true);}
-   else if(k.type=="hold"){if(!p.active)activate(k.name,p,true);}
-   else activate(k.name,p,false);}
-  else if(k.type=="hold")deactivate(p);}
+   if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");result(false);continue;}}
+    if(p.active){deactivate(p);result(true);}else result(activate(k.name,p,true));}
+   else if(k.type=="hold"){result(p.active||activate(k.name,p,true));}
+   else result(activate(k.name,p,false));}
+  else if(k.type=="hold"){deactivate(p);result(true);}}
  // XXMI updates named presets in section order after input events and before stepping transitions.
  for(auto& [name,preset]:framePresets){
   const bool enabled=preset.triggers.triggered&&!preset.triggers.excluded;

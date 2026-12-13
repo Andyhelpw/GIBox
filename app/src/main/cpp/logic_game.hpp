@@ -379,9 +379,9 @@ public:
   full=migoto::lower(full);
   for(auto& key:engine.keys){if(migoto::lower(key.name)==full)return key.type==k.type?&key:nullptr;}
   return nullptr;}
- bool input(const LogicSpec::Key& k,KeyInput in,int index=-1){
+ bool input(const LogicSpec::Key& k,KeyInput in,int index=-1,uint64_t seq=0){
   const auto* key=keyOf(k);
-  if(!key||(in==KeyInput::Back&&!k.back)||!engine.appKey(*key,in,index))return false;
+  if(!key||(in==KeyInput::Back&&!k.back)||!engine.appKey(*key,in,index,seq))return false;
   stats.keys++;return true;
  }
  bool press(const LogicSpec::Key& k,bool back=false){return input(k,back?KeyInput::Back:KeyInput::Press);}

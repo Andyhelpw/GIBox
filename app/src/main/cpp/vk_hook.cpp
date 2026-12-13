@@ -6919,6 +6919,24 @@ SkinLogic& skinLogicFor(TintDevice& device,const SharedSkin& skin){
   source,publicLogic(device,skin.publicIni),skin.bundleSession,std::move(engine),ready).first->second;
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
+bool acceptAppKey(migoto::Engine& engine,const ms::vkcap::SkinKey& key){
+ // A paused game may not present a frame for a long time. Never strand a held key.
+ const bool expired=key.hold!=2&&key.expires&&key.expires<=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count());
+ engine.appRequest(key.seq,expired);
+ return !expired;
+}
+void reportAppKey(const migoto::Engine& engine,ms::vkcap::ModelLogicStatus& status){
+ if(!engine.appSeq||engine.appSeq<status.seq)return;
+ status.seq=engine.appSeq;
+ using Result=migoto::Engine::KeyResult;
+ switch(engine.appResult){
+  case Result::Applied:status.result="applied";break;
+  case Result::Blocked:status.result="blocked";break;
+  case Result::Expired:status.result="expired";break;
+  case Result::Rejected:status.result="rejected";break;
+ }
+}
 auto keyInput(const ms::vkcap::SkinKey& key){
  using Input=migoto::Engine::KeyInput;
  return key.back?Input::Back:key.select>=0?Input::Select:key.hold==1?Input::HoldDown:key.hold==2?Input::HoldUp:Input::Press;
@@ -6929,20 +6947,21 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   return std::find(original.appKeyFiles.begin(),original.appKeyFiles.end(),path);
  };
  for(const auto& event:events){
-  if(event.mod!=mod||event.file>=original.appKeyFiles.size())continue;
+  if(event.mod!=mod||!acceptAppKey(engine,event)||event.file>=original.appKeyFiles.size())continue;
   const auto it=std::find_if(engine.keys.begin(),engine.keys.end(),[&](const auto& key){
    return key.path==original.appKeyFiles[event.file]&&migoto::lower(key.section())==migoto::lower(event.section);
   });
-  if(it!=engine.keys.end()){engine.appKey(*it,keyInput(event),event.select);}
+  if(it!=engine.keys.end()){engine.appKey(*it,keyInput(event),event.select,event.seq);}
  }
  if(!report)return;
+ reportAppKey(engine,*report);
  const auto states=engine.keyStates();
  for(size_t i=0;i<states.size();++i){
   const auto& key=engine.keys[i];
   const auto file=fileOf(key.path);
   if(file==original.appKeyFiles.end())continue;
   const auto& state=states[i];
-  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin())});
+  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin()),state.available,state.choices});
  }
 }
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
@@ -7020,7 +7039,10 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    if(advance){
     if(!prepared||!pre.ran(logic.engine())){physical.pointer.apply(logic.engine(),0,0);}
     physical.dispatch(logic.engine());
-    if(handlesKeys){deliverRenderKeys(logic.engine(),*program.original,name,keys,nullptr);}
+    if(handlesKeys){
+     logic.engine().sampleKeyGuards=report;
+     deliverRenderKeys(logic.engine(),*program.original,name,keys,nullptr);
+    }
     logic.engine().frame(seconds,prepared&&pre.ran(logic.engine()));
    }
    if(handlesKeys&&report){
@@ -7057,11 +7079,12 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    if(advance){
     if(!prepared||!pre.ran(logic.driver.core())){physical.pointer.apply(logic.driver.core(),0,0);}
     physical.dispatch(logic.driver.core());
+    logic.driver.core().sampleKeyGuards=report;
     for(const auto& key:keys){
-     if(key.mod!=name)continue;
+     if(key.mod!=name||!acceptAppKey(logic.driver.core(),key))continue;
      for(const auto& spec:skin.logic->keys){
       if(spec.file!=key.file||spec.section!=key.section)continue;
-      logic.driver.input(spec,keyInput(key),key.select);
+      logic.driver.input(spec,keyInput(key),key.select,key.seq);
       break;
      }
     }
@@ -7072,10 +7095,11 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    logic.skinPasses.clear();
    if(report){
     auto& model=status[name];
+    if(advance)reportAppKey(logic.driver.core(),model);
     const auto states=advance?logic.driver.keyStates():std::vector<migoto::Engine::KeyState>{};
     for(size_t i=0;i<states.size();++i){
      const auto& key=states[i];
-     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file});
+     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file,key.available,key.choices});
     }
     for(const auto& [var,allowed]:skin.variants.vars){
      const auto value=logic.driver.value(var);

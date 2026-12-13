@@ -1466,6 +1466,20 @@ else
  $chosen = $right
 endif
 )ini";
+ auto probe=loaded({{"",ini}});
+ using Outcome=Engine::KeyResult;
+ CHECK(probe.appKey(probe.keys.front(),Engine::KeyInput::Press,-1,40));
+ probe.frame(0);
+ probe.sampleKeyGuards=true;
+ CHECK(probe.appKey(probe.keys[1],Engine::KeyInput::Select,2,41));
+ probe.frame(0.01);
+ auto snapshot=probe.keyStates();
+ CHECK(snapshot[0].available==1&&snapshot[1].available==0&&snapshot[1].choices==3);
+ CHECK(probe.appSeq==41&&probe.appResult==Outcome::Blocked);
+ CHECK(probe.appKey(probe.keys.front(),Engine::KeyInput::Press,-1,42));
+ probe.frame(0.02);
+ CHECK(probe.appResult==Outcome::Applied);
+ CHECK(!probe.appKey(probe.keys.front(),Engine::KeyInput::Select,99,43)&&probe.appResult==Outcome::Rejected);
  auto app=loaded({{"",ini}}),keyboard=loaded({{"",ini}});
  using In=Engine::KeyInput;
  double time=0;

@@ -4698,15 +4698,22 @@ static void renderKeyTrial(){
  migoto::Engine engine;
  engine.load({{"",settings},{"nested.ini","namespace = Other\n"+settings}},true);
  engine.start();
- deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,1},{"Other","KeyLook",0,1}},nullptr);
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,1,0,false,5},{"Other","KeyLook",0,1}},nullptr);
  engine.frame(1);
  assert(engine.global("$x","")->value==0&&engine.global("$x","Other")->value==1);
  assert(engine.global("$y","Other")->value==5);
  ModelLogicStatus status;
  deliverRenderKeys(engine,asset,"Geometry",{},&status);
  assert(status.keys.size()==2&&std::count_if(status.keys.begin(),status.keys.end(),[](const auto& key){
-  return key.name=="KeyLook"&&key.file==1&&key.current==1;
+  return key.name=="KeyLook"&&key.file==1&&key.current==1&&key.choices==2;
  })==1);
+ assert(status.seq==5&&status.result=="applied");
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,0,0,false,6,1}},nullptr);
+ engine.frame(2);
+ assert(engine.global("$x","Other")->value==1&&engine.appResult==migoto::Engine::KeyResult::Expired);
+ assert(acceptAppKey(engine,{"Geometry","KeyHold",0,-1,2,false,7,1}));
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","Missing",1,0,0,false,8}},nullptr);
+ assert(engine.appSeq==8&&engine.appResult==migoto::Engine::KeyResult::Rejected);
 }
 static void skinWorkTrial(){
  auto mesh=std::make_shared<ms::VulkanSkinPayload>();
