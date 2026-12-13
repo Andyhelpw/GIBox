@@ -2585,6 +2585,49 @@ template<size_t N=9>static std::array<uint16_t,N> observerFixture(uint32_t targe
  assert(digest(mask)==target);
  return words;
 }
+static void publicUniformTrial(){
+ using namespace ms::vkcap;
+ Tracker t;t.hotReload=true;t.observeUniforms=true;
+ constexpr uintptr_t cb=100;
+ constexpr uint64_t set=20;
+ const ResourceSlot slot{ResourceKind::Constant,0,7};
+ t.created(1,1024,0x11);t.bound(1,10,128);t.allocatedCoherent(10);
+ std::array<float,320> values{};values[88]=.25f;values[152]=.75f;
+ t.mapped(10,0,sizeof(values),values.data());
+ t.pipelineCreated(2,3,{});t.bindPipeline(cb,false,2);
+ t.descriptorLayout(4,{{7,0}},{{7,1}});t.descriptorAllocated(set,5,4);
+ const auto bind=[&](uint64_t buffer,uint32_t dyn){
+  t.descriptorWrite(set,7,0,{ResourceKind::Constant,buffer,128,128});
+  t.bindDescriptors(cb,false,3,0,&set,1,&dyn,1);
+ };
+ bind(1,0);
+ const auto first=t.observeUniform(cb,slot,96);
+ assert(first&&t.uniformValue(first)==.25f&&!t.observeUniform(cb,slot,128));
+ bind(1,256);
+ const auto second=t.observeUniform(cb,slot,96);
+ assert(t.uniformValue(first)==.25f&&t.uniformValue(second)==.75f);
+ values[152]=.875f;assert(t.uniformValue(second)==.875f);
+ t.unmapped(10);t.mapped(10,0,sizeof(values),values.data());
+ assert(!t.uniformValue(second));
+ const auto current=t.observeUniform(cb,slot,96);
+ t.created(6,4,0x11);t.bound(6,10,152*4);
+ assert(!t.uniformCurrent(current)&&!t.observeUniform(cb,slot,96));
+ t.destroyed(6);
+ t.destroyed(1);t.created(1,1024,0x11);t.bound(1,10,128);
+ assert(!t.uniformCurrent(current)&&!t.observeUniform(cb,slot,96));
+ t.created(7,1024,0x13);t.bound(7,11,0);
+ bind(7,256);
+ const auto gpu=t.observeUniform(cb,slot,96);
+ assert(t.canReadback(cb,gpu)&&!t.uniformValue(gpu));
+ const float updated=.5f;
+ t.updated(cb,7,480,4,&updated);
+ assert(!t.canReadback(cb,gpu));
+ auto cmd=t.observeUniform(cb,slot,96);
+ assert(!t.canReadback(cb,cmd)&&t.uniformValue(cmd)==updated);
+ t.descriptorReleased(set);t.descriptorAllocated(set,5,4);bind(7,256);
+ assert(!t.uniformCurrent(cmd));
+ std::cout<<"Public uniform PASS: offsets, changes, remap, alias, update, overwritten source, recycled handle and descriptor\n";
+}
 static void publicResourcesTrial(){
  using namespace ms::vkcap;
  assert((imageBlock(VK_FORMAT_R4G4B4A4_UNORM_PACK16)==std::array<unsigned,3>{1,1,2}));
@@ -5521,7 +5564,7 @@ int main(){
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();
- publicResourcesTrial();
+ publicUniformTrial();publicResourcesTrial();
  publicRegionTrial();
 #endif
 }

@@ -70,8 +70,24 @@ def public_shader_aliases():
             for field, limit in (("slot", 127), ("set", 7), ("binding", 65535), ("element", 65535)):
                 if type(texture[field]) is not int or not 0 <= texture[field] <= limit:
                     raise ValueError(f"Invalid texture binding {field}")
+            for pc in texture.get("observe", []):
+                if not re.fullmatch("[0-9a-f]{8}", pc):
+                    raise ValueError("Invalid sampled TextureOverride hash")
             slots.add(texture["slot"])
-        if not 1 <= len(slots) <= 16:
+        fields = set()
+        for field in item.get("fields", []):
+            key = (field["slot"], field["element"])
+            if (key in fields or field["predicate"] != "normalized-threshold" or field["byte"] % 4
+                    or not field["orderEvidence"]):
+                raise ValueError("Invalid or ambiguous uniform field evidence")
+            for name, limit in (("slot", 13), ("element", 16383), ("set", 7), ("binding", 65535), ("byte", 65532)):
+                if type(field[name]) is not int or not 0 <= field[name] <= limit:
+                    raise ValueError(f"Invalid uniform field {name}")
+            for name in ("active", "count", "total", "adjust"):
+                if not field[name].startswith("$\\") or len(field[name]) > 256:
+                    raise ValueError("Missing ordered public variable")
+            fields.add(key)
+        if (not fields and not slots) or len(slots) > 16 or len(fields) > 8:
             raise ValueError("Missing public shader resource contract")
     return entries
 

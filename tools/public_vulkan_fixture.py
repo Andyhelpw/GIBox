@@ -64,7 +64,29 @@ def prepare(pack: Path, output: Path):
         """ % ((i + 1) / 16))
         if shader:
             stages.append(dict(**info, pc=shader, textures=[dict(slot=0, set=0, binding=5, element=1, region="full")]))
-    for index, pc in enumerate(tracking["Texture"]):
+    health = overrides(root, meta, "HealthBar")
+    assert (len(health["Texture"]), len(health["Shader"])) == (1, 1)
+    field = dict(slot=0, element=33, set=0, binding=7, byte=36, predicate="normalized-threshold",
+                 orderEvidence="synthetic PC draw order fixture")
+    for key, var in (("count", "barcount"), ("total", "total"), ("adjust", "bondoflifeactive"), ("active", "hpactive")):
+        field[key] = "$\\global\\healthbar\\" + var
+    for name, expr in (("bar", "b.ratio.y"), ("unrelated", "b.ratio.x")):
+        info = compile_stage(name + ".frag", """
+            layout(std140,set=0,binding=7) uniform Bar { vec4 pad[2]; vec4 ratio; } b;
+            layout(location=0) out vec4 color;
+            void main(){color=vec4(b.ratio.y,gl_FragCoord.x/32.0 <= %s ? 1.0:0.0,0,1);}
+        """ % expr)
+        if name == "bar":
+            stages.append(dict(**info, pc=health["Shader"][0], textures=[], fields=[field]))
+    # Require bond detection to go through a sampled slot of the synthetic HUD.
+    for stage in stages:
+        if stage["pc"] == tracking["Shader"][0]:
+            stage["textures"][0]["observe"] = health["Texture"]
+    # Index 9 deliberately has no rule. The last slot is the bond icon.
+    textures = tracking["Texture"] + [None] + health["Texture"]
+    for index, pc in enumerate(textures):
+        if pc is None:
+            continue
         data = bytes([index + 1, 255, 51, 255]) * 16
         meta["gpuTextureAliases"].append(dict(pc=pc, android=crc32c(data), width=4, height=4, mips=1, format=37,
                                               asset="offscreen", sha256=hashlib.sha256(data).hexdigest()))

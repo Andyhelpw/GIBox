@@ -27,8 +27,21 @@ struct Trial {
  VkRect2D area{{0,0},{extent,extent}};
  Image target{};
  Buffer staging{},readback{};
- std::array<Image,10> images{};
- std::array<VkDescriptorSet,10> sets{};
+ std::array<Image,11> images{};
+ std::array<VkDescriptorSet,11> sets{};
+ Buffer constants{},transfer{};
+ unsigned stride=256;
+ void bindUniform(Buffer& source){
+  for(auto set:sets){
+   const VkDescriptorBufferInfo range{source.value,stride,48};
+   const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,7,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                                    nullptr,&range,nullptr};
+   tintOnUpdateDescriptorSets(device,1,&write,0,nullptr);
+  }
+ }
+ void value(unsigned index,float ratio){
+  std::memcpy(static_cast<uint8_t*>(constants.map)+stride*(1+index)+36,&ratio,4);
+ }
  std::vector<VkPipeline> pipelines;
  TintDevice& live(){return tintState().devices.at(device);}
  uint32_t memoryType(const VkMemoryRequirements& req,VkMemoryPropertyFlags want)const{
@@ -100,23 +113,25 @@ struct Trial {
  }
  void begin(){
   check(vkResetCommandPool(device,pool,0));
-  const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,0,nullptr};
-  check(vkBeginCommandBuffer(cb,&bi));T().beginCommands(gpuHandle(cb));tintBegin(cb);
+  const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
+  check(vkBeginCommandBuffer(cb,&bi));T().beginCommands(gpuHandle(cb));tintBegin(cb,bi.flags);
  }
  void send(){
-  check(vkEndCommandBuffer(cb));
+  check(tintOnEndCommandBuffer(cb));
   const VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
   check(vkQueueSubmit(queue,1,&si,fence));submittedCommand(queue,cb);
   check(vkWaitForFences(device,1,&fence,VK_TRUE,10000000000ull));check(vkResetFences(device,1,&fence));
  }
- void start(){
-  begin();const VkClearValue clear{};
+ void start(bool fresh=true){
+  if(fresh)begin();
+  const VkClearValue clear{};
   const VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,fb,area,1,&clear};
   vkCmdBeginRenderPass(cb,&info,VK_SUBPASS_CONTENTS_INLINE);
  }
- void draw(VkPipeline shader,unsigned texture,unsigned count=3){
+ void draw(VkPipeline shader,unsigned texture,unsigned count=3,unsigned row=0){
+  const uint32_t dynamic=stride*row;
   tintOnCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,shader);
-  tintOnCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&sets.at(texture),0,nullptr);
+  tintOnCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&sets.at(texture),1,&dynamic);
   resourceOnCmdDraw(cb,count,1,0,0);
  }
  const Pixel* finish(){
@@ -151,6 +166,16 @@ struct Trial {
   LOAD(CreateShaderModule);LOAD(DestroyShaderModule);LOAD(CreateGraphicsPipelines);LOAD(DestroyPipeline);
   LOAD(CmdBindPipeline);LOAD(CmdBindDescriptorSets);
   #undef LOAD
+  #define UP(F) up##F=vk##F
+  UP(EndCommandBuffer);UP(CreateBuffer);UP(GetBufferMemoryRequirements);UP(AllocateMemory);UP(BindBufferMemory);UP(MapMemory);
+  UP(UnmapMemory);UP(DestroyBuffer);UP(FreeMemory);UP(CmdPipelineBarrier);
+  #undef UP
+  gpuCreateEvent=vkCreateEvent;gpuDestroyEvent=vkDestroyEvent;gpuGetEventStatus=vkGetEventStatus;
+  gpuCmdSetEvent=vkCmdSetEvent;gpuResetEvent=vkResetEvent;
+  cmdCopyBuffer=+[](void* raw,uint64_t a,uint64_t b,uint32_t count,const ms::vkcap::Copy* copies){
+   vkCmdCopyBuffer(static_cast<VkCommandBuffer>(raw),reinterpret_cast<VkBuffer>(uintptr_t(a)),
+                   reinterpret_cast<VkBuffer>(uintptr_t(b)),count,reinterpret_cast<const VkBufferCopy*>(copies));
+  };
   gpuDestroyRenderPass=vkDestroyRenderPass;gpuCmdCopyBufferToImage=vkCmdCopyBufferToImage;gpuCmdDraw=vkCmdDraw;
   logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
   auto& t=T();t.enabled=true;t.renderTextures=true;t.hotReload=true;t.probeOnly=true;
@@ -158,11 +183,14 @@ struct Trial {
   ms::vkhook::stageVulkanRegistry(root,{},{});ms::vkhook::publishVulkanRegistry(true,{},{}, "original");
   assert(publicObservers&&texturePrograms.empty()&&sharedSkins.empty());
   auto& dev=tintState().devices[device];dev.upload.queued=true;dev.upload.usedFamily=family;
+  dev.upload.memory=memory;dev.trackedBufferWriters=true;
   dev.catalogVersion=t.registryVersion;tintState().queues[queue]={device,family};
   const VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
   check(vkCreateCommandPool(device,&pc,nullptr,&pool));
   const VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
-  check(vkAllocateCommandBuffers(device,&ai,&cb));tintState().commands.emplace(cb,std::make_pair(device,TintCmd{}));
+  check(vkAllocateCommandBuffers(device,&ai,&cb));
+  dev.unprotectedPools.insert(pool);dev.families[pool]=family;
+  tintState().commands.emplace(cb,std::make_pair(device,TintCmd{pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY}));
   const VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};check(vkCreateFence(device,&fi,nullptr,&fence));
   const VkAttachmentDescription color{0,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
    VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
@@ -180,12 +208,13 @@ struct Trial {
   check(vkCreateFramebuffer(device,&fbc,nullptr,&fb));
   readback=buffer(extent*extent*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   const VkDescriptorSetLayoutBinding binding{5,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
-  const VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,1,&binding};
+  const VkDescriptorSetLayoutBinding bindings[]{binding,{7,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
+  const VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,2,bindings};
   check(tintOnCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
   const VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&setLayout,0,nullptr};
   check(tintOnCreatePipelineLayout(device,&lc,nullptr,&layout));
-  const VkDescriptorPoolSize count{binding.descriptorType,unsigned(sets.size())*2};
-  const VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,unsigned(sets.size()),1,&count};
+  const VkDescriptorPoolSize count[]={{binding.descriptorType,unsigned(sets.size())*2},{bindings[1].descriptorType,unsigned(sets.size())}};
+  const VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,unsigned(sets.size()),2,count};
   check(vkCreateDescriptorPool(device,&dp,nullptr,&descriptors));
   VkSamplerCreateInfo sp{};sp.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
   check(vkCreateSampler(device,&sp,nullptr,&sampler));
@@ -210,6 +239,12 @@ struct Trial {
    tintOnUpdateDescriptorSets(device,1,&write,0,nullptr);
   }
   send();
+  stride=std::max<uint32_t>(256,properties.limits.minUniformBufferOffsetAlignment);
+  constants=buffer(8*stride,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  T().allocatedCoherent(gpuHandle(constants.memory));
+  transfer=buffer(8*stride,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  std::memset(constants.map,0,stride*8);
+  bindUniform(constants);
   return true;
  }
  void destroy(){
@@ -219,7 +254,8 @@ struct Trial {
   vkDestroySampler(device,sampler,nullptr);vkDestroyDescriptorPool(device,descriptors,nullptr);
   tintOnDestroyPipelineLayout(device,layout,nullptr);tintOnDestroyDescriptorSetLayout(device,setLayout,nullptr);
   for(auto& i:images)drop(i);
-  drop(target);drop(staging);drop(readback);
+  drop(target);drop(staging);drop(readback);drop(constants);drop(transfer);
+  for(auto& page:live().publicSamples.pages)releasePublicPage(device,*page);
   vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
  }
 };
@@ -284,10 +320,112 @@ void tracking(Trial& gpu){
  std::cout<<"Tracking offscreen PASS: 9 textures, 6 rules, 7 variants, "<<draws
           <<" draws with sampled color and submitted Present state"<<std::endl;
 }
+void health(Trial& gpu){
+ auto bar=gpu.pipeline("bar.frag"),other=gpu.pipeline("unrelated.frag");
+ auto& dev=gpu.live();
+ auto e=publicLogic(dev,publicObservers);
+ auto& samples=dev.publicSamples;
+ assert(dev.shaders.verifiedFragments.count(bar)&&!dev.shaders.verifiedFragments.count(other));
+ const auto& proof=dev.shaders.verifiedFragments.at(bar)->evidence;
+ // Independently verify that the output's red channel alone isn't proof:
+ // only a scalar controlling the actual threshold may be used.
+ const auto& module=dev.shaders.originals.at(other)->stages[1].module;
+ auto wrong=proof;wrong.module.bytes=module->code.size()*4;
+ wrong.module.crc32c=*module->capturedHash;
+ wrong.module.crc32=ms::crc32(reinterpret_cast<const uint8_t*>(module->code.data()),wrong.module.bytes);
+ assert(!customShader::evidence::verified(wrong,module->code,"main",wrong.module.crc32c));
+ wrong.fields[0].byte=32;
+ assert(customShader::evidence::verified(wrong,module->code,"main",wrong.module.crc32c));
+ migoto::Engine mod,also;
+ for(auto* app:{&mod,&also}){
+  app->linkPublic(e);
+  app->load({{"",R"ini(
+[CommandListRequest]
+$\global\HealthBar\HPActive = 1
+)ini"}},true);app->start();
+ }
+ auto activate=[&](bool active=true,double seconds=2){
+  e->setFrameTime(seconds);
+  if(active){
+   for(auto* app:{&mod,&also}){const auto error=app->observe("CommandListRequest",{},false);if(!error.empty())std::cerr<<error<<std::endl;assert(error.empty());}
+  }
+  assert(e->global("$hpactive","global\\healthbar")->value==active);
+ };
+ const auto read=[&](const char* name){return e->global(name,"global\\healthbar")->value;};
+ const auto expect=[&](float value,float total){
+  gpu.present();
+  if(std::abs(read("$health")-value)>1e-5||read("$total")!=total){
+   std::cerr<<"health frame "<<e->frameNumber<<" HP="<<read("$health")<<" expected="<<value
+            <<" total="<<read("$total")<<" expected="<<total<<" status="<<samples.status<<std::endl;
+   for(auto& x:T().takeTextureEvents())std::cerr<<x.first<<" "<<x.second<<std::endl;
+  }
+  assert(std::abs(read("$health")-value)<=1e-5&&read("$total")==total);
+  assert(read("$barcount")==0&&read("$hpactive")==0&&read("$bondoflifeactive")==0);
+  assert(also.global("$health","global\\healthbar")==mod.global("$health","global\\healthbar"));
+ };
+ auto fill=[&](float ratio){
+  gpu.value(0,0.875f);gpu.value(1,ratio);
+  gpu.start();gpu.draw(other,9);gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+  const auto* pixels=gpu.finish();
+  for(unsigned i=0;i<extent*extent;++i){
+   assert(std::abs(pixels[i].r-ratio)<=1e-5f);
+   assert(pixels[i].g==float(((i%extent)+0.5f)/extent<=ratio));
+  }
+ };
+ activate(false);gpu.start();gpu.draw(other,10);gpu.finish();
+ assert(!read("$bondoflifeactive"));expect(-1,0);
+ activate(false);fill(.75f);expect(-1,2);assert(!samples.transfers);
+ activate(true,1);fill(.5f);expect(-1,2); // Original UpdateRate expression is false.
+ for(float ratio:{0.f,.25f,.5f,.75f,1.f}){
+  activate();fill(ratio);expect(ratio,2);
+ }
+ assert(samples.transfers==0&&samples.accepted==5);
+ // Previous total = 2, now a third bar. A changing roster cannot publish
+ // the previous active index. Next frame has an extra bar after the player.
+ for(unsigned i=0;i<2;++i){
+  activate();gpu.value(0,.125f);gpu.value(1,.625f);gpu.value(2,.25f);
+  gpu.start();gpu.draw(gpu.pipelines.front(),10); // TextureOverrideBondOfLifeIcon
+  for(unsigned row=0;row<3;++row)gpu.draw(bar,9,3,row);
+  gpu.finish();assert(read("$bondoflifeactive")==1);expect(i?.625f:1.f,3);
+ }
+ activate();fill(.75f);expect(.625f,2);
+ activate();fill(.75f);expect(.75f,2);
+ // Copy the UBO from coherent staging memory and use the exact dynamic view.
+ gpu.bindUniform(gpu.transfer);gpu.value(1,.375f);
+ activate();gpu.begin();
+ const ms::vkcap::Copy region{0,0,gpu.stride*8};
+ onCmdCopyBuffer(gpu.cb,gpuHandle(gpu.constants.value),gpuHandle(gpu.transfer.value),1,&region);
+ const VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_UNIFORM_READ_BIT};
+ vkCmdPipelineBarrier(gpu.cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&visible,0,nullptr,0,nullptr);
+ gpu.start(false);gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ assert(gpu.finish()[0].r==.375f);expect(.375f,2);assert(!samples.transfers);
+ // A fresh recording has no CPU write provenance. The transfer destination
+ // remains mapped to catch any accidental read through the old host pointer.
+ activate(false);gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ gpu.finish();expect(.375f,2);assert(!samples.transfers&&samples.pages.empty());
+ const float fraction=.8125f;
+ gpu.begin();
+ vkCmdUpdateBuffer(gpu.cb,gpu.transfer.value,gpu.stride*2+36,4,&fraction);
+ T().updated(gpuHandle(gpu.cb),gpuHandle(gpu.transfer.value),gpu.stride*2+36,4,&fraction);
+ vkCmdPipelineBarrier(gpu.cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&visible,0,nullptr,0,nullptr);
+ gpu.send();
+ activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ assert(gpu.finish()[0].r==fraction);expect(fraction,2);
+ assert(samples.transfers==2&&samples.pages.size()==1);
+ // Invalidate before Present. No later frame may receive this sample.
+ const auto before=samples.accepted;
+ activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ gpu.finish();gpu.bindUniform(gpu.constants);expect(fraction,2);
+ assert(before==samples.accepted&&samples.pending.empty()&&samples.pages.size()==1);
+ activate(false);fill(.125f);expect(fraction,2);
+ std::cout<<"HealthBar offscreen PASS: 5 ratios, dynamic offsets, changed order, extra bars, copies, CPU and GPU; samples="
+          <<samples.accepted<<" rejected="<<samples.rejected<<" transfers="<<samples.transfers<<" bytes="<<4*samples.transfers<<std::endl;
+}
 }
 int main(int argc,char** argv){
  assert(argc==2);Trial gpu;
  if(!gpu.initialize(argv[1]))return 77;
  tracking(gpu);
+ health(gpu);
  gpu.destroy();
 }

@@ -220,6 +220,16 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
+// Frozen descriptor identity, including dynamic offset and the writer observed
+// at the draw. An allocation handle on its own cannot identify a UI field.
+struct ObservedUniform {
+ ResourceSlot slot{};
+ ResourceBinding descriptor{},bound{},hostSource{};
+ uint64_t set=0,setGeneration=0,relative=0,writer=0,mapping=0;
+ std::optional<uint32_t> word{};
+ bool transferable=false;
+ explicit operator bool()const{return bound.generation!=0;}
+};
 struct SampledShape {
  uint32_t width,height,layers,mips;uint64_t generation;
  uint32_t dimensions=2,depth=1,samples=0,format=0,usage=0;
@@ -540,6 +550,7 @@ private:
   std::shared_ptr<const std::vector<Tile>> tiles{};
   uint32_t total=0,prefix=0;
   UploadMiss cause=GpuWrite;
+  std::shared_ptr<const ResourceBinding> uniformSource{};
  };
  // Image copies carry their source digest at recording time. Independent
  // destinations therefore need only their final subresource writes, not
@@ -639,6 +650,7 @@ private:
  std::unordered_map<uintptr_t,size_t> opaqueSkinWrites;
  uint64_t skinWriteEpoch=0;
  std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> dedicatedBuffers;
+ std::unordered_set<uint64_t> coherentAllocations;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  std::vector<ResourceSample> resourceSamples;
@@ -1040,6 +1052,7 @@ public:
  bool skinnedModel=false; // this preset uses the captured Vulkan skinning pipeline instead of Unity mesh APIs
  bool allSkins=false;
  bool renderTextures=false;
+ std::atomic<bool> observeUniforms{false};
  bool inspectShaders=false; // Full diagnostics, configured at game startup.
  bool hotReload=false;
  mutable std::shared_mutex registryMutex;
@@ -1313,6 +1326,56 @@ private:
   }
   state.observedAt=graphicsEpoch;return &state;
  }
+ bool isolatedWord(const ResourceBinding& ref,uint64_t byte)const{
+  const auto it=buffers.find(ref.handle);
+  if(it==buffers.end()||!ref.generation||ref.generation!=it->second.generation)return false;
+  const auto& buffer=it->second;
+  if(!buffer.bound||!buffer.ordinary||(buffer.usage&~readOnlyBufferUses)||byte>buffer.size||buffer.size-byte<4||
+     buffer.memoryOffset>UINT64_MAX-buffer.size)return false;
+  const auto alias=bindingsByMemory.find(buffer.memory);
+  if(alias==bindingsByMemory.end())return false;
+  const auto first=buffer.memoryOffset+byte;
+  const auto& offsets=alias->second.offsets;
+  const auto widest=alias->second.widest;
+  for(auto at=offsets.lower_bound(first>widest?first-widest:0);at!=offsets.end()&&at->first<first+4;++at){
+   if(at->second!=ref.handle&&overlaps(first,4,at->first,buffers.at(at->second).size))return false;
+  }
+  return true;
+ }
+ const PendingWrite* fieldWriter(uintptr_t command,const ObservedUniform& id)const{
+  return latestBufferWrite(command,id.bound.handle,[&](const auto& write){
+   return write.generation==id.bound.generation&&overlaps(id.bound.offset+id.relative,4,write.offset,write.size);
+  });
+ }
+ bool uniformCurrentLocked(const ObservedUniform& id)const{
+  if(!id||!isolatedWord(id.bound,id.bound.offset+id.relative))return false;
+  const auto set=descriptors.find(id.set);
+  if(set==descriptors.end()||set->second.generation!=id.setGeneration)return false;
+  const auto item=set->second.slots.find({id.slot.binding,id.slot.element});
+  if(item==set->second.slots.end())return false;
+  const auto& ref=item->second;
+  const auto& initial=id.descriptor;
+  return ref.kind==ResourceKind::Constant&&ref.handle==initial.handle&&ref.generation==initial.generation&&
+         ref.offset==initial.offset&&ref.size==initial.size;
+ }
+ std::optional<uint32_t> hostUniform(const ResourceBinding& source,uint64_t& version){
+  if(!isolatedWord(source,source.offset))return {};
+  const auto& buffer=buffers.at(source.handle);
+  // A mapped transfer destination could still contain an old GPU value.
+  if((buffer.usage&transferDst)||!coherentAllocations.count(buffer.memory))return {};
+  const auto* ptr=host(buffer,source.offset,4,&version);
+  if(!ptr)return {};
+  uint32_t word;std::memcpy(&word,ptr,4);return word;
+ }
+ static std::optional<uint32_t> writtenWord(const PendingWrite& writer,uint64_t offset){
+  if(offset<writer.offset||offset-writer.offset>writer.size||writer.size-(offset-writer.offset)<4)return {};
+  const auto at=offset-writer.offset;
+  if(writer.bytes&&at+4<=writer.bytes->size()){
+   uint32_t word;std::memcpy(&word,writer.bytes->data()+at,4);return word;
+  }
+  if(writer.word&&at%4==0)return writer.word;
+  return {};
+ }
  std::optional<uint32_t> recordedBufferWord(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   if(!ref.generation||pendingOverflow.count(command))return {};
   const auto found=buffers.find(ref.handle);
@@ -1325,15 +1388,64 @@ private:
   const auto* writer=latestBufferWrite(command,ref.handle,[&](const auto& write){
    return write.generation==ref.generation&&overlaps(offset,sizeof(uint32_t),write.offset,write.size);
   });
-  if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(uint32_t)>writer->size-(offset-writer->offset))return {};
-  const auto inWrite=offset-writer->offset;
-  uint32_t value;
-  if(writer->bytes){std::memcpy(&value,writer->bytes->data()+inWrite,sizeof(value));}
-  else if(writer->word&&inWrite%sizeof(value)==0){std::memcpy(&value,&*writer->word,sizeof(value));}
-  else{return {};}
-  return value;
+  return writer?writtenWord(*writer,offset):std::nullopt;
  }
 public:
+ ObservedUniform observeUniform(uintptr_t command,const ResourceSlot& slot,uint32_t relative){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=commands.find(command);
+  if(at==commands.end()||pendingOverflow.count(command)||slot.kind!=ResourceKind::Constant||relative%4)return {};
+  const auto& state=at->second.graphics;
+  auto ref=descriptorResource(state,slot);
+  if(!ref)return {};
+  const auto buffer=buffers.find(ref->handle);
+  if(buffer==buffers.end()||!(buffer->second.usage&0x10)||ref->offset>=buffer->second.size)return {};
+  const auto available=buffer->second.size-ref->offset;
+  if(ref->size==~0ull)ref->size=available;
+  if(ref->size>available||ref->size<4||relative>ref->size-4)return {};
+  const auto offset=ref->offset+relative;
+  if(!isolatedWord(*ref,offset))return {};
+  const auto& set=state.sets.at(slot.set);
+  ObservedUniform result{};
+  result.slot=slot;result.set=set.handle;result.setGeneration=set.generation;
+  result.descriptor=descriptors.at(set.handle).slots.at({slot.binding,slot.element});
+  result.bound=*ref;result.relative=relative;
+  result.transferable=(buffer->second.usage&transferSrc)&&offset%4==0;
+  auto hostField=*ref;hostField.offset=offset;hostField.size=4;
+  if(const auto* writer=fieldWriter(command,result)){
+   result.writer=writer->serial;
+   if((result.word=writtenWord(*writer,offset)))return result;
+   if(!writer->uniformSource||offset<writer->offset||writer->size<4||offset-writer->offset>writer->size-4)return result;
+   hostField=*writer->uniformSource;hostField.offset+=offset-writer->offset;hostField.size=4;
+  }
+  // Sample coherent staging memory at successful submission, never retain its pointer.
+  const auto origin=buffers.find(hostField.handle);
+  if(origin!=buffers.end()&&isolatedWord(hostField,hostField.offset)&&!(origin->second.usage&transferDst)&&
+     coherentAllocations.count(origin->second.memory)&&host(origin->second,hostField.offset,4,&result.mapping)){
+   result.hostSource=hostField;
+  }
+  return result;
+ }
+ bool canReadback(uintptr_t command,const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);
+  if(!id.transferable||id.word||id.hostSource.generation||pendingOverflow.count(command)||!uniformCurrentLocked(id))return false;
+  const auto* last=fieldWriter(command,id);
+  return id.writer==(last?last->serial:0);
+ }
+ bool uniformCurrent(const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);return uniformCurrentLocked(id);
+ }
+ std::optional<float> uniformValue(const ObservedUniform& id){
+  std::lock_guard<std::mutex> lock(m);
+  if(!uniformCurrentLocked(id))return {};
+  auto word=id.word;
+  if(id.hostSource.generation){
+   uint64_t version=0;word=hostUniform(id.hostSource,version);
+   if(version!=id.mapping)return {};
+  }
+  if(!word)return {};
+  float result;std::memcpy(&result,&*word,sizeof(result));return result;
+ }
  std::optional<float> recordedBufferValue(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   std::lock_guard<std::mutex> lock(m);
   const auto word=recordedBufferWord(command,ref,relative);
@@ -1871,11 +1983,14 @@ public:
    dedicatedBuffers.insert_or_assign(memory,std::make_pair(handle,buffer->second.generation));
   }
  }
+ void allocatedCoherent(uint64_t memory){
+  std::lock_guard<std::mutex> lock(m);coherentAllocations.insert(memory);
+ }
  void freedMemory(uint64_t memory){
   std::lock_guard<std::mutex> lock(m);
   maps.erase(memory);
   mappedMemory.erase(memory);
-  dedicatedBuffers.erase(memory);
+  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
     (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;buffer.matches.clear();buffer.captured=false;
@@ -1912,7 +2027,13 @@ public:
    const auto& r=regions[i];if(!r.size||r.dstOffset>d->second.size||r.size>d->second.size-r.dstOffset)continue;
    std::optional<uint32_t> hash;
    if(r.size<=maxBlob)hash=bufferResource(command,{ResourceKind::Vertex,src,r.srcOffset,r.size},true);
-   saveBufferWrite(command,{dst,d->second.generation,r.dstOffset,r.size,0,0,false,hash},d->second);
+   PendingWrite write{dst,d->second.generation,r.dstOffset,r.size,0,0,false,hash};
+   if(command&&(d->second.usage&0x10)&&observeUniforms.load(std::memory_order_relaxed)&&s!=buffers.end()&&
+      r.srcOffset<s->second.size&&r.size<=s->second.size-r.srcOffset){
+    write.uniformSource=std::make_shared<const ResourceBinding>(
+       ResourceBinding{ResourceKind::Constant,src,r.srcOffset,r.size,s->second.generation});
+   }
+   saveBufferWrite(command,write,d->second);
   }
   if(skinnedModel&&(d->second.usage&0x20)&&skinSize(d->second.size)){
    for(uint32_t i=0;i<count;i++){const auto& r=regions[i];d->second.skinCrc=0;if(r.dstOffset||r.size!=d->second.size||s==buffers.end()||!s->second.bound||r.srcOffset>s->second.size||r.size>s->second.size-r.srcOffset)continue;
@@ -2073,7 +2194,8 @@ public:
   if(!size||size>d->second.size-offset)return;
   std::optional<uint32_t> hash;if(data&&size<=65536)hash=crc32c(0,data,size_t(size));
   PendingWrite write{dst,d->second.generation,offset,size,0,0,false,hash};
-  if(command&&(data||fill)&&canReadShadow(dst,d->second)){
+  if(command&&(data||fill)&&(canReadShadow(dst,d->second)||
+     ((d->second.usage&0x10)&&observeUniforms.load(std::memory_order_relaxed)&&d->second.shadowEligible))){
    if(fill){write.word=fill;}
    else if(size==sizeof(uint32_t)){
     uint32_t word;std::memcpy(&word,data,sizeof(word));write.word=word;

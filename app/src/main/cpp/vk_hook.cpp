@@ -170,6 +170,10 @@ SKIN_HOOKS(UPLOAD_DECLARE)
 #define RESOURCE_DECLARE(F) std::atomic<PFN_vk##F> gpu##F{nullptr};
 RESOURCE_HOOKS(RESOURCE_DECLARE)
 RESOURCE_BUFFER_HOOKS(RESOURCE_DECLARE)
+RESOURCE_DECLARE(CreateEvent)
+RESOURCE_DECLARE(ResetEvent)
+RESOURCE_DECLARE(DestroyEvent)
+RESOURCE_DECLARE(CmdSetEvent)
 SKIN_HOST_ACCESS(RESOURCE_DECLARE)
 SKIN_EVENT_WAITS(RESOURCE_DECLARE)
 SHADER_PASS_HOOKS(RESOURCE_DECLARE)
@@ -978,6 +982,7 @@ struct PublicIni {
   std::vector<Observer> observers;
  };
  std::unordered_map<uint32_t,Fragment> fragments;
+ std::unordered_set<uint32_t> sampledOnly;
  std::vector<migoto::IniFile> files;
  std::string persistFile;
  std::shared_ptr<const migoto::CpuBuffers> cpuBuffers;
@@ -1010,12 +1015,19 @@ struct PublicResourceCall {
  std::vector<Hit> hits;
  const PublicIni::Fragment* shader=nullptr; // owned by PublicRecording::program
  std::vector<ms::vkcap::ObservationIdentity> samples;
+ std::vector<ms::vkcap::ObservedUniform> fields;
+ uintptr_t origin=0;
  migoto::DrawArguments args;
  std::optional<std::array<uint32_t,2>> extent;
  std::map<std::string,float> filters;
 };
 std::atomic<unsigned> livePublicRecordings{0};
+struct PublicReadPage;
 struct PublicRecording {
+ std::shared_ptr<PublicReadPage> page;
+ std::map<std::pair<const PublicResourceCall*,size_t>,size_t> positions;
+ uint64_t readFrame=0;
+ size_t copies=0;
  std::shared_ptr<const PublicIni> program;
  uint64_t version=0;
  std::vector<std::shared_ptr<const PublicResourceCall>> calls;
@@ -1143,6 +1155,29 @@ struct SkinBuffer {
  uint64_t generation=0;
  VkBufferView texelView{};
  const char* texelError=nullptr;
+};
+struct PublicReadPage {
+ static constexpr size_t capacity=32;
+ SkinBuffer staging;
+ void* mapped=nullptr;
+ VkEvent complete{};
+};
+struct PublicSample {
+ std::shared_ptr<PublicReadPage> page;
+ size_t index=0;
+ uint64_t epoch=0,frame=0,serial=0;
+ VkQueue queue{};
+ ms::vkcap::ObservedUniform identity{};
+ customShader::evidence::Field field;
+ std::optional<float> value;
+ float previous=0,adjust=0,total=0;
+};
+struct PublicSamples {
+ std::vector<std::shared_ptr<PublicReadPage>> pages;
+ std::map<std::string,PublicSample> pending;
+ uint64_t transfers=0,accepted=0,rejected=0,sampleMs=0,submit=0,readBudgetFrame=~0ull;
+ size_t reserved=0;
+ std::string status;
 };
 struct CompositionUniform {
  static constexpr VkDeviceSize size=8*sizeof(float);
@@ -1851,6 +1886,7 @@ struct TintDevice {
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<migoto::Engine> publicLogic;
  size_t publicDiagnostics=0;
+ PublicSamples publicSamples;
  std::set<std::string> observationWarnings,observationHits;
  std::map<std::string,float> observedPersist;
  std::map<std::string,std::string> observationSources;
@@ -1886,6 +1922,9 @@ void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicI
  if(next==state.fragmentProgram.get())return;
  for(auto& device:state.devices)device.second.shaders.verifiedFragments.clear();
  state.fragmentProgram=next?program:nullptr;
+ T().observeUniforms=next&&std::any_of(next->fragments.begin(),next->fragments.end(),[](const auto& it){
+  return !it.second.evidence.fields.empty();
+ });
  if(!next)return;
  for(auto& device:state.devices){
   auto& shaders=device.second.shaders;
@@ -2437,6 +2476,7 @@ uint64_t skinBytes(const TintDevice& device){
   for(const auto& [key,buffer]:device.temporaryBuffers){bytes+=buffer.gpu.allocation;}
   for(const auto& page:device.skinGatePages){bytes+=page->gpu.allocation+page->arguments.allocation;}
   for(const auto& flag:device.compositionUniforms){bytes+=flag->gpu.allocation;}
+  for(const auto& page:device.publicSamples.pages){bytes+=page->staging.allocation;}
   device.geometryBytes=bytes;device.measuredGeometryRevision=geometryRevision;
  }
  return device.geometryBytes;
@@ -4016,9 +4056,20 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
 ::VkResult resourceOnAllocateMemory(VkDevice device,const VkMemoryAllocateInfo* info,
                                     const VkAllocationCallbacks* allocator,VkDeviceMemory* memory){
  const auto result=upAllocateMemory.load()(device,info,allocator,memory);
- if(result!=VK_SUCCESS||!info||!memory||!info->pNext)return result;
+ if(result!=VK_SUCCESS||!info||!memory)return result;
  const auto* next=static_cast<const VkBaseInStructure*>(info->pNext);
- if(next->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO||next->pNext)return result;
+ if(T().observeUniforms.load(std::memory_order_relaxed)&&(!next||
+    (next->sType==VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO&&!next->pNext))){
+  tintObserve([&](auto& state){
+   const auto found=state.devices.find(device);
+   if(found==state.devices.end()||!found->second.trackedBufferWriters)return;
+   const auto& types=found->second.upload.memory;
+   constexpr auto flags=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+   if(info->memoryTypeIndex<types.memoryTypeCount&&(types.memoryTypes[info->memoryTypeIndex].propertyFlags&flags)==flags)
+    T().allocatedCoherent(gpuHandle(*memory));
+  });
+ }
+ if(!next||next->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO||next->pNext)return result;
  const auto& dedicated=*reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next);
  if(!dedicated.buffer)return result;
  tintObserve([&](auto& state){
@@ -5451,6 +5502,130 @@ void tintOnDestroyCommandPool(VkDevice d,VkCommandPool p,const VkAllocationCallb
   i=s.commands.erase(i);
  }else ++i;});
 }
+// Read only a proven field. A page is owned by the recording until reset and
+// by the pending store until the same Present. No submit of a second command
+// buffer after the application's fence, no host wait and no late-frame replay.
+void releasePublicPage(VkDevice device,PublicReadPage& page){
+ if(page.complete)gpuDestroyEvent.load()(device,page.complete,nullptr);
+ if(page.mapped)upUnmapMemory.load()(device,page.staging.memory);
+ releaseSkinBuffer(device,page.staging);
+ page={};
+}
+std::shared_ptr<PublicReadPage> publicReadPage(VkDevice device,TintDevice& dev){
+ auto& pages=dev.publicSamples.pages;
+ for(auto& page:pages){
+  if(page.use_count()==1&&gpuResetEvent.load()(device,page->complete)==VK_SUCCESS)return page;
+ }
+ if(pages.size()>=4||!geometryRoom(dev,65536,false))return {};
+ auto page=std::make_shared<PublicReadPage>();
+ const std::array<float,PublicReadPage::capacity> zeros{};
+ const VkEventCreateInfo ci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,nullptr,0};
+ if(!makeSkinBuffer(device,dev.upload,page->staging,sizeof(zeros),VK_BUFFER_USAGE_TRANSFER_DST_BIT,zeros.data(),
+                    65536,nullptr,&page->mapped))return {};
+ if(gpuCreateEvent.load()(device,&ci,nullptr,&page->complete)!=VK_SUCCESS){
+  page->complete={};releasePublicPage(device,*page);return {};
+ }
+ pages.push_back(page);return page;
+}
+void recordPublicReads(VkCommandBuffer cb){
+ if(!T().observeUniforms.load(std::memory_order_relaxed)||!livePublicRecordings.load(std::memory_order_relaxed)||
+    !gpuCmdSetEvent.load()||!gpuGetEventStatus.load()||!gpuResetEvent.load()||!gpuCreateEvent.load()||
+    !gpuDestroyEvent.load()||!cmdCopyBuffer.load()||!upCmdPipelineBarrier.load())return;
+ std::shared_lock<std::shared_mutex> registry(T().registryMutex);
+ if(!T().publicEnabled)return;
+ tintObserve([&](auto& state){
+  const auto it=state.commands.find(cb);if(it==state.commands.end())return;
+  const auto& bind=it->second.second;
+  if(!bind.publicRecording||bind.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
+     bind.beginFlags!=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT||bind.conditionalRendering||bind.targets.pass||
+     bind.openQueries||bind.queryStateUnknown)return;
+  auto& recording=*bind.publicRecording;
+  if(recording.overflow||recording.version!=T().publicEpoch||recording.program!=publicObservers||recording.page)return;
+  auto& dev=state.devices.at(it->second.first);
+  if(!dev.publicLogic||dev.publicIni!=recording.program||!dev.trackedBufferWriters||
+     !dev.unprotectedPools.count(bind.pool)||!graphicsRecordingQueue(dev,bind))return;
+  auto& samples=dev.publicSamples;
+  auto& engine=*dev.publicLogic;
+  if(samples.readBudgetFrame!=engine.frameNumber){samples.readBudgetFrame=engine.frameNumber;samples.reserved=0;}
+  if(samples.reserved==PublicReadPage::capacity)return;
+  std::vector<std::pair<VkBuffer,ms::vkcap::Copy>> copies;
+  std::map<std::tuple<uint64_t,uint64_t,uint64_t>,size_t> locations;
+  for(const auto& call:recording.calls){
+   if(call->origin!=gpuHandle(cb)||!call->shader)continue;
+   for(size_t n=0;n<call->fields.size();++n){
+    const auto& id=call->fields[n];
+    const auto& field=call->shader->evidence.fields[n];
+    if(engine.globals.at(field.active).value!=1||!T().canReadback(gpuHandle(cb),id))continue;
+    const auto offset=id.bound.offset+id.relative;
+    const auto key=std::make_tuple(id.bound.handle,id.bound.generation,offset);
+    if(!locations.count(key)){
+     if(samples.reserved+copies.size()>=PublicReadPage::capacity)continue;
+     const auto pos=copies.size();
+     locations.emplace(key,pos);
+     copies.emplace_back(reinterpret_cast<VkBuffer>(uintptr_t(id.bound.handle)),ms::vkcap::Copy{offset,4*pos,4});
+    }
+    recording.positions.emplace(std::make_pair(call.get(),n),locations.at(key));
+   }
+  }
+  if(copies.empty())return;
+  const auto page=publicReadPage(it->second.first,dev);if(!page)return;
+  recording.page=page;recording.readFrame=engine.frameNumber;recording.copies=copies.size();
+  samples.reserved+=copies.size();
+  for(const auto& [source,copy]:copies){
+   const VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,
+    VK_ACCESS_TRANSFER_READ_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,source,copy.srcOffset,copy.size};
+   upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&before,0,nullptr);
+   cmdCopyBuffer.load()(cb,gpuHandle(source),gpuHandle(page->staging.buffer),1,&copy);
+  }
+  const VkBufferMemoryBarrier after{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,
+   VK_ACCESS_HOST_READ_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,page->staging.buffer,0,4*copies.size()};
+  upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&after,0,nullptr);
+  gpuCmdSetEvent.load()(cb,page->complete,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+ });
+}
+void publicSampleStatus(PublicSamples& state,const char* reason,bool accepted=false){
+ if(accepted){++state.accepted;state.sampleMs=ms::vkcap::Tracker::evidenceNow()/1000;}
+ else{++state.rejected;}
+ if(state.status==reason)return;
+ state.status=reason;
+ if(T().allForms.load(std::memory_order_relaxed))T().noteTextureEvent("vulkan-public-store",state.status);
+}
+void finishPublicSamples(VkQueue queue,VkDevice handle,TintDevice& device){
+ auto& samples=device.publicSamples;
+ if(samples.pending.empty())return;
+ auto work=std::move(samples.pending);samples.pending.clear();
+ if(!device.publicLogic||device.publicIni!=publicObservers||!T().publicEnabled)return;
+ auto& engine=*device.publicLogic;
+ for(auto& [target,request]:work){
+  auto& vars=engine.globals;
+  const auto& field=request.field;
+  auto dest=vars.find(target);
+  // Reject roster changes and interrupted HUD sequences. Do not guess which
+  // of several bars is health when the previous frame's count is no longer valid.
+  if(request.queue!=queue||request.frame!=engine.frameNumber||request.epoch!=T().publicEpoch||
+     dest==vars.end()||dest->second.value!=request.previous||vars.at(field.active).value!=1||
+     vars.at(field.count).value!=request.total||vars.at(field.total).value!=request.total||
+     vars.at(field.adjust).value!=request.adjust||!T().uniformCurrent(request.identity)){
+   publicSampleStatus(samples,"采样会话、绘制顺序或资源代际已改变");continue;
+  }
+  auto value=request.value;
+  if(!value&&request.page){
+   if(gpuGetEventStatus.load()(handle,request.page->complete)!=VK_EVENT_SET){
+    publicSampleStatus(samples,"同帧 GPU 样本尚未就绪，已丢弃");continue;
+   }
+   float read;
+   std::memcpy(&read,static_cast<const uint8_t*>(request.page->mapped)+4*request.index,4);
+   value=read;
+  }
+  if(!value||!std::isfinite(*value)||*value<0||*value>1){
+   publicSampleStatus(samples,"阈值字段不是有效比例");continue;
+  }
+  engine.note(migoto::Event::Assign,"store",target,request.previous,*value);
+  dest->second.value=*value;
+  samples.submit=request.serial;
+  publicSampleStatus(samples,request.page?"GPU 同帧读回有效":"CPU 提交快照有效",true);
+ }
+}
 void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
  {
   std::unique_lock<std::shared_mutex> lifetime(shaderObjects);
@@ -5463,6 +5638,9 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
    const auto result=dev.shaders.running.get();
    customShader::release(d,shaderBuildApi(),result.variant);
   }
+  dev.publicSamples.pending.clear();
+  for(auto& page:dev.publicSamples.pages)releasePublicPage(d,*page);
+  dev.publicSamples.pages.clear();
   for(auto& swap:dev.presentImages)for(auto& entry:swap.second){releasePresentImage(d,dev,entry.second);}
   if(!dev.retiredPresentSignals.empty()){
    // The presentation wait can outlive the overlay command fence when a swapchain is retired.
@@ -5501,6 +5679,7 @@ void tintBegin(VkCommandBuffer c,VkCommandBufferUsageFlags flags=0){tintObserve(
  auto& state=i->second.second;state.forgetPins();state=TintCmd{state.pool,state.level};state.beginFlags=flags;
  }});}
 ::VkResult tintOnEndCommandBuffer(VkCommandBuffer command){
+ recordPublicReads(command);
  const auto result=upEndCommandBuffer.load()(command);
  if(pendingCompositionRecordings.load(std::memory_order_relaxed))tintObserve([&](auto& s){
   const auto found=s.commands.find(command);
@@ -6056,6 +6235,7 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   startPublicLogic(*replacement,*program,saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();device.observationHits.clear();
+  device.publicSamples.pending.clear();device.publicSamples.status.clear();device.publicSamples.sampleMs=0;
   device.observationSources.clear();
   device.observedPersist=device.publicLogic->persistent();
  for(const auto* scope:{"global\\tracking","global\\region","global\\healthbar"}){
@@ -6258,6 +6438,7 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
   };
   if(recording.overflow){warn("公共观察记录超限或版本不一致，放弃本次提交的观察");return;}
   const bool debug=T().allForms.load(std::memory_order_relaxed);
+  if(recording.page)device.publicSamples.transfers+=recording.copies;
   for(const auto& call:recording.calls){
    const auto& args=call->args;
    migoto::DrawInfo draw;draw.live=true;draw.callerGeometry=args;
@@ -6278,6 +6459,34 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
      shaderRules.push_back({&rule,call->samples.empty()?identity:call->samples.front()});
     }
     for(const auto& hit:shaderRules)valid.push_back(&hit);
+    if(!call->fields.empty())draw.observedStore=[&](std::string_view slot,uint32_t element,const migoto::Var& dest){
+     const auto& fields=call->shader->evidence.fields;
+     for(size_t i=0;i<fields.size();++i){
+      const auto& field=fields[i];
+      if(field.pc!=slot||field.element!=element)continue;
+      auto& samples=device.publicSamples;
+      const auto& vars=engine->globals;
+      const auto& id=call->fields.at(i);
+      samples.pending.erase(dest.name);
+      if(!id||!T().uniformCurrent(id)||vars.at(field.active).value!=1){
+       publicSampleStatus(samples,"未取得当前绘制的有效常量缓冲");return true;
+      }
+      PublicSample request;
+      request.queue=queue;request.frame=engine->frameNumber;request.epoch=recording.version;request.serial=serial;
+      request.previous=dest.value;request.total=vars.at(field.total).value;request.adjust=vars.at(field.adjust).value;
+      request.field=field;request.identity=id;request.value=T().uniformValue(id);
+      if(!request.value){
+       const auto at=recording.positions.find({call.get(),i});
+       if(!recording.page||recording.readFrame!=request.frame||at==recording.positions.end()){
+        publicSampleStatus(samples,"缺少可信快照或同帧 GPU 读回条件");return true;
+       }
+       request.page=recording.page;request.index=at->second;
+      }
+      samples.pending.insert_or_assign(dest.name,std::move(request));
+      return true;
+     }
+     return false;
+    };
    }
    for(const auto& hit:call->hits){
     if(!T().observationCurrent(hit.id)){
@@ -6460,10 +6669,25 @@ struct PublicPass {
       if(!resourceCall)resourceCall=std::make_shared<PublicResourceCall>();
       resourceCall->shader=&shader;
       resourceCall->samples=std::move(samples);
+      resourceCall->origin=gpuHandle(command);
+      for(const auto& field:shader.evidence.fields){
+       resourceCall->fields.push_back(T().observeUniform(gpuHandle(command),field.slot,field.byte));
+      }
      });
     }
     if(resourceCall){
      auto& hits=resourceCall->hits;
+     if(!library.sampledOnly.empty())hits.erase(std::remove_if(hits.begin(),hits.end(),[&](const auto& hit){
+      const auto hash=hit.rule->originalHash.value_or(hit.id.resource.hash);
+      if(!library.sampledOnly.count(hash))return false;
+      if(!resourceCall->shader)return true;
+      const auto& sources=resourceCall->shader->evidence.textures;
+      for(size_t i=0;i<sources.size();++i){
+       if(sources[i].observedHashes.count(hash)&&sources[i].slot==hit.id.resource.slot&&
+          resourceCall->samples[i].resource.hash==hash)return false;
+      }
+      return true;
+     }),hits.end());
      if(!resourceCall->shader&&std::none_of(hits.begin(),hits.end(),[](const auto& hit){return hit.rule->commands;})){
       resourceCall.reset();
      }else{
@@ -10513,6 +10737,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   const auto family=found->second.second;
   auto& dev=state.devices.at(device);
   if(!dev.upload.queued||dev.upload.usedFamily!=family||(T().hotReload&&dev.catalogVersion!=T().registryVersion))return;
+  finishPublicSamples(queue,device,dev);
   retirePresentCommands(device,dev);
   if(!info||info->swapchainCount!=1||!info->pSwapchains||!info->pImageIndices){frame.result=PresentResult::Swapchain;return;}
   frame.rejectedExtension=unsupportedPresentExtension(info->pNext);
@@ -14613,13 +14838,35 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
     require(slots.insert(pc).second&&jstr(sample,"region",16)=="full","公共纹理槽存在歧义或缺少有效采样范围");
     mapping.textures.push_back({pc,{ResourceKind::Texture,uint32_t(juint(sample,"set",0,7)),
       uint32_t(juint(sample,"binding",0,65535)),uint32_t(juint(sample,"element",0,65535))}});
+    if(sample.at("observe").type!=Json::Null)for(const auto& h:jarr(sample,"observe",0,64)){
+     const auto hash=vkcap::drawHash(h.string);
+     require(hash&&program->resourceObservers.count(*hash),"采样约束未对应公共资源");
+     mapping.textures.back().observedHashes.insert(*hash);
+    }
+   }
+   if(entry.at("fields").type!=Json::Null)for(const auto& item:jarr(entry,"fields",0,8)){
+    customShader::evidence::Field field;
+    field.pc="ps-cb"+std::to_string(juint(item,"slot",0,13));field.element=juint(item,"element",0,16383);
+    field.slot={ResourceKind::Constant,uint32_t(juint(item,"set",0,7)),uint32_t(juint(item,"binding",0,65535))};
+    field.byte=juint(item,"byte",0,65532);
+    require(!(field.byte%4)&&jstr(item,"predicate",32)=="normalized-threshold"&&!jstr(item,"orderEvidence",256).empty()&&
+      slots.insert(field.pc+"/"+std::to_string(field.element)).second,"缺少 UBO 阈值或绘制顺序证据");
+    const auto variable=[&](const char* key){
+     const auto name=migoto::lower(jstr(item,key,256));
+     require(program->prepared->globals.count(name),"缺少公共观测变量 "+name);return name;
+    };
+    field.active=variable("active");field.count=variable("count");field.total=variable("total");field.adjust=variable("adjust");
+    mapping.fields.push_back(std::move(field));
    }
    const auto found=shaderCandidates.find(mapping.pc);
    if(found==shaderCandidates.end())continue;
    route.observers=found->second;
-   require(!mapping.textures.empty()&&verified.emplace(*android,std::move(route)).second,"公共着色器映射冲突或为空");
+   require((!mapping.textures.empty()||!mapping.fields.empty())&&verified.emplace(*android,std::move(route)).second,"公共着色器映射冲突或为空");
   }
   program->fragments=std::move(verified);
+  for(const auto& fragment:program->fragments)for(const auto& tex:fragment.second.evidence.textures){
+   program->sampledOnly.insert(tex.observedHashes.begin(),tex.observedHashes.end());
+  }
   for(const auto& fragment:program->fragments)for(const auto& route:fragment.second.observers){
    program->observedSections.insert(migoto::lower(route.section));
    if(const auto* section=program->prepared->ini.find(route.section))program->observationScopes.insert(migoto::lower(section->ns));
@@ -16371,7 +16618,11 @@ bool install(std::string& detail){
  }
 #define RESOURCE_LOAD(F) get(gpu##F,"vk" #F);
  if(vkcap::tracker().gpuEnabled()){RESOURCE_HOOKS(RESOURCE_LOAD)}
- if(vkcap::tracker().gpuBuffersEnabled()){RESOURCE_BUFFER_HOOKS(RESOURCE_LOAD)}
+ if(vkcap::tracker().gpuBuffersEnabled()){
+  RESOURCE_BUFFER_HOOKS(RESOURCE_LOAD)
+  RESOURCE_LOAD(CreateEvent) RESOURCE_LOAD(ResetEvent) RESOURCE_LOAD(DestroyEvent) RESOURCE_LOAD(CmdSetEvent)
+  RESOURCE_LOAD(GetEventStatus)
+ }
  if(vkcap::tracker().allSkins){SKIN_HOST_ACCESS(RESOURCE_LOAD) SKIN_EVENT_WAITS(RESOURCE_LOAD)}
  if(vkcap::tracker().renderTextures||vkcap::tracker().allSkins){
   ATTACHMENT_HOOKS(RESOURCE_LOAD)

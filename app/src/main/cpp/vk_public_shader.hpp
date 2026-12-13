@@ -28,11 +28,22 @@ struct Identity {
 struct Sample {
  std::string pc;
  vkcap::ResourceSlot slot;
+ std::set<uint32_t> observedHashes{};
+};
+struct Field {
+ std::string pc;
+ uint32_t element=0;
+ vkcap::ResourceSlot slot{};
+ uint32_t byte=0;
+ // Optional public variables are part of the audited, ordered UI contract.
+ // The original INI still chooses if/when store runs and its destination.
+ std::string active,count,total,adjust;
 };
 struct Fragment {
  Identity module;
  std::string pc;
  std::vector<Sample> textures;
+ std::vector<Field> fields;
 };
 
 struct Flow : regex::Module {
@@ -132,6 +143,56 @@ struct Flow : regex::Module {
   }
   return result;
  }
+ // Derive the byte address from the actual SPIR-V member decorations,
+ // not the DX register number. Only fixed-index 32-bit scalar loads qualify.
+ std::optional<uint32_t> fieldOffset(uint32_t address,uint32_t block)const{
+  const auto& chain=def(address);
+  if((opcode(chain)!=SpvOpAccessChain&&opcode(chain)!=SpvOpInBoundsAccessChain)||chain[3]!=block)return {};
+  const auto& pointer=def(def(block)[1]);
+  if(!pointer.is(SpvOpTypePointer,4)||pointer[2]!=SpvStorageClassUniform)return {};
+  uint32_t type=pointer[3];
+  uint64_t offset=0;
+  for(unsigned i=4;i<chain.length;++i){
+   const auto part=literal(chain[i]);
+   const auto& layout=def(type);
+   if(opcode(layout)==SpvOpTypeStruct){
+    const auto at=members.find({type,part,SpvDecorationOffset});
+    if(at==members.end()||part>=layout.length-2)return {};
+    offset+=at->second;type=layout[2+part];
+   }else if(layout.is(SpvOpTypeVector,4)){
+    if(part>=layout[3]||!def(layout[2]).is(SpvOpTypeFloat,3)||def(layout[2])[2]!=32)return {};
+    offset+=4*part;type=layout[2];
+   }else if(layout.is(SpvOpTypeArray,4)){
+    const auto stride=decoration(type,SpvDecorationArrayStride);
+    if(!stride||part>=literal(layout[3]))return {};
+    offset+=uint64_t(*stride)*part;type=layout[2];
+   }else return {};
+   if(offset>UINT32_MAX)return {};
+  }
+  if(offset%4||!def(type).is(SpvOpTypeFloat,3)||def(type)[2]!=32)return {};
+  return uint32_t(offset);
+ }
+ bool threshold(const Field& field)const{
+  const auto block=descriptor(field.slot,SpvStorageClassUniform);
+  if(!block||field.slot.element)return false;
+  std::set<uint32_t> loads,inputs;
+  for(size_t i=begin+1;i<end;++i){
+   const auto& x=instructions[i];const auto op=opcode(x);
+   if(op==SpvOpLoad&&definitions.count(x[3])){
+    const auto& ptr=def(x[3]);
+    if(fieldOffset(x[3],block)==field.byte){loads.insert(x[2]);continue;}
+    const auto origin=opcode(ptr)==SpvOpAccessChain||opcode(ptr)==SpvOpInBoundsAccessChain?ptr[3]:x[3];
+    if(definitions.count(origin)&&opcode(def(origin))==SpvOpVariable&&def(origin)[3]==SpvStorageClassInput)inputs.insert(x[2]);
+   }
+   if(op!=SpvOpFOrdLessThan&&op!=SpvOpFOrdLessThanEqual&&op!=SpvOpFOrdGreaterThan&&op!=SpvOpFOrdGreaterThanEqual)continue;
+   if(!unconditional(i)||!outputs(x[2]))continue;
+   for(unsigned operand:{3u,4u}){
+    if(!loads.count(x[operand]))continue;
+    for(auto source:inputs)if(reaches(x[7-operand],source))return true;
+   }
+  }
+  return false;
+ }
  bool sampled(const vkcap::ResourceSlot& slot)const{
   const auto variable=descriptor(slot,SpvStorageClassUniformConstant);
   if(!variable)return false;
@@ -164,7 +225,8 @@ inline bool verified(const Fragment& mapping,const std::vector<uint32_t>& code,s
  try{
   Flow flow(code,entry,SpvExecutionModelFragment);
   for(const auto& sample:mapping.textures)if(!flow.sampled(sample.slot))return false;
-  return !mapping.textures.empty();
+  for(const auto& field:mapping.fields)if(!flow.threshold(field))return false;
+  return !mapping.textures.empty()||!mapping.fields.empty();
  }catch(const std::exception&){return false;}
 }
 }

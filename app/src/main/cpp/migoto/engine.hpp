@@ -230,6 +230,9 @@ struct DrawInfo {
  std::map<std::string,BufferDescription> bufferShapes{};
  std::function<std::optional<ImageDimensions>(const Ref&)> describeSampled{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
+ // Only verified, ordered public observations may schedule a field store.
+ // A missing sample must not roll back preceding INI instructions (e.g. counts).
+ std::function<bool(std::string_view,uint32_t,const Var&)> observedStore{};
  std::function<Ref(const std::string&)> bufferAt{};
  std::function<Ref(const std::string&)> sampledAt{};
  std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
@@ -1518,10 +1521,19 @@ struct Store:Command {
  std::string source,where;
  Expression index;
  void run(RunState& s)override{
+  const bool mapped=s.observing&&s.draw&&s.draw->observedStore&&startsWith(source,"ps-cb")&&
+                    !s.bindings->count(source)&&(var->flags&VarGlobal);
   const auto ref=resolveResource(s,source);
-  if(emptyResource(s.e,ref)||!resourceVisible(s,ref,where))return;
+  if(!mapped&&(emptyResource(s.e,ref)||!resourceVisible(s,ref,where)))return;
   if(ref.kind==Ref::Attachment){resourceUnsupported(s,where+" "+line,"store 的源必须是 Buffer");return;}
   const double element=std::trunc(index(s));
+  if(mapped){
+   if(element>=0&&element<=UINT32_MAX&&s.draw->observedStore(source,uint32_t(element),*var))return;
+   if(emptyResource(s.e,ref)){
+    resourceUnsupported(s,where+" "+line,"没有已验证的常量缓冲区字段映射");return;
+   }
+   if(!resourceVisible(s,ref,where))return;
+  }
   // XXMI's offset counts float-sized values across the Buffer, including structured Buffers.
   const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
   std::optional<float> value;
