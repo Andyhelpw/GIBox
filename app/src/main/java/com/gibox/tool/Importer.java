@@ -205,6 +205,7 @@ public final class Importer {
                 String path=Integer.toString(parts.size());
                 File output=new File(staging,path);
                 ModelConverter.Options options=directOptions(mod,ini,shared,use3dm,true);
+                for(File mesh:meshes)options.bundleMeshes.add(mesh.getCanonicalFile());
                 ModelConverter.convert(mod,null,output,0,options,decoder,log);
                 parts.add(path);
             }
@@ -223,6 +224,14 @@ public final class Importer {
                 for(Object part:parts){
                     File file=new File(staging,part+"/model.json");
                     Map<String,Object> model=Json.obj(Json.read(file,4L<<20),"model");
+                    // Skin input hashes are consumed by the same packed model as its IB.
+                    Object logic=model.get("logic");
+                    Object passes=logic instanceof Map?((Map<?,?>)logic).get("passes"):null;
+                    if(passes instanceof List)for(Object pass:(List<?>)passes){
+                        Object bindings=Json.obj(pass,"pass").get("bindings");
+                        if(bindings instanceof Map)for(Object hash:((Map<?,?>)bindings).values())
+                            if(hash instanceof String)options.packedInputs.add((String)hash);
+                    }
                     for(Object member:Json.arr(model.get("parts"),"parts",1,64)){
                         Object draws=Json.obj(member,"part").get("sourceDraws");
                         if(!(draws instanceof List))continue;
@@ -256,6 +265,7 @@ public final class Importer {
                 LoadingImages.Profile.install(mod,profile,new File(staging,path),decoder,log);parts.add(path);
             }
             Json.check(!parts.isEmpty()&&parts.size()<=32,"合集转换产物数量无效");
+            poolAssets(staging,parts,log);
             Map<String,Object> manifest=Json.of("format","gibox-mod-bundle","version",1,"name",name,
                 "generation",UUID.randomUUID().toString(),"parts",parts);
             Files.write(new File(staging,ModelManifest.BUNDLE).toPath(),Json.write(manifest).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -264,6 +274,39 @@ public final class Importer {
         Result result=new Result();result.model=dest;
         result.summary="已安装一个 MOD，包含原始模型、贴图或 UI 配置";
         return result;
+    }
+
+    // Shared storage is immutable. Keep all logical resource definitions and
+    // independent writable instances. Android media storage cannot rely on hardlinks.
+    static void poolAssets(File bundle,List<Object> parts,StringBuilder log)throws Exception{
+        Map<String,File> first=new HashMap<>();
+        File storage=new File(bundle,"assets");
+        int count=0,duplicates=0;long saved=0;
+        for(Object part:parts)for(String path:new String[]{"gpu","buffers","shaders","textures"}){
+            File dir=new File(new File(bundle,part.toString()),path);
+            File[] files=dir.listFiles(File::isFile);
+            if(files==null)continue;
+            for(File file:files){
+                if(file.length()<=128||file.getName().endsWith(".shared"))continue;
+                ++count;
+                String hash=TextureIni.digest(file);
+                File previous=first.putIfAbsent(hash,file);
+                if(previous==null)continue;
+                byte[] pointer=hash.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                File object=new File(storage,hash);
+                if(!object.isFile()){
+                    Files.createDirectories(storage.toPath());
+                    Files.move(previous.toPath(),object.toPath());
+                    Files.write(new File(previous.getPath()+".shared").toPath(),pointer);
+                    saved-=pointer.length;
+                }
+                saved+=file.length()-pointer.length;
+                Files.write(new File(file.getPath()+".shared").toPath(),pointer);
+                Files.delete(file.toPath());++duplicates;
+            }
+        }
+        log.append("组合包独立资源：").append(count).append(" 个，重复 ").append(duplicates)
+            .append(" 个，共节省 ").append(saved).append(" 字节\n");
     }
 
     private static ModelConverter.Options directOptions(File mod,File ini,File shared,boolean use3dm,boolean multiple) throws Exception {

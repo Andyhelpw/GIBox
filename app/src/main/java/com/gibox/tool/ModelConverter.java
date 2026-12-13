@@ -67,6 +67,7 @@ public final class ModelConverter {
 
     static final class Section { final String name;final List<String> lines=new ArrayList<>(); Section(String n){name=n;} }
     static final class Ini {
+        Set<File> bundleMeshes=Collections.emptySet();
         boolean resourceOnly;
         String geometrySelector;
         int geometryValue;
@@ -95,13 +96,15 @@ public final class ModelConverter {
         /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
         Ini(File root,File chosen)throws Exception {
             file=chosen!=null?chosen:ModConfig.mainIni(root);List<Section> blocks=new ArrayList<>();
-            Section current=null;for(String raw:ModConfig.source(file).split("\\r?\\n")) {
+            String iniSource=ModConfig.source(file);
+            TextureIni.diagnose(file,iniSource,compatibility);
+            Section current=null;for(String raw:iniSource.split("\\r?\\n")) {
                 String l=clean(raw);if(l.isEmpty())continue;
                 if(l.startsWith("[")){
                     // Keep section boundaries identical to migoto/ini.hpp. A missing
                     // bracket must not move the next hash into the preceding draw.
                     int end=l.indexOf(']');
-                    if(end<0){end=l.length();compatibility.add("INI 段缺少右方括号："+l);}
+                    if(end<0)end=l.length();
                     current=new Section(l.substring(1,end).trim());blocks.add(current);
                 }
                 else if(current!=null)current.lines.add(l);
@@ -2234,7 +2237,7 @@ public final class ModelConverter {
         log.append("逻辑核心数据：").append(files.size()).append(" 个 INI、").append(table.size()).append(" 个资源、").append(passes.size()).append(" 次绘制、").append(frames.size()).append(" ").append(unit).append("的资源记录、").append(keyList.size()).append(" 个可在 App 里按的按键\n");
         Map<String,Object> result=Json.of("signature",L.materialCalls.isEmpty()?2:3,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);if(!L.materialCalls.isEmpty())result.put("materialCalls",L.materialCalls);
         if(build!=null)indexPackedDraws(build,L);
-        TextureIni.writeModelStages(src,ini.shaderLibraryRoot,ini.managedShaderLibraryRoot,files,texts,L.namespaces,out,result,log);return result;}
+        TextureIni.writeModelStages(src,ini.shaderLibraryRoot,ini.managedShaderLibraryRoot,files,texts,L.namespaces,out,result,log,ini.bundleMeshes);return result;}
     /** The [Key] sections of the logic files, for the App's switch panel: every type (activate, toggle, hold, cycle; the
      *  first type= line counts, as in 3DMigoto), the file's index, the section as the file writes it, "back" for a cycle
      *  with back =, "bind" (its key= values, as labels) and "presets": what each preset assigns, split as 3DMigoto splits a
@@ -2441,7 +2444,8 @@ public final class ModelConverter {
         Map<String,String[]> pcSkin=Collections.emptyMap();
         Map<String,Integer> pcMatrixViews=Collections.emptyMap();
         List<Object> lodTargets=Collections.emptyList();
-        Set<String> packedHashes=new TreeSet<>();
+        Set<String> packedHashes=new TreeSet<>(),packedInputs=new TreeSet<>();
+        final Set<File> bundleMeshes=new HashSet<>();
         Map<String,Object> character(int id){Map<String,Object> c=Json.of("id",id,"names",new ArrayList<Object>(names));if(outfit!=null&&!outfit.isEmpty())c.put("outfit",outfit);
             if(resourceOnly){
                 c.put("resourceOnly",true);
@@ -2615,7 +2619,7 @@ public final class ModelConverter {
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
         File chosen=o.ini==null?null:new File(src,checkedRelative(src,o.ini.getCanonicalFile(),o.ini.getPath()));
-        Ini ini=new Ini(src,chosen);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
