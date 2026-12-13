@@ -2507,6 +2507,24 @@ public final class ModelConverter {
         }
     }
 
+    // Files gated by different values of the same namespaced variable are
+    // parts of one running program. Picking a single file would drop its peers.
+    static boolean sharedGeometrySelector(List<File> meshes){
+        if(meshes.size()<2)return false;
+        String selector=null;
+        Set<Integer> values=new HashSet<>();
+        try{
+            for(File file:meshes){
+                Ini part=new Ini(file.getParentFile(),file);
+                geometrySelector(part);
+                if(part.geometrySelector==null||selector!=null&&!selector.equals(part.geometrySelector))return false;
+                selector=part.geometrySelector;
+                values.add(part.geometryValue);
+            }
+        }catch(Exception unavailable){return false;}
+        return values.size()>1;
+    }
+
     /** At a branch join retain only bindings that agree on every incoming path. */
     private static final class GeometryBranch {
         final Map<String,String> entry;

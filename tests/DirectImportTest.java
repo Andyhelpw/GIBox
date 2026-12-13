@@ -192,6 +192,7 @@ public final class DirectImportTest {
                 for(File asset:folder.listFiles())if(!asset.getName().endsWith(".ini"))
                     Files.copy(asset.toPath(),new File(folder,asset.getName().replace("Citlali","Accessory")).toPath());
             }
+            require(Importer.schemes(switched).isEmpty(),"linked geometry branches offered as exclusive conversion schemes");
             File selectedOutput=Importer.convertAuto(switched,models,emptyBones,decoder,new StringBuilder(),false).model;
             Set<Integer> enabled=new HashSet<>();
             for(File child:ModelManifest.bundleParts(selectedOutput)){
