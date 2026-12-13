@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 
 def main():
@@ -14,10 +15,14 @@ def main():
     parser.add_argument("--spirv-tools", required=True, type=Path, help="SPIRV-Tools library")
     parser.add_argument("--library-pack", type=Path, help="Built GIMI library package to test")
     parser.add_argument("--gpu-loader", type=Path, help="Also run the offscreen branch test with this Vulkan loader")
+    parser.add_argument("--public-gpu", action="store_true",
+                        help="Compile disposable public shader fixtures and run the complete offscreen draw/submit/Present tests")
     parser.add_argument("--buffer-spv", nargs=3, type=Path, metavar=("CS","VS","PS"),
                         help="Run tests/vk_buffer_test.cpp with the three compiled fixture stages and --gpu-loader")
     parser.add_argument("--out", type=Path, help="Output directory, defaults to build/host")
     args = parser.parse_args()
+    if args.public_gpu and not (args.gpu_loader and args.library_pack):
+        parser.error("--public-gpu requires --gpu-loader and --library-pack")
     if args.buffer_spv and not args.gpu_loader:
         parser.error("--buffer-spv requires --gpu-loader")
     root = Path(__file__).resolve().parents[1]
@@ -49,6 +54,13 @@ def main():
             print("Offscreen Vulkan test skipped. No usable device or Vulkan instance.")
         else:
             result.check_returncode()
+            if args.public_gpu:
+                from public_vulkan_fixture import prepare
+                public = out / "vk_public_test"
+                build("tests/vk_public_test.cpp", public, str(args.gpu_loader.resolve()), "-ldl")
+                with tempfile.TemporaryDirectory(prefix="gibox-offscreen-") as folder:
+                    prepare(args.library_pack.resolve(), Path(folder))
+                    subprocess.run([str(public), folder], cwd=root, env=env, check=True)
             if args.buffer_spv:
                 trial = out / "vk_buffer_test"
                 subprocess.run([*common, "tests/vk_buffer_test.cpp", str(args.gpu_loader.resolve()), "-o", str(trial)],
