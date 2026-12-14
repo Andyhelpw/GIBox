@@ -1,5 +1,72 @@
 {
   "version": 1,
-  "fragments": [],
+  "fragments": [
+    {
+      "pc": "04911d8f38cd5d4b",
+      "android": "8cec520c",
+      "crc32": "d9586b1a",
+      "bytes": 1368,
+      "entry": "main",
+      "evidence": "CN Adreno 750, submitted HUD _MainTex: full Btn_Dive_Down and Btn_Swim sprites sampled together. Button icons on land excluded by filter_index.",
+      "textures": [
+        {
+          "slot": 0,
+          "set": 0,
+          "binding": 0,
+          "element": 0,
+          "region": "full"
+        }
+      ],
+      "byTexture": [
+        {
+          "hash": "46d6aa04",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "45cbdd97",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "d53e4aec",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "85e1715d",
+          "shader": "04911d8f38cd5d4b"
+        },
+        {
+          "hash": "e7cd02f4",
+          "shader": "04911d8f38cd5d4b"
+        }
+      ]
+    },
+    {
+      "pc": "ec1f2fef5db01aad",
+      "android": "9f955465",
+      "crc32": "a7e6bb81",
+      "bytes": 22676,
+      "entry": "main",
+      "evidence": "CN Adreno 750, six submitted _LiquidTex particle draws. Water_Drops_01 and _02 with distinct paired normals share one fragment module.",
+      "textures": [
+        {
+          "slot": 0,
+          "set": 0,
+          "binding": 0,
+          "element": 0,
+          "region": "full"
+        }
+      ],
+      "byTexture": [
+        {
+          "hash": "cb888b02",
+          "shader": "ec1f2fef5db01aad"
+        },
+        {
+          "hash": "7c273609",
+          "shader": "b9707c413ce793db"
+        }
+      ]
+    }
+  ],
   "offsetGroups": []
 }
