@@ -1,5 +1,9 @@
 package com.gibox.tool
 
+import android.content.ContentValues
+import android.content.Context
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -17,6 +21,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -171,6 +181,85 @@ internal fun SettingsScreen(state: AppState, target: String?) {
     }
 }
 
+private fun exportPublicZip(context: Context, pkg: String, createMod: Boolean): String {
+    val shared = Control.shared(pkg)
+    val probe = if (createMod) PublicValidation.probe(shared) else null
+    val session = if (probe == null) PublicValidation.session(shared) else null
+    val filename = if (probe != null) "GIBox-Public-Test.zip" else "GIBox-Public-" + session!!.name + ".zip"
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+        put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: error("无法创建下载文件")
+    try {
+        val out = resolver.openOutputStream(uri) ?: error("无法写入下载目录")
+        out.use { stream ->
+            if (probe != null) {
+                val template = context.assets.open("validation/public.ini").bufferedReader().use { it.readText() }
+                probe.write(template, stream)
+            } else {
+                PublicValidation.export(session!!, stream)
+            }
+        }
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        check(resolver.update(uri, values, null, null) == 1) { "无法完成导出" }
+    } catch (failure: Throwable) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw failure
+    }
+    val name = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use {
+        if (it.moveToFirst()) it.getString(0) else null
+    } ?: filename
+    return if (probe == null) name else "$name\n验证范围为 " + probe.model
+}
+
+@Composable
+private fun PublicValidationGroup(state: AppState, target: String?) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    val game = state.game
+    val revision = state.revision
+    val active = remember(game, revision) { state.experiment("publicValidation") }
+    val panel = remember(game, revision) { state.experiment("publicValidationPanel") }
+    var exporting by remember { mutableStateOf(false) }
+    fun saveZip(createMod: Boolean) {
+        if (!exporting) {
+            exporting = true
+            scope.launch {
+                try {
+                    val file = withContext(Dispatchers.IO) { exportPublicZip(context, game, createMod) }
+                    Toast.makeText(context, "已保存到下载目录\n$file", Toast.LENGTH_LONG).show()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    Toast.makeText(context, failure.message ?: "导出失败", Toast.LENGTH_LONG).show()
+                } finally {
+                    exporting = false
+                }
+            }
+        }
+    }
+    Group {
+        ToggleRow("公共组件验证", active, "记录 Tracking、HealthBar 和 Offset。更改开关后请重启游戏",
+            modifier = focusRow("公共组件验证", target)) { state.setExperiment("publicValidation", it) }
+        Divider()
+        ToggleRow("游戏内验证面板", active && panel, "只读显示，问号表示尚未验证", enabled = active,
+            modifier = focusRow("游戏内验证面板", target)) { state.setExperiment("publicValidationPanel", it) }
+        Divider()
+        ActionRow("生成公共组件测试 MOD", "取第一个启用模型的原始绘制范围，保存到下载目录后可直接导入",
+            enabled = !exporting, modifier = focusRow("生成公共组件测试 MOD", target)) { saveZip(true) }
+        Divider()
+        ActionRow("导出公共组件验证包", if (exporting) "正在导出…" else "将最近一次状态、着色器和资源绑定记录保存到下载目录",
+            enabled = !exporting, modifier = focusRow("导出公共组件验证包", target)) {
+            saveZip(false)
+        }
+    }
+}
+
 @Composable
 internal fun DebugScreen(state: AppState, target: String?) {
     PreferencePage("调试", state::back) {
@@ -193,6 +282,7 @@ internal fun DebugScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("手动转换（旧流程）", "指定骨骼、角色 ID 和部件映射", showNext = true) { state.open(Screen.Manual) }
         }
+        PublicValidationGroup(state, target)
     }
 }
 

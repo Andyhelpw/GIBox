@@ -2831,7 +2831,10 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    if(auto it=r.values.find("max_copies_per_frame");it!=r.values.end()){parseLimit(r.limit,it->second);r.values.erase(it);}
    if(vulkanShaders){r.buffer=bufferDeclaration(r);r.attachmentFormat=attachmentFormat(r);hasRuntimeResources|=bool(r.buffer);}
    resources[kv.first]=std::move(r);}
-  else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)&&!offsetPaths.count(s.path)){
+  else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
+   // Audited Offset lists use native VS patches. Their D3D patterns must
+   // neither be parsed as expressions nor fall through to the legacy error.
+   if(offsetPaths.count(s.path))continue;
    const auto name=lower(s.name);
    if(name.find(".pattern.replace")!=name.npos&&regexNamespaces.insert(lower(s.ns)).second){
     diag.add(Diagnostic::Notice,s.ns,"公共组件依赖 D3D ShaderRegex，当前没有等价 Vulkan 着色器修改");

@@ -342,8 +342,12 @@ void tracking(Trial& gpu){
  };
  constexpr int underwater=1,swim=2,wet=4,rain=8,glide=16,climb=32;
  gpu.present();expect(0); // Upload is not a draw.
+ T().publicWindow(0);
  gpu.start();gpu.draw(shaders[0],0);vkCmdEndRenderPass(gpu.cb);check(vkEndCommandBuffer(gpu.cb));
  gpu.present();expect(0); // Recorded and discarded.
+ const auto dropped=T().takeShaderDraws();
+ assert(dropped.size()==1&&dropped.front().evidence&&!dropped.front().evidence->recording->submitUs.load());
+ T().publicWindow(8);
  gpu.start();gpu.draw(shaders[0],0,0);gpu.finish();gpu.present();expect(0);
  frame({{7,0},{0,9},{2,8}},0); // Wrong shader, wrong element, wrong sampler pair.
  frame({{0,0}},swim|wet);frame({{6,1}},swim|wet);
@@ -467,6 +471,71 @@ $\global\HealthBar\HPActive = 1
  activate(false);fill(.125f);expect(fraction,2);
  std::cout<<"HealthBar offscreen PASS: 5 ratios, dynamic offsets, changed order, extra bars, copies, CPU and GPU; samples="
           <<samples.accepted<<" rejected="<<samples.rejected<<" transfers="<<samples.transfers<<" bytes="<<4*samples.transfers<<std::endl;
+}
+// Exercise the actual distributable INI. If supplied, also load a package
+// generated through the Java importer and the real per-MOD Vulkan registry.
+void probeIni(migoto::Engine& engine,const std::string& ns,uint32_t ib,unsigned first){
+ const auto keys=engine.keyStates();
+ const auto key=std::find_if(keys.begin(),keys.end(),[](const auto& k){return k.choices==8;});
+ assert(key!=keys.end());
+ const auto read=[&](const char* scope,const char* name){
+  const auto* var=engine.global(name,scope);
+  assert(var);return var->value;
+ };
+ migoto::DrawInfo original;
+ original.live=true;original.offsetRegex=true;
+ original.callerGeometry=migoto::DrawArguments{true,3,1,first};
+ original.call={{"first_index",float(first)},{"index_count",3}};
+ original.bindings["ib"]=migoto::Ref::game(ib);original.checks={"ib"};
+ auto* request=engine.global("$hpactive","global\\healthbar");
+ assert(request);
+ const auto active=request->value;
+ const float vertical[]={0,.1f,-.1f,.5f,-.5f,.1f,0,0};
+ for(unsigned i=0;i<8;++i){
+  request->value=0; // caller-side setup, emulating the preceding HealthBar post
+  engine.keySelect(key->name,int(i));engine.frame(10.+.1*i);
+  assert(read(ns.c_str(),"$step")==float(i));
+  assert(read(ns.c_str(),"$hp")==read("global\\healthbar","$health"));
+  int flags=0;
+  for(auto name:{"$climbing","$gliding","$raining","$wet","$swimming","$underwater"}){
+   flags=2*flags+int(read("global\\tracking",name)!=0);
+  }
+  assert(read(ns.c_str(),"$flags")==flags);
+  auto unrelated=original;unrelated.bindings["ib"]=migoto::Ref::game(~ib);
+  auto untouched=engine.draw(unrelated);
+  assert(!untouched.shaderRegex.offset.enabled()&&!request->value);
+  const auto result=engine.draw(original);
+  for(const auto& error:result.unsupportedCommands)std::cerr<<error<<std::endl;
+  assert(!result.unsupported&&!result.matched.empty()&&request->value==float(i!=7));
+  const auto& offset=result.shaderRegex.offset;
+  assert(offset.params[0]==vertical[i]&&offset.params[1]==(i==5?.5f:0.f));
+  assert(!read("global\\offset","$active")&&!read("global\\offset","$faceoffset"));
+ }
+ request->value=active;
+ std::cout<<"Shared validation INI PASS: eight live presets, scoped IB, HP requests, published states and Offset cleanup"<<std::endl;
+}
+void publicProbe(Trial& gpu){
+ const auto shared=publicLogic(gpu.live(),publicObservers);
+ migoto::Engine probe;
+ probe.linkPublic(shared);
+ const auto main=ms::text(gpu.root+"/probe.ini");
+ probe.load({{"",main+"\n[TextureOverrideProbe]\nhash = 13572468\nmatch_first_index = 3\nrun = CommandListCheck\n"}},true);
+ probe.start();
+ probeIni(probe,"",0x13572468,3);
+ const auto* actual=std::getenv("GIBOX_TEST_PUBLIC_PROBE_DIR");
+ if(!actual)actual=gpu.root.c_str();
+ const std::vector<std::string> selected{"GIBox-Public-Test"};
+ ms::vkhook::stageVulkanRegistry(actual,selected,{});
+ for(const auto& message:ms::vkhook::publishVulkanRegistry(true,selected,{}, "original"))std::cerr<<message<<std::endl;
+ assert(texturePrograms.size()==1);
+ const auto& program=texturePrograms.front();
+ assert(program.original&&program.original->offsetRegex&&program.original->presentPre&&program.original->publicIni);
+ auto& running=gpu.live().textureLogic[{textureKey(0),true}];
+ syncTextureLogic(gpu.live(),running,program,0,true);
+ auto rules=ms::JsonParser(ms::text(std::string(actual)+"/models/GIBox-Public-Test/texture.json")).parse().at("diag").at("rules").array;
+ assert(!rules.empty());
+ probeIni(running.engine(),program.original->mainNs,*ms::vkcap::drawHash(rules.front().at("hash").string),
+          unsigned(rules.front().at("first").number));
 }
 void offsets(Trial& gpu){
  using namespace customShader::offset;
@@ -638,9 +707,24 @@ drawindexed = 3, 3, 0
 }
 int main(int argc,char** argv){
  assert(argc==2);Trial gpu;
+ T().publicAudit.enabled=true;T().publicAudit.panel=true;T().inspectShaders=true;
  if(!gpu.initialize(argv[1]))return 77;
  tracking(gpu);
+ const auto observed=T().takeShaderDraws();
+ bool sampled=false;
+ for(const auto& item:observed)if(item.evidence&&item.fragment&&item.vertex&&item.evidence->recording->submitUs.load()){
+  for(const auto& binding:item.evidence->bindings)if(binding.slot.kind==ms::vkcap::ResourceKind::Texture){
+   if(binding.set&&binding.setGeneration&&binding.hash&&binding.format&&binding.width)sampled=true;
+  }
+ }
+ assert(sampled&&T().publicAudit.panelText().find("Tracking 6/6")!=std::string::npos);
  health(gpu);
+ const auto report=T().publicAudit.snapshot(0);
+ for(const auto* kind:{"tracking","health","sample","sample-rejected"}){
+  assert(std::any_of(report.entries.begin(),report.entries.end(),[&](const auto& event){return event.kind==kind;}));
+ }
+ std::cout<<"Public validation PASS: real VkSubmit, texture hash, views, modules, non-submitted draw and live state"<<std::endl;
  offsets(gpu);
+ publicProbe(gpu);
  gpu.destroy();
 }

@@ -31,6 +31,23 @@ def overrides(directory, manifest, file):
 def prepare(pack: Path, output: Path):
     root = output / ".vulkan-default-libraries"
     shutil.copytree(pack, root)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "app/src/main/assets/validation/public.ini",
+                    output / "probe.ini")
+    # Same package shape as PublicValidation.Probe -> Importer.convertAuto.
+    # Always exercise original INI verification, including library flags.
+    name = "GIBox-Public-Test"
+    model = output / "models" / name
+    model.mkdir(parents=True)
+    source = (output / "probe.ini").read_text(encoding="utf-8")
+    source += "\n[TextureOverrideVerify1]\nhash = 13572468\nmatch_first_index = 3\nrun = CommandListCheck\n"
+    (model / "source.ini").write_text(source, encoding="utf-8")
+    (model / "texture.json").write_text(json.dumps({
+        "format": "gibox-texture-mod", "version": 3, "name": name, "generation": "test",
+        "character": {"id": 0}, "gpuIni": "source.ini", "textures": [],
+        "variants": {"vars": [{"name": "$step", "values": list(range(8))}], "default": {"$step": 0}},
+        "diag": {"format": "gibox-texture-diag", "version": 1, "name": name, "rules": [
+            {"section": "TextureOverrideVerify1", "hash": "13572468", "first": 3, "kind": "control"}]},
+    }), encoding="utf-8")
     path = root / "texture.json"
     meta = json.loads(path.read_bytes())
     stages = []

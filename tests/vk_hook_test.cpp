@@ -2394,6 +2394,19 @@ static void defaultLibraryPackTrial(){
    PresentAssets assets;
    assets.image=[](const auto&)->std::optional<unsigned>{return 0;};
    PresentTextSurface surface{{2376,1080,2376,1080,420,{}}};
+   {
+    auto panelSurface=surface;
+    const auto notification=publicPanelText(screen,"Tracking ?\nhealth:? HPActive:1 unmapped\nOffset: idle",panelSurface);
+    const auto lookup=[&](const auto& ref){return publicPanelBuffer(screen,ref);};
+    std::string failure;
+    const auto panel=presentText(screen,assets,notification,lookup,panelSurface,failure);
+    assert(panel&&panel->geometry&&panel->controls.empty()&&failure.empty()&&screen.textPagers.empty());
+    auto firstText=screen.auditMessage,firstParams=screen.auditStyle;
+    publicPanelText(screen,"Tracking ?\nhealth:? HPActive:1 unmapped\nOffset: idle",panelSurface);
+    assert(screen.auditMessage==firstText&&screen.auditStyle==firstParams);
+    publicPanelText(screen,"Tracking wet:1",panelSurface);
+    assert(screen.auditMessage!=firstText&&screen.auditStyle==firstParams);
+   }
    auto help=migoto::Ref::mod(R"(resource\test\help)");
    help.owner=12;help.bindingVersion=1;
    surface.legacyHelp=help;

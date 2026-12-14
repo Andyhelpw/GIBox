@@ -1,4 +1,5 @@
 #pragma once
+#include "vk_public_audit.hpp"
 // Index buffers as the game uploads them through Vulkan, hashed the way 3DMigoto hashes a D3D11 buffer (0.7.56): a
 // read-only diagnostic, off by default (control.json textureMods.ibHash, read once at start). It answers one question:
 // are this build's index buffers byte for byte the PC ones, so that a GIMI hash such as "hash = 773fbe7b" can be
@@ -295,6 +296,13 @@ struct EvidenceBinding {
  std::optional<uint32_t> hash;
  std::vector<std::optional<uint32_t>> words;
  uint64_t writer=0;
+ uint32_t width=0,height=0,mips=0,layers=0,format=0,mip=0,layer=0;
+ uint64_t set=0,setGeneration=0;
+ uint32_t dynamic=0;
+};
+struct EvidenceReceipt {
+ uint64_t id=0;
+ std::atomic<uint64_t> submitUs{0};
 };
 struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
 struct EvidenceCall {
@@ -304,6 +312,7 @@ struct EvidenceCall {
  uint32_t indirectEntry=0;
  std::shared_ptr<const EvidenceWindow> window;
  std::vector<EvidenceBinding> bindings;
+ std::shared_ptr<EvidenceReceipt> recording{};
 };
 struct ShaderDrawSample {
  std::string mod,entry;
@@ -705,6 +714,11 @@ private:
  std::array<std::unordered_set<uint64_t>,2> evidencePipelines;
  std::set<std::shared_ptr<const std::vector<uint32_t>>,std::owner_less<std::shared_ptr<const std::vector<uint32_t>>>> evidenceModules;
  size_t evidenceBytes=0,evidenceWindows=0;
+ uint64_t evidenceSerial=0;
+ std::map<uintptr_t,std::vector<std::shared_ptr<EvidenceReceipt>>> evidenceCommands;
+ std::map<uintptr_t,std::shared_ptr<EvidenceReceipt>> evidenceOwn;
+ std::unordered_set<uint64_t> recentEvidence;
+ std::unordered_map<uint64_t,unsigned> evidenceUses;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0,writeSerial=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -1053,6 +1067,7 @@ public:
  bool allSkins=false;
  bool renderTextures=false;
  std::atomic<bool> observeUniforms{false};
+ PublicAudit publicAudit;
  bool inspectShaders=false; // Full diagnostics, configured at game startup.
  bool hotReload=false;
  mutable std::shared_mutex registryMutex;
@@ -1062,6 +1077,11 @@ public:
  std::deque<std::atomic<bool>> renderedOriginalIni;
  void noteTextureEvent(std::string key,std::string message){
   std::lock_guard<std::mutex> lock(m);
+  if(publicAudit.enabled&&(key=="vulkan-public-observation"||key=="vulkan-public-hit"||
+     key=="vulkan-public-store"||key=="vulkan-offset"||key=="vulkan-control-error"||
+     key=="vulkan-present-unsupported"||key=="vulkan-shader-regex-capture-error")){
+   publicAudit.once(key,message);
+  }
   if(textureEvents.size()<4096){textureEvents.emplace_back(std::move(key),std::move(message));}
  }
  std::deque<std::pair<std::string,std::string>> takeTextureEvents(){
@@ -1465,6 +1485,18 @@ public:
   for(auto& pipelines:evidencePipelines){pipelines.clear();}
   ++evidenceWindows;return true;
  }
+ // Short rotating windows on the control thread, independent of Unity ticks.
+ // The manual "full" capture retains its existing limits and file format.
+ void publicWindow(uint64_t index){
+  if(!publicAudit.enabled||!inspectShaders)return;
+  std::lock_guard<std::mutex> lock(m);
+  const auto now=evidenceNow();
+  evidenceWindow=std::make_shared<const EvidenceWindow>(EvidenceWindow{"public-"+std::to_string(index),now,now+125000});
+  for(auto& pipelines:evidencePipelines)pipelines.clear();
+  evidenceUses.clear();
+  if(index%8==0||recentEvidence.size()>=1024)recentEvidence.clear();
+  evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
+ }
  bool evidenceActive()const{
   const auto until=evidenceUntil.load(std::memory_order_relaxed);
   return until&&evidenceNow()<until;
@@ -1474,10 +1506,34 @@ public:
   if(!evidenceWindow||!call.pipeline)return false;
   const auto now=evidenceNow();
   auto& seen=evidencePipelines[compute];
-  if(now>=evidenceWindow->endUs||seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
+  const auto found=commands.find(call.command);
+  if(now>=evidenceWindow->endUs)return false;
+  if(publicAudit.enabled){
+   if(found==commands.end()||seen.size()>=(compute?8u:48u))return false;
+   const auto& sets=compute?found->second.compute:found->second.graphics;
+   // UI atlases and bars often use the same pipeline with different
+   // descriptor contents. A pipeline-only key would keep just the first.
+   uint64_t key=call.pipeline;
+   auto mix=[&](uint64_t v){key^=v+0x9e3779b97f4a7c15ull+(key<<6)+(key>>2);};
+   for(const auto& bound:sets.sets)if(bound.handle){
+    mix(bound.handle);mix(bound.generation);
+    const auto d=descriptors.find(bound.handle);
+    if(d!=descriptors.end())mix(d->second.readVersion);
+    for(const auto& it:bound.offsets)mix(it.second);
+   }
+   mix(call.arguments[0]);mix(call.arguments[2]);
+   if(evidenceUses.size()>=128||evidenceUses[call.pipeline]>=12||recentEvidence.count(key)||!seen.insert(key).second)return false;
+   ++evidenceUses[call.pipeline];recentEvidence.insert(key);
+   if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
+   auto& ticket=evidenceOwn[call.command];
+   if(!ticket){
+    ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
+    evidenceCommands[call.command].push_back(ticket);
+   }
+   call.recording=ticket;
+  }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
   call.bindings.clear();
-  const auto found=commands.find(call.command);
   if(found==commands.end())return true;
   const auto& state=found->second;
   const auto add=[&](const ResourceSlot& slot,ResourceBinding binding){
@@ -1489,6 +1545,22 @@ public:
     if(binding.size>available)return;
    }
    EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
+   if(publicAudit.enabled&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
+    const auto& set=(compute?state.compute:state.graphics).sets.at(slot.set);
+    item.set=set.handle;item.setGeneration=set.generation;
+    if(auto dyn=set.offsets.find({slot.binding,slot.element});dyn!=set.offsets.end())item.dynamic=dyn->second;
+    if(slot.kind==ResourceKind::Texture){
+     const auto view=views.find(binding.handle);
+     if(view!=views.end()&&view->second.id==binding.generation){
+      item.mip=view->second.mip;item.layer=view->second.layer;
+      const auto texture=images.find(view->second.image);
+      if(texture!=images.end()&&texture->second.generation==view->second.generation){
+       const auto& im=texture->second;
+       item.width=im.width;item.height=im.height;item.mips=im.mips;item.layers=im.layers;item.format=im.format;
+      }
+     }
+    }
+   }
    if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
     const auto* newest=latestBufferWrite(call.command,binding.handle,[&](const auto& write){
      return write.generation==binding.generation&&overlaps(binding.offset,binding.size,write.offset,write.size);
@@ -1532,10 +1604,14 @@ public:
  void noteEvidence(ShaderDrawSample sample){
   std::lock_guard<std::mutex> lock(m);
   constexpr size_t maxBytes=32u<<20;
+  if(publicAudit.enabled&&shaderDrawSamples.size()>=128)return;
   for(auto* module:{&sample.vertex,&sample.fragment,&sample.compute}){
    if(!*module||evidenceModules.count(*module))continue;
    const auto bytes=(*module)->size()*sizeof(uint32_t);
-   if(bytes>maxBytes-evidenceBytes){module->reset();continue;}
+   if(bytes>maxBytes-evidenceBytes||(publicAudit.enabled&&evidenceModules.size()>=4096)){
+    if(publicAudit.enabled)publicAudit.once("capture-limit","SPIR-V module budget reached");
+    module->reset();continue;
+   }
    evidenceModules.insert(*module);evidenceBytes+=bytes;
   }
   shaderDrawSamples.push_back(std::move(sample));
@@ -2143,9 +2219,17 @@ public:
   }
   return false;
  }
- void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
+ void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
+  if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
+  drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
+  if(publicAudit.enabled&&primary!=secondary&&evidenceCommands.size()<512){
+   if(auto it=evidenceCommands.find(secondary);it!=evidenceCommands.end()){
+    auto& tickets=evidenceCommands[primary];
+    for(const auto& receipt:it->second)if(tickets.size()<64)tickets.push_back(receipt);
+   }
+  }
   if(pendingOverflow.count(secondary)){
    pendingOverflow.insert(primary);
    if(auto at=commands.find(primary);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
@@ -2165,6 +2249,14 @@ public:
   }
  }
  void submitted(uintptr_t command){std::lock_guard<std::mutex> l(m);
+  if(publicAudit.enabled){
+   if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
+    const auto now=evidenceNow();
+    for(const auto& ticket:at->second)if(!ticket->submitUs.load(std::memory_order_relaxed)){
+     ticket->submitUs.store(now,std::memory_order_release);
+    }
+   }
+  }
   auto journal=pending.find(command);
   if(journal!=pending.end())for(const auto& [handle,updates]:journal->second.images){
    auto dest=images.find(handle);

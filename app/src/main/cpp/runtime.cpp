@@ -11,6 +11,7 @@
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
 #include <chrono>
+#include <sstream>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -194,6 +195,138 @@ std::string logicStatusJson(std::string json,const ControlState& ctl){
  json.pop_back();
  return json+",\"keys\":{"+ks+"},\"keyResults\":{"+results+"},\"liveVariables\":{"+vars+"}}";
 }
+void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vkcap::ShaderDrawSample>& samples,
+                        const std::string& chunk={}){
+ std::filesystem::create_directories(dir);
+ std::string complete;
+ for(size_t i=0;i<samples.size();i++){
+  const auto& sample=samples[i];
+  std::ostringstream report;
+  std::string formats;
+  for(auto format:sample.colorFormats){
+   if(!formats.empty()){formats+=',';}
+   formats+=std::to_string(format);
+  }
+  const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
+   if(!module)return {};
+   const auto* data=reinterpret_cast<const uint8_t*>(module->data());
+   const auto bytes=module->size()*sizeof(uint32_t);
+   const auto hash=hex8(vkcap::crc32c(0,data,bytes));
+   const auto file=((sample.evidence||!chunk.empty())?"native":std::to_string(first+i))+stage+hash+".spv";
+   const auto path=dir+"/"+file;
+   if(!std::filesystem::exists(path)){write(path,data,bytes);}
+   return {file,hash};
+  };
+  const auto [file,hash]=emit(sample.fragment,"-");
+  const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
+  const auto& draw=sample.draw;
+  report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
+        <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
+        <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
+        <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
+        <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+  if(const auto& evidence=sample.evidence){
+   if(evidence->recording){
+    const auto submitted=evidence->recording->submitUs.load(std::memory_order_acquire);
+    report<<",\"recording\":"<<evidence->recording->id<<",\"submittedUs\":"<<submitted;
+   }
+   const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
+   constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
+                                 "drawmulti","drawmultiindexed"};
+   report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
+         <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
+         <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
+         <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
+         <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
+   for(size_t j=0;j<evidence->arguments.size();++j){
+    if(j)report<<',';
+    if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
+    else{report<<evidence->arguments[j];}
+   }
+   report<<"],\"bindings\":[";
+   bool comma=false;
+   for(const auto& item:evidence->bindings){
+    if(std::exchange(comma,true))report<<',';
+    report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
+          <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
+    if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
+    report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+    if(item.set)report<<",\"set\":"<<quote(hex(item.set))<<",\"setGeneration\":"<<item.setGeneration<<",\"dynamicOffset\":"<<item.dynamic;
+    if(item.width)report<<",\"width\":"<<item.width<<",\"height\":"<<item.height<<",\"format\":"<<item.format
+                       <<",\"mips\":"<<item.mips<<",\"layers\":"<<item.layers<<",\"baseMip\":"<<item.mip<<",\"baseLayer\":"<<item.layer;
+    if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
+    if(item.slot.kind==vkcap::ResourceKind::Constant){
+     report<<",\"words\":";
+     if(item.words.empty()){report<<"null";}
+     else{
+      report<<'[';
+      for(size_t j=0;j<item.words.size();++j){
+       if(j)report<<',';
+       if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
+      }
+      report<<']';
+     }
+    }
+    report<<'}';
+   }
+   report<<']';
+  }
+  if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
+  report<<"}\n";
+  if(!chunk.empty()&&complete.size()+size_t(report.tellp())>192*1024)break;
+  complete+=report.str();
+ }
+ if(!chunk.empty()){writeAtomic(dir+"/"+chunk,complete);return;}
+ std::ofstream file(dir+"/draws.jsonl",std::ios::app);
+ file<<complete;file.flush();
+ require(bool(file),"无法写入 ShaderRegex 抓取清单");
+}
+
+// This worker continues across loading screens. No filesystem access in Draw,
+// dispatch, QueueSubmit or Present. The user exports one bounded session.
+struct PublicAuditWriter {
+ std::string dir;
+ uint64_t at=0,epoch=0,lastEvent=0;
+ unsigned recent=0,history=0;
+ void poll(vkcap::Tracker& capture,const std::string& shared,uint64_t now){
+  if(!capture.publicAudit.enabled||now<at)return;
+  at=now+1000;
+  const auto base=shared+"/public-validation";
+  if(dir.empty()){
+   const auto name=std::to_string(::getpid())+"-"+std::to_string(clockMs());
+   const auto next=base+"/"+name;
+   std::filesystem::create_directories(next);
+   writeAtomic(next+"/session.json","{\"version\":1,\"session\":"+quote(name)+
+    ",\"clock\":\"monotonic_us\",\"origin\":\"vulkan\",\"startUs\":"+std::to_string(vkcap::PublicAudit::nowUs())+
+    ",\"subject\":\"Tracking,HealthBar,Offset\",\"submittedUsZero\":\"unconfirmed\"}");
+   writeAtomic(base+"/latest.txt",name);
+   dir=next;
+   capture.publicAudit.event("session","Public component verification started");
+  }
+  auto samples=capture.takeShaderDraws();
+  if(!samples.empty()){
+   // Retain the first Offset/module observations even in a busy HUD window.
+   std::stable_partition(samples.begin(),samples.end(),[](const auto& sample){return !sample.evidence;});
+   // Preserve both the most recent minute and spaced windows across a
+   // swim / climb / HP / Offset run. Module bytes have a separate cap.
+   const unsigned slot=epoch%6?recent++%64:64+(history++%96);
+   writeShaderSamples(dir,0,samples,"draws-"+std::to_string(slot)+".jsonl");
+  }
+  const auto snapshot=capture.publicAudit.snapshot(lastEvent);
+  if(snapshot.serial){
+   std::string events="{\"version\":1,\"serial\":"+std::to_string(snapshot.serial)+",\"dropped\":"+
+    std::to_string(snapshot.dropped)+",\"panel\":"+quote(snapshot.display)+",\"events\":[";
+   for(const auto& row:snapshot.entries){
+    if(events.back()!='[')events+=',';
+    events+="{\"n\":"+std::to_string(row.serial)+",\"timeUs\":"+std::to_string(row.us)+
+            ",\"kind\":"+quote(row.kind)+",\"detail\":"+quote(row.detail)+"}";
+   }
+   writeAtomic(dir+"/events.json",events+"]}");
+   lastEvent=snapshot.serial;
+  }
+  capture.publicWindow(epoch++);
+ }
+};
 struct VulkanControlState {
  ControlState ctl;
  std::map<std::string,long long> keys;
@@ -231,6 +364,7 @@ struct VulkanControl::Impl {
  explicit Impl(std::string path):shared(std::move(path)){}
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
+ PublicAuditWriter evidence;
  uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
@@ -268,6 +402,7 @@ struct VulkanControl::Impl {
     writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
+   evidence.poll(capture,shared,now);
    if(capture.inspectResources&&now>=resourceAt){
     resourceAt=now+1000;
     std::string lines;
@@ -603,78 +738,7 @@ struct Runtime::Impl {
   shaderCaptureCount+=samples.size();
   worker.post([dir=shaderCaptureDir,first,samples=std::move(samples)]{
    try{
-    std::filesystem::create_directories(dir);
-    std::ofstream report(dir+"/draws.jsonl",std::ios::app);
-    require(bool(report),"无法打开 ShaderRegex 抓取清单");
-    for(size_t i=0;i<samples.size();i++){
-     const auto& sample=samples[i];
-     std::string formats;
-     for(auto format:sample.colorFormats){
-      if(!formats.empty()){formats+=',';}
-      formats+=std::to_string(format);
-     }
-     const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
-      if(!module)return {};
-      const auto* data=reinterpret_cast<const uint8_t*>(module->data());
-      const auto bytes=module->size()*sizeof(uint32_t);
-      const auto hash=hex8(vkcap::crc32c(0,data,bytes));
-      const auto file=(sample.evidence?"native":std::to_string(first+i))+stage+hash+".spv";
-      const auto path=dir+"/"+file;
-      if(!std::filesystem::exists(path)){write(path,data,bytes);}
-      return {file,hash};
-     };
-     const auto [file,hash]=emit(sample.fragment,"-");
-     const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
-     const auto& draw=sample.draw;
-     report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
-           <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
-           <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
-           <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
-           <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
-     if(const auto& evidence=sample.evidence){
-      const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
-      constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
-                                    "drawmulti","drawmultiindexed"};
-      report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
-            <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
-            <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
-            <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
-            <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
-      for(size_t j=0;j<evidence->arguments.size();++j){
-       if(j)report<<',';
-       if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
-       else{report<<evidence->arguments[j];}
-      }
-      report<<"],\"bindings\":[";
-      bool comma=false;
-      for(const auto& item:evidence->bindings){
-       if(std::exchange(comma,true))report<<',';
-       report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
-             <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
-       if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
-       report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
-       if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
-       if(item.slot.kind==vkcap::ResourceKind::Constant){
-        report<<",\"words\":";
-        if(item.words.empty()){report<<"null";}
-        else{
-         report<<'[';
-         for(size_t j=0;j<item.words.size();++j){
-          if(j)report<<',';
-          if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
-         }
-         report<<']';
-        }
-       }
-       report<<'}';
-      }
-      report<<']';
-     }
-     if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
-     report<<"}\n";
-    }
-    report.flush();
-    require(bool(report),"无法写入 ShaderRegex 抓取清单");
+    writeShaderSamples(dir,first,samples);
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture",dir+"，新增 "+std::to_string(samples.size())+" 个绘制样本");
    }catch(const std::exception& ex){
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture-error",ex.what());
@@ -819,7 +883,7 @@ struct Runtime::Impl {
   return tied;}
  void texSay0(const std::string& key,const std::string& state,const std::string& line){if(ibSaid.insert(key).second)log(state,line);}
  void ibHashTick(uint64_t now){auto& T=vkcap::tracker();if(!T.enabled)return;if(!ibSince)ibSince=now;if(now<ibAt)return;ibAt=now+1000;
-  if(T.inspectShaders){shaderCaptureTick(T);}
+  if(T.inspectShaders&&!T.publicAudit.enabled){shaderCaptureTick(T);}
   if(T.probing())drawProbeTick(T,now);
   if(T.probeOnly.load(std::memory_order_relaxed))return;
   auto fresh=T.take();const bool full=ctl.tex.hash==vkcap::Mode::Full;
