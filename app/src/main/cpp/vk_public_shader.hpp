@@ -70,7 +70,7 @@ struct Flow : regex::Module {
    if(x.is(SpvOpReturn,1)||x.is(SpvOpKill,1)||x.is(SpvOpReturnValue,2))exits.push_back(block);
    if(op==SpvOpStore&&x.length>=3)stores.push_back(i);
    if(op>=SpvOpTypeVoid&&op<=SpvOpTypeFunction)definitions.emplace(x[1],i);
-   else if(op==SpvOpConstant||op==SpvOpVariable||op==SpvOpLoad||op==SpvOpAccessChain||
+   else if(op==SpvOpConstant||op==SpvOpConstantComposite||op==SpvOpConstantNull||op==SpvOpVariable||op==SpvOpLoad||op==SpvOpAccessChain||
            op==SpvOpInBoundsAccessChain||op==SpvOpExtInst||op==SpvOpPhi||
            (op>=SpvOpVectorExtractDynamic&&op<=SpvOpImageRead)||
            (op>=SpvOpConvertFToU&&op<=SpvOpFwidthCoarse))definitions.emplace(x[2],i);
@@ -193,6 +193,124 @@ struct Flow : regex::Module {
   }
   return false;
  }
+ // Unity's translated shaders spill both whole vectors and individual lanes
+ // to Private temporaries. Follow the sampled lanes to the final color, not
+ // to the first store (which may be overwritten). At a join keep only lanes
+ // carrying this sample on every incoming path. Discarded paths emit no color.
+ bool sampleColor(uint32_t value)const{
+  using Lanes=std::map<uint32_t,unsigned>;
+  Lanes values,memory;
+  std::map<uint32_t,Lanes> incoming;
+  std::set<uint32_t> visited;
+  uint32_t glsl=0;
+  for(size_t i=0;i<types;i++){
+   const auto& x=instructions[i];
+   if(opcode(x)==SpvOpExtInstImport&&x.name(2)=="GLSL.std.450")glsl=x[1];
+  }
+  const auto bits=[](const Lanes& table,uint32_t id){
+   const auto at=table.find(id);
+   return at==table.end()?0u:at->second;
+  };
+  const auto lanes=[&](uint32_t id)->unsigned{
+   if(!definitions.count(id))return 0;
+   const auto& t=def(id);
+   if(opcode(t)==SpvOpTypeVector)return t[3]<=4?t[3]:0;
+   return opcode(t)==SpvOpTypeFloat||opcode(t)==SpvOpTypeInt||opcode(t)==SpvOpTypeBool;
+  };
+  const auto forward=[&](uint32_t label){
+   if(visited.count(label)||incoming.size()>256)return false;
+   auto [it,added]=incoming.try_emplace(label,memory);
+   if(!added)for(auto& [var,mask]:it->second)mask&=bits(memory,var);
+   return true;
+  };
+  bool started=false,returned=false;
+  for(size_t i=begin+1;i<end;i++){
+   const auto& x=instructions[i];
+   const auto op=opcode(x);
+   if(op==SpvOpLabel){
+    if(started){
+     const auto in=incoming.find(x[1]);
+     if(in==incoming.end())return false;
+     memory=std::move(in->second);incoming.erase(in);
+    }
+    started=true;
+    visited.insert(x[1]);continue;
+   }
+   if(op==SpvOpBranch){if(!forward(x[1]))return false;continue;}
+   if(op==SpvOpBranchConditional){if(!forward(x[2])||!forward(x[3]))return false;continue;}
+   if(op==SpvOpSwitch||op==SpvOpLoopMerge||op==SpvOpFunctionCall||
+      op==SpvOpCopyMemory||op==SpvOpCopyMemorySized)return false;
+   if(op==SpvOpReturn){
+    bool color=false;
+    for(const auto& [var,mask]:memory){
+     if(mask&&def(var)[3]==SpvStorageClassOutput&&decoration(var,SpvDecorationLocation))color=true;
+    }
+    if(!color)return false;
+    returned=true;continue;
+   }
+   if(op==SpvOpLoad||op==SpvOpStore){
+    const bool store=op==SpvOpStore;
+    auto var=x[store?1:3];
+    if(!definitions.count(var)){if(store)return false;continue;}
+    const auto& ptr=def(var);
+    unsigned component=4;
+    if(opcode(ptr)==SpvOpAccessChain||opcode(ptr)==SpvOpInBoundsAccessChain){
+     var=ptr[3];
+     if(!definitions.count(var)||opcode(def(var))!=SpvOpVariable){if(store)return false;continue;}
+     const auto storage=def(var)[3];
+     if(storage!=SpvStorageClassPrivate&&storage!=SpvStorageClassFunction&&storage!=SpvStorageClassOutput)continue;
+     if(ptr.length!=5||!definitions.count(ptr[4])||opcode(def(ptr[4]))!=SpvOpConstant||
+        (component=literal(ptr[4]))>=4||lanes(def(def(var)[1])[3])<=component)return false;
+    }else if(opcode(ptr)!=SpvOpVariable){if(store)return false;continue;}
+    if(store){
+     const auto src=bits(values,x[2]);
+     auto& dest=memory[var];
+     if(component==4)dest=src;
+     else dest=(dest&~(1u<<component))|((src&1u)<<component);
+    }else{
+     const auto src=bits(memory,var);
+     values[x[2]]=component==4?src:(src>>component)&1u;
+    }
+    continue;
+   }
+   if(x.length<3||!definitions.count(x[2])||definitions.at(x[2])!=i)continue;
+   const unsigned width=lanes(x[1]);
+   if(!width)continue;
+   const unsigned all=(1u<<width)-1;
+   auto read=[&](unsigned n){return bits(values,x[n]);};
+   unsigned result=0;
+   if(x[2]==value)result=all;
+   else if(op==SpvOpVectorShuffle){
+    const auto count=lanes(def(x[3])[1]);
+    if(!count)continue;
+    for(unsigned j=0;j<width;j++){
+     const unsigned lane=x[5+j];
+     if(lane<count)result|=((read(3)>>lane)&1)<<j;
+     else if(lane<count+4)result|=((read(4)>>(lane-count))&1)<<j;
+    }
+   }else if(op==SpvOpCompositeExtract&&x.length==5&&x[4]<4)result=read(3)>>x[4];
+   else if(op==SpvOpCompositeInsert&&x.length==6&&x[5]<4)
+    result=(read(4)&~(1u<<x[5]))|((read(3)&1)<<x[5]);
+   else if(op==SpvOpCompositeConstruct){
+    unsigned n=0;
+    for(unsigned j=3;j<x.length&&n<width;j++){
+     const auto count=definitions.count(x[j])?lanes(def(x[j])[1]):0u;
+     if(!count){result=0;break;}
+     result|=read(j)<<n;n+=count;
+    }
+   }else if(op==SpvOpSelect)result=read(4)&read(5);
+   else if(op==SpvOpDot)result=(read(3)|read(4))?1:0;
+   else if(op==SpvOpVectorTimesScalar)result=read(3)|(read(4)?all:0);
+   else if(op==SpvOpCopyObject||op==SpvOpFNegate||(op>=SpvOpConvertFToU&&op<=SpvOpBitcast))result=read(3);
+   else if(op>=SpvOpIAdd&&op<=SpvOpFMod)result=read(3)|read(4);
+   // GLSL.std.450 InverseSqrt, FMin/FMax and FClamp are component-wise.
+   else if(op==SpvOpExtInst&&glsl&&x[3]==glsl&&(x[4]==32||x[4]==37||x[4]==40||x[4]==43)){
+    for(unsigned j=5;j<x.length;j++)result|=read(j);
+   }
+   if(result)values[x[2]]=result&all;
+  }
+  return returned&&incoming.empty();
+ }
  bool sampled(const vkcap::ResourceSlot& slot)const{
   const auto variable=descriptor(slot,SpvStorageClassUniformConstant);
   if(!variable)return false;
@@ -207,15 +325,14 @@ struct Flow : regex::Module {
   if(opcode(image)!=SpvOpTypeImage||image[3]!=SpvDim2D||image[4]||image[5]||image[6]||image[7]!=1)return false;
   for(size_t i=begin+1;i<end;++i){
    const auto& x=instructions[i];
-   if((opcode(x)!=SpvOpImageSampleImplicitLod&&opcode(x)!=SpvOpImageSampleExplicitLod)||
-      !unconditional(i)||!outputs(x[2]))continue;
+   if(opcode(x)!=SpvOpImageSampleImplicitLod&&opcode(x)!=SpvOpImageSampleExplicitLod)continue;
    const auto& sampled=def(x[3]);
    const auto& load=sampled.is(SpvOpSampledImage,5)?def(sampled[3]):sampled;
    if(opcode(load)!=SpvOpLoad)continue;
-   if(!array){if(load[3]==variable)return true;continue;}
+   if(!array){if(load[3]==variable&&sampleColor(x[2]))return true;continue;}
    const auto& path=def(load[3]);
    if((path.is(SpvOpAccessChain,5)||path.is(SpvOpInBoundsAccessChain,5))&&
-      path[3]==variable&&literal(path[4])==slot.element)return true;
+      path[3]==variable&&literal(path[4])==slot.element&&sampleColor(x[2]))return true;
   }
   return false;
  }

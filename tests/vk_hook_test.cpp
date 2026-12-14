@@ -74,6 +74,23 @@ OpFunctionEnd
   return verified(route,code,"main",id);
  };
  assert(verify(shader));
+ auto spilled=shader;
+ spilled.insert(spilled.find("%main = OpFunction"),"%tmptr = OpTypePointer Private %vec\n%tmp = OpVariable %tmptr Private\n");
+ spilled.replace(spilled.find("OpStore %out %read"),strlen("OpStore %out %read"),
+  "OpStore %tmp %read\n%reload = OpLoad %vec %tmp\nOpStore %out %reload");
+ assert(verify(spilled));
+ auto overwritten=spilled;
+ overwritten.insert(overwritten.find("%reload ="),"OpStore %tmp %null\n");
+ assert(!verify(overwritten));
+ auto split=spilled;
+ split.insert(split.find("%main = OpFunction"),"%bool = OpTypeBool\n");
+ split.insert(split.find("%reload ="),
+  "%lane = OpCompositeExtract %float %read 0\n%cmp = OpFOrdGreaterThan %bool %lane %zero\n"
+  "OpSelectionMerge %merge None\nOpBranchConditional %cmp %yes %merge\n"
+  "%yes = OpLabel\nOpStore %tmp %read\nOpBranch %merge\n%merge = OpLabel\n");
+ assert(verify(split));
+ split.replace(split.find("%read",split.find("%yes = OpLabel")),5,"%null");
+ assert(!verify(split));
  auto unused=shader;
  unused.replace(unused.rfind("%read"),5,"%null");
  assert(!verify(unused));
@@ -2797,7 +2814,7 @@ static void publicRegionTrial(){
  assert(program->observationScopes.count("global\\region"));
  assert(program->observationScopes.count("global\\healthbar"));
  assert(program->resourceObservers.count(0x7ac8df2d));
- assert(!program->observationScopes.count("global\\tracking")); // filter_index is not a state transition
+ assert(bool(program->observationScopes.count("global\\tracking"))==bool(program->trackingRules));
  assert(program->filterSections.size()>=12);
  assert(program->resourceObservers.count(0x46d6aa04)&&program->resourceObservers.count(0x8b5fc47d));
  assert(!program->resourceObservers.count(0x4ec15721)); // also mutates a binding, not a CPU observer
