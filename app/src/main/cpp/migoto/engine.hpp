@@ -221,6 +221,7 @@ struct DrawInfo {
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
  bool shaderRegexOutline=false;
+ bool offsetRegex=false;
  bool packedMaterials=false;
  bool packedSkinInputs=false;
  std::string vulkanMatch{};
@@ -266,6 +267,16 @@ struct ShaderRegexInputs {
  std::array<float,8> params{0,1,1,0,0,0,0,0};
  bool transparency=false,backFace=false;
  std::vector<TransparencyMatch> transparencyMatches{};
+ // Captured per issued draw, before ShaderRegex's post list cleans the virtual slots.
+ struct Offset {
+  std::array<float,4> params{0,0,0,1};
+  std::array<std::array<float,4>,2> centers{};
+  unsigned unavailable=0;
+  bool enabled()const{return params[0]!=0||params[1]!=0;}
+  bool operator==(const Offset& other)const{
+   return params==other.params&&centers==other.centers&&unavailable==other.unavailable;
+  }
+ } offset{};
  bool hsvEnabled()const{
   return std::fmod(std::trunc(std::fabs(params[0])),4.f)==2.f&&
          (params[5]!=0||params[6]!=0||params[7]!=0);
@@ -274,7 +285,8 @@ struct ShaderRegexInputs {
  bool suppressLayerOutline()const{
   return (params[4]==-10.f||params[4]==-20.f)&&std::fmod(std::trunc(std::fabs(params[0])),2.f)==0.f;
  }
- explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
+ bool texFx()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
+ explicit operator bool()const{return offset.enabled()||texFx();}
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
  struct Indirect {Ref buffer;uint64_t offset=0;std::optional<std::array<uint32_t,5>> words{};};
@@ -847,6 +859,30 @@ public:
  void load(const std::vector<IniFile>& files,LoadMode mode);
  void load(const std::vector<IniFile>& files,bool vulkanShaders=false){
   load(files,vulkanShaders?LoadMode::Vulkan:LoadMode::Legacy);
+ }
+ ShaderRegexInputs drawInputs(const std::map<std::string,Ref>& bindings,const RunState& state)const{
+  auto result=state.draw->shaderRegex?regexInputs(bindings):ShaderRegexInputs{};
+  if(!state.draw->offsetRegex)return result;
+  auto& offset=result.offset;
+  const std::array<std::pair<int,char>,4> slots{{{169,'x'},{169,'y'},{170,'x'},{171,'x'}}};
+  for(unsigned i=0;i<slots.size();i++){
+   const auto it=params.find(slots[i]);
+   if(it==params.end())continue;
+   if(!std::isfinite(it->second)){offset.unavailable=3;continue;}
+   offset.params[i]=it->second;
+  }
+  if(offset.params[1]!=0)for(unsigned i=0;i<2;i++){
+   const auto found=bindings.find(i?"vs-cb13":"vs-cb12");
+   if(found==bindings.end()||found->second.kind==Ref::Null||found->second.kind==Ref::None)continue;
+   const auto& ref=found->second;
+   for(unsigned k=0;k<3;k++){
+    const auto word=state.bufferWord(ref,(12+k)*sizeof(float));
+    auto& value=offset.centers[i][k];
+    if(word)std::memcpy(&value,&*word,sizeof(value));
+    if(!word||!std::isfinite(value)){offset.unavailable|=1u<<i;break;}
+   }
+  }
+  return result;
  }
  ShaderRegexInputs regexInputs(const std::map<std::string,Ref>& bindings)const{
   ShaderRegexInputs result;
@@ -1903,7 +1939,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   d.viewport=s.viewport;
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
-  if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
+  if(s.draw&&(s.draw->shaderRegex||s.draw->offsetRegex)){d.shaderRegex=s.e.drawInputs(d.bindings,s);}
   if(s.captureTexFxDraw){
    if(s.result&&d.shaderRegex.transparency){s.result->texFxRequests.push_back({std::move(d),s.result->draws.size(),s.afterCaller});}
    return;
@@ -2761,7 +2797,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  executeShaderLists=mode!=LoadMode::Legacy;
  referenceOnly=vulkanShaders;
  readSections(files);
- std::set<std::string> libraryPaths,regexNamespaces;
+ std::set<std::string> libraryPaths,regexNamespaces,offsetPaths;
+ for(const auto& file:files)if(file.library&&file.offsetLifecycle)offsetPaths.insert(file.path);
  if(vulkanShaders){for(const auto& file:files){if(file.library){libraryPaths.insert(file.path);}}}
  std::vector<Line> constants;parseConstantsGlobals(constants);
  const auto parseLimit=[&](FrameLimit& limit,const std::string& value){
@@ -2794,7 +2831,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    if(auto it=r.values.find("max_copies_per_frame");it!=r.values.end()){parseLimit(r.limit,it->second);r.values.erase(it);}
    if(vulkanShaders){r.buffer=bufferDeclaration(r);r.attachmentFormat=attachmentFormat(r);hasRuntimeResources|=bool(r.buffer);}
    resources[kv.first]=std::move(r);}
-  else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
+  else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)&&!offsetPaths.count(s.path)){
    const auto name=lower(s.name);
    if(name.find(".pattern.replace")!=name.npos&&regexNamespaces.insert(lower(s.ns)).second){
     diag.add(Diagnostic::Notice,s.ns,"公共组件依赖 D3D ShaderRegex，当前没有等价 Vulkan 着色器修改");
@@ -3094,7 +3131,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
    auto& request=*it;
    const auto& layer=request.draw;
    if(request.afterCaller!=post||request.beforeDraw>index||layer.shaderStack!=draw.shaderStack||
-      layer.shaderRegex.textures!=input.textures||layer.shaderRegex.params!=input.params)continue;
+      layer.shaderRegex.textures!=input.textures||layer.shaderRegex.params!=input.params||!(layer.shaderRegex.offset==input.offset))continue;
    const bool differs=layer.bindings!=draw.bindings;
    if(differs&&(!caller.packedMaterials||!samePackedGeometry(layer.bindings,draw.bindings)))continue;
    const auto wanted=texFxIndexedRange(layer,caller);
@@ -3167,7 +3204,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  if(regex){runList(regex->pre,pre);}
  for(auto& slot:d.checks)checkSlot(pre,slot,false,"draw "+slot);
  r.preDraws=r.draws.size();const bool skip=r.skip;
- if(d.shaderRegex&&!skip){r.shaderRegex=regexInputs(r.bindings);}
+ if((d.shaderRegex||d.offsetRegex)&&!skip){r.shaderRegex=drawInputs(r.bindings,pre);}
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
@@ -3180,6 +3217,13 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
    runList(regex->post,s);
    if(effects.texFxOutlineOverride){effects.texFxOutlineOverride->value=outlineOverride;}
    if(effects.texFxDrawCleanup){runList(effects.texFxDrawCleanup->post,s);}
+  }
+  if(d.offsetRegex){
+   // Offset 4.0.5: all 14 vertex groups post-run the same command list.
+   // The list intentionally leaves faceOffset alone. Execute its real pre list.
+   if(auto* clean=listSection("CommandList\\global\\offset\\Clean","")){
+    s.post=false;s.aborted=false;runList(clean->pre,s);
+   }
   }
  }
  r.skip=skip;

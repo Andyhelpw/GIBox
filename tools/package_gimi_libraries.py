@@ -92,6 +92,32 @@ def public_shader_aliases():
     return entries
 
 
+def offset_groups():
+    groups = json.loads(SHADER_ALIASES.read_text(encoding="utf-8")).get("offsetGroups", [])
+    seen = set()
+    if not isinstance(groups, list) or len(groups) > 64:
+        raise ValueError("Invalid Offset families")
+    for group in groups:
+        if (group["complete"] is not True or not group["name"] or not group["evidence"]
+                or not 1 <= len(group["passes"]) <= 32):
+            raise ValueError("Missing complete Offset family evidence")
+        for entry in group["passes"]:
+            if (not entry["entry"] or not entry["pc"] or not entry["evidence"] or entry["android"] in seen
+                    or not all(re.fullmatch("[0-9a-f]{8}", entry[h]) for h in ("android", "crc32"))
+                    or not 20 <= entry["bytes"] <= 4 << 20 or entry["bytes"] % 4
+                    or not 1 <= len(entry["transforms"]) <= 2):
+                raise ValueError("Invalid Offset pass")
+            seen.add(entry["android"])
+            for index, tr in enumerate(entry["transforms"]):
+                if (not 0 <= tr["input"] < 64 or tr["model"] == tr["view"] or
+                        bool(index) != ("historyOutput" in tr) or not 0 <= tr.get("historyOutput", 0) < 64):
+                    raise ValueError("Ambiguous Offset transform")
+                for block in (tr["model"], tr["view"]):
+                    if not 0 <= block["set"] < 8 or not 0 <= block["binding"] < 65536 or not 0 <= block["member"] < 4096:
+                        raise ValueError("Invalid Offset transform layout")
+    return groups
+
+
 def tool(variable, *names):
     override = os.environ.get(variable)
     for name in [override] if override else names:
@@ -347,6 +373,9 @@ def package(output):
         identity = hashlib.sha256(b"gibox-public-components-v2\0")
         aliases = public_texture_aliases()
         shader_aliases = public_shader_aliases()
+        groups = offset_groups()
+        if groups:
+            identity.update(json.dumps(groups, sort_keys=True, separators=(",", ":")).encode())
         if shader_aliases:
             identity.update(json.dumps(shader_aliases, sort_keys=True, separators=(",", ":")).encode())
         identity.update(json.dumps(aliases, sort_keys=True, separators=(",", ":")).encode())
@@ -363,6 +392,7 @@ def package(output):
             "gpuShaderSources": shader_sources,
             "giboxCpuText": 1,
             "gpuTextureAliases": aliases,
+            **({"gpuOffsetGroups": groups} if groups else {}),
             **({"gpuShaderAliases": shader_aliases} if shader_aliases else {}),
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],

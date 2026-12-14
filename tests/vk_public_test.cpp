@@ -25,7 +25,8 @@ struct Trial {
  VkDescriptorPool descriptors{};VkDescriptorSetLayout setLayout{};VkPipelineLayout layout{};
  VkSampler sampler{};VkFramebuffer fb{};VkRenderPass pass{};
  VkRect2D area{{0,0},{extent,extent}};
- Image target{};
+ Image target{},depth{};
+ Buffer depthRead{},scene{},vertices{};
  Buffer staging{},readback{};
  std::array<Image,11> images{};
  std::array<VkDescriptorSet,11> sets{};
@@ -76,7 +77,7 @@ struct Trial {
   check(vkAllocateMemory(device,&ai,nullptr,&i.memory));check(vkBindImageMemory(device,i.value,i.memory,0));
   T().imageCreated(gpuHandle(i.value),width,width,1,1,1,1,format==VK_FORMAT_R8G8B8A8_UNORM?4:16,format,2,1,1,use);
   const VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,i.value,VK_IMAGE_VIEW_TYPE_2D,
-    format,{},{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+    format,{},{VkImageAspectFlags(format==VK_FORMAT_D32_SFLOAT?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT),0,1,0,1}};
   check(tintOnCreateImageView(device,&vi,nullptr,&i.view));return i;
  }
  void drop(Image& i){
@@ -89,12 +90,18 @@ struct Trial {
                                      reinterpret_cast<const uint32_t*>(bytes.data())};
   VkShaderModule result{};check(tintOnCreateShaderModule(device,&ci,nullptr,&result));return result;
  }
- VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert"){
+ VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert",bool geometry=false){
   auto vert=module(vertex),frag=module(name);
   VkPipelineShaderStageCreateInfo stages[]={
    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vert,"main",nullptr},
    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,frag,"main",nullptr}};
   VkPipelineVertexInputStateCreateInfo vi{};vi.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+  VkVertexInputBindingDescription vb{0,12,VK_VERTEX_INPUT_RATE_VERTEX};
+  VkVertexInputAttributeDescription attr{0,0,VK_FORMAT_R32G32B32_SFLOAT,0};
+  if(geometry){vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&vb;
+   vi.vertexAttributeDescriptionCount=1;vi.pVertexAttributeDescriptions=&attr;}
+  VkPipelineDepthStencilStateCreateInfo ds{};ds.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+  ds.depthTestEnable=ds.depthWriteEnable=geometry;ds.depthCompareOp=VK_COMPARE_OP_LESS;
   VkPipelineInputAssemblyStateCreateInfo ia{};ia.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
   ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   VkViewport vp{0,0,extent,extent,0,1};
@@ -106,7 +113,7 @@ struct Trial {
   VkPipelineColorBlendStateCreateInfo cs{};cs.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
   cs.attachmentCount=1;cs.pAttachments=&blend;
   VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,nullptr,0,2,stages,&vi,&ia,nullptr,
-     &vs,&rs,&msaa,nullptr,&cs,nullptr,layout,pass,0,{},-1};
+     &vs,&rs,&msaa,&ds,&cs,nullptr,layout,pass,0,{},-1};
   VkPipeline result{};check(tintOnCreateGraphicsPipelines(device,{},1,&gp,nullptr,&result));
   tintOnDestroyShaderModule(device,vert,nullptr);tintOnDestroyShaderModule(device,frag,nullptr);
   pipelines.push_back(result);return result;
@@ -124,8 +131,8 @@ struct Trial {
  }
  void start(bool fresh=true){
   if(fresh)begin();
-  const VkClearValue clear{};
-  const VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,fb,area,1,&clear};
+  VkClearValue clear[2]{};clear[1].depthStencil.depth=1;
+  const VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,fb,area,2,clear};
   vkCmdBeginRenderPass(cb,&info,VK_SUBPASS_CONTENTS_INLINE);
  }
  void draw(VkPipeline shader,unsigned texture,unsigned count=3,unsigned row=0){
@@ -134,10 +141,14 @@ struct Trial {
   tintOnCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&sets.at(texture),1,&dynamic);
   resourceOnCmdDraw(cb,count,1,0,0);
  }
- const Pixel* finish(){
+ const Pixel* finish(bool needDepth=false){
   vkCmdEndRenderPass(cb);
   const VkBufferImageCopy region{0,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{},{extent,extent,1}};
   vkCmdCopyImageToBuffer(cb,target.value,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.value,1,&region);
+  if(needDepth){
+   auto z=region;z.imageSubresource.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
+   vkCmdCopyImageToBuffer(cb,depth.value,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,depthRead.value,1,&z);
+  }
   const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
   send();return static_cast<const Pixel*>(readback.map);
@@ -158,16 +169,29 @@ struct Trial {
   if(family==n)return false;
   const float priority=1;
   const VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,nullptr,0,family,1,&priority};
-  const VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,nullptr,0,1,&qc,0,nullptr,0,nullptr,nullptr};
+  uint32_t countExt=0;check(vkEnumerateDeviceExtensionProperties(physical,nullptr,&countExt,nullptr));
+  std::vector<VkExtensionProperties> extensions(countExt);check(vkEnumerateDeviceExtensionProperties(physical,nullptr,&countExt,extensions.data()));
+  const char* multi=VK_EXT_MULTI_DRAW_EXTENSION_NAME;
+  VkPhysicalDeviceMultiDrawFeaturesEXT batch{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,nullptr,VK_FALSE};
+  if(std::any_of(extensions.begin(),extensions.end(),[&](const auto& e){return !std::strcmp(e.extensionName,multi);})){
+   VkPhysicalDeviceFeatures2 features{};features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;features.pNext=&batch;
+   vkGetPhysicalDeviceFeatures2(physical,&features);
+  }
+  const VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,batch.multiDraw?&batch:nullptr,0,1,&qc,0,nullptr,
+                              batch.multiDraw?1u:0u,batch.multiDraw?&multi:nullptr,nullptr};
   check(vkCreateDevice(physical,&dc,nullptr,&device));vkGetDeviceQueue(device,family,0,&queue);
+  gpuCmdDrawIndirect=vkCmdDrawIndirect;
+  if(batch.multiDraw)gpuCmdDrawMultiEXT=reinterpret_cast<PFN_vkCmdDrawMultiEXT>(vkGetDeviceProcAddr(device,"vkCmdDrawMultiEXT"));
   #define LOAD(F) tint##F=vk##F
   LOAD(CreateImageView);LOAD(DestroyImageView);LOAD(CreateDescriptorSetLayout);LOAD(DestroyDescriptorSetLayout);
   LOAD(CreatePipelineLayout);LOAD(DestroyPipelineLayout);LOAD(AllocateDescriptorSets);LOAD(UpdateDescriptorSets);
   LOAD(CreateShaderModule);LOAD(DestroyShaderModule);LOAD(CreateGraphicsPipelines);LOAD(DestroyPipeline);
+  LOAD(CreateDescriptorPool);
   LOAD(CmdBindPipeline);LOAD(CmdBindDescriptorSets);
   #undef LOAD
   #define UP(F) up##F=vk##F
   UP(EndCommandBuffer);UP(CreateBuffer);UP(GetBufferMemoryRequirements);UP(AllocateMemory);UP(BindBufferMemory);UP(MapMemory);
+  UP(GetPhysicalDeviceProperties);UP(GetPhysicalDeviceFormatProperties);
   UP(UnmapMemory);UP(DestroyBuffer);UP(FreeMemory);UP(CmdPipelineBarrier);
   #undef UP
   gpuCreateEvent=vkCreateEvent;gpuDestroyEvent=vkDestroyEvent;gpuGetEventStatus=vkGetEventStatus;
@@ -183,7 +207,7 @@ struct Trial {
   ms::vkhook::stageVulkanRegistry(root,{},{});ms::vkhook::publishVulkanRegistry(true,{},{}, "original");
   assert(publicObservers&&texturePrograms.empty()&&sharedSkins.empty());
   auto& dev=tintState().devices[device];dev.upload.queued=true;dev.upload.usedFamily=family;
-  dev.upload.memory=memory;dev.trackedBufferWriters=true;
+  dev.shaders.physical=physical;dev.upload.memory=memory;dev.trackedBufferWriters=true;
   dev.catalogVersion=t.registryVersion;tintState().queues[queue]={device,family};
   const VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
   check(vkCreateCommandPool(device,&pc,nullptr,&pool));
@@ -195,26 +219,34 @@ struct Trial {
   const VkAttachmentDescription color{0,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
    VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
   const VkAttachmentReference ref{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-  const VkSubpassDescription sub{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,1,&ref,nullptr,nullptr,0,nullptr};
+  auto depthAttachment=color;depthAttachment.format=VK_FORMAT_D32_SFLOAT;
+  const VkAttachmentDescription attachments[]{color,depthAttachment};
+  const VkAttachmentReference z{1,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+  const VkSubpassDescription sub{0,VK_PIPELINE_BIND_POINT_GRAPHICS,0,nullptr,1,&ref,nullptr,&z,0,nullptr};
+  constexpr auto writes=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  constexpr auto stages=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   const VkSubpassDependency deps[]{
-   {VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-    VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0},
-   {0,VK_SUBPASS_EXTERNAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,0}};
-  const VkRenderPassCreateInfo rpc{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,1,&color,1,&sub,2,deps};
+   {VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_TRANSFER_BIT,stages,VK_ACCESS_TRANSFER_READ_BIT,writes,0},
+   {0,VK_SUBPASS_EXTERNAL,stages,VK_PIPELINE_STAGE_TRANSFER_BIT,writes,VK_ACCESS_TRANSFER_READ_BIT,0}};
+  const VkRenderPassCreateInfo rpc{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,2,attachments,1,&sub,2,deps};
   check(vkCreateRenderPass(device,&rpc,nullptr,&pass));
   target=image(color.format,extent,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-  const VkFramebufferCreateInfo fbc{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,pass,1,&target.view,extent,extent,1};
+  depth=image(VK_FORMAT_D32_SFLOAT,extent,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+  depthRead=buffer(extent*extent*sizeof(float),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  const VkImageView views[]{target.view,depth.view};
+  const VkFramebufferCreateInfo fbc{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,pass,2,views,extent,extent,1};
   check(vkCreateFramebuffer(device,&fbc,nullptr,&fb));
   readback=buffer(extent*extent*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   const VkDescriptorSetLayoutBinding binding{5,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
-  const VkDescriptorSetLayoutBinding bindings[]{binding,{7,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
-  const VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,2,bindings};
+  const VkDescriptorSetLayoutBinding bindings[]{binding,{7,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+   {8,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
+  const VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,3,bindings};
   check(tintOnCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
   const VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&setLayout,0,nullptr};
   check(tintOnCreatePipelineLayout(device,&lc,nullptr,&layout));
-  const VkDescriptorPoolSize count[]={{binding.descriptorType,unsigned(sets.size())*2},{bindings[1].descriptorType,unsigned(sets.size())}};
-  const VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,unsigned(sets.size()),2,count};
+  const VkDescriptorPoolSize count[]={{binding.descriptorType,unsigned(sets.size())*2},{bindings[1].descriptorType,unsigned(sets.size())},
+   {bindings[2].descriptorType,unsigned(sets.size())}};
+  const VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,unsigned(sets.size()),3,count};
   check(vkCreateDescriptorPool(device,&dp,nullptr,&descriptors));
   VkSamplerCreateInfo sp{};sp.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
   check(vkCreateSampler(device,&sp,nullptr,&sampler));
@@ -245,16 +277,31 @@ struct Trial {
   transfer=buffer(8*stride,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   std::memset(constants.map,0,stride*8);
   bindUniform(constants);
+  scene=buffer(256,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);std::memset(scene.map,0,256);
+  const VkDescriptorBufferInfo range{scene.value,0,256};
+  for(auto set:sets){
+   const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,8,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                    nullptr,&range,nullptr};
+   tintOnUpdateDescriptorSets(device,1,&write,0,nullptr);
+  }
+  constexpr float r=0.1875f;
+  const float mesh[]={-r,-r,0,r,-r,0,-r,r,0,-r,r,0,r,-r,0,r,r,0};
+  vertices=buffer(sizeof(mesh),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+  std::memcpy(vertices.map,mesh,sizeof(mesh));
   return true;
  }
  void destroy(){
   vkDestroyFence(device,fence,nullptr);vkDestroyCommandPool(device,pool,nullptr);
+  if(live().pool)vkDestroyDescriptorPool(device,live().pool,nullptr);
+  for(auto& item:live().shaders.cached)customShader::release(device,shaderBuildApi(),item.second.variant);
+  live().shaders.cached.clear();
+  for(auto& entry:live().iniBuffers)releaseSkinBuffer(device,entry.second);
   for(auto p:pipelines)tintOnDestroyPipeline(device,p,nullptr);
   vkDestroyFramebuffer(device,fb,nullptr);vkDestroyRenderPass(device,pass,nullptr);
   vkDestroySampler(device,sampler,nullptr);vkDestroyDescriptorPool(device,descriptors,nullptr);
   tintOnDestroyPipelineLayout(device,layout,nullptr);tintOnDestroyDescriptorSetLayout(device,setLayout,nullptr);
   for(auto& i:images)drop(i);
-  drop(target);drop(staging);drop(readback);drop(constants);drop(transfer);
+  drop(depth);drop(depthRead);drop(vertices);drop(scene);drop(target);drop(staging);drop(readback);drop(constants);drop(transfer);
   for(auto& page:live().publicSamples.pages)releasePublicPage(device,*page);
   vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
  }
@@ -421,11 +468,179 @@ $\global\HealthBar\HPActive = 1
  std::cout<<"HealthBar offscreen PASS: 5 ratios, dynamic offsets, changed order, extra bars, copies, CPU and GPU; samples="
           <<samples.accepted<<" rejected="<<samples.rejected<<" transfers="<<samples.transfers<<" bytes="<<4*samples.transfers<<std::endl;
 }
+void offsets(Trial& gpu){
+ using namespace customShader::offset;
+ auto& dev=gpu.live();
+ auto common=publicLogic(dev,publicObservers);
+ const auto read=[&](const char* key){return common->global(key,"global\\offset")->value;};
+ assert(common->global("$active","global\\offset"));
+ migoto::Engine left,right;
+ for(auto* mod:{&left,&right}){
+  mod->linkPublic(common);
+  mod->load({{"",R"ini(
+[Constants]
+global $dy = 0
+global $factor = 0
+[ShaderOverridePosition]
+hash = 0123456789abcdef
+$\global\offset\offset = $dy
+$\global\offset\faceOffset = $factor
+run = CommandList\global\offset\Offset
+[ShaderOverrideTwice]
+hash = 0123456789abcde0
+$\global\offset\offset = $dy
+run = CommandList\global\offset\OffsetFace
+drawindexed = 3, 0, 0
+$\global\offset\offset = -$dy
+run = CommandList\global\offset\Offset
+drawindexed = 3, 3, 0
+)ini"}},true);
+  mod->start();
+ }
+ auto issue=[](migoto::Engine& engine,float dy,float factor,float type=2,bool twice=false){
+  engine.global("$dy","")->value=dy;
+  engine.global("$factor","")->value=factor;
+  migoto::DrawInfo d;d.live=true;d.offsetRegex=true;d.call["draw_type"]=type;
+  d.shaderLists.push_back(twice?"ShaderOverrideTwice":"ShaderOverridePosition");
+  d.bindings["vs-cb12"]=d.bindings["vs-cb13"]=migoto::Ref::game(121);
+  d.readCpuBuffer=[](const migoto::Ref&,uint64_t byte)->std::optional<float>{
+   const float linked[3]={.1875f,.28125f,.625f};
+   if(byte<48||byte>=60)return {};
+   return linked[(byte-48)/4];
+  };
+  auto result=engine.draw(d);
+  for(const auto& s:result.unsupportedCommands)std::cerr<<s<<std::endl;
+  assert(!result.unsupported);return result;
+ };
+ auto first=issue(left,.1f,.5f).shaderRegex;
+ assert((first.offset.params==std::array<float,4>{.1f,.5f,0,1}));
+ assert(first.offset.centers[0][1]==.28125f&&first.offset.centers[1]==first.offset.centers[0]);
+ assert(!read("$active")&&!read("$offset")&&read("$faceoffset")==.5f&&read("$facescale")==1);
+ assert(!left.params.at({169,'x'})&&!left.params.at({169,'y'})&&left.params.at({171,'x'})==1);
+ const auto other=issue(right,-.1f,0).shaderRegex;
+ assert(first.offset.params[0]==.1f&&other.offset.params[0]==-.1f);
+ assert(!issue(left,1,0,1).shaderRegex);
+ auto two=issue(right,.5f,0,2,true);
+ assert(two.draws.size()==2&&two.draws[0].shaderRegex.offset.params[0]==.5f&&two.draws[1].shaderRegex.offset.params[0]==-.5f);
+ assert(!read("$active")&&!read("$offset"));
+ std::vector<VkPipeline> shaders;
+ assert(publicObservers->vertices.size()==14);
+ auto plan=[&](VkPipeline pipeline,const migoto::ShaderRegexInputs& request){
+  TintCmd cmd{};cmd.pipeline=pipeline;cmd.graphicsSetsUsed=1;
+  auto noImage=[](unsigned,const std::string&)->std::optional<unsigned>{return {};};
+  return planShaderRegex(gpu.device,dev,cmd,request,"test",noImage);
+ };
+ auto prepare=[&](){
+  while(!dev.shaders.pending.empty()||dev.shaders.running.valid()){
+   serviceCustomShaders(gpu.device,dev);
+   if(dev.shaders.running.valid())dev.shaders.running.wait(); // test harness only
+  }
+  while(!dev.warmIniBuffers.empty())prepareIniBuffer(gpu.device,dev,dev.warmIniBuffers);
+  for(const auto& row:dev.shaders.cached)if(!row.second.variant.handle){
+   std::cerr<<row.second.variant.reason<<std::endl;assert(false);
+  }
+ };
+ for(unsigned i=0;i<rules.size();++i){
+  shaders.push_back(gpu.pipeline("position.frag","position"+std::to_string(i)+".vert",true));
+  assert(dev.shaders.verifiedVertices.count(shaders.back()));
+  if(!i){assert(!plan(shaders.front(),first).pipeline);prepare();assert(!plan(shaders.front(),first).pipeline);}
+ }
+ assert(!plan(shaders.front(),first).pipeline);prepare();
+ assert(plan(shaders.front(),first).pipeline);
+ assert(!plan(shaders.front(),{}).pipeline);
+ auto missing=first;missing.offset.unavailable=1;
+ assert(!plan(shaders.front(),missing).pipeline);
+ auto& binary=*dev.shaders.originals.at(shaders.front())->stages[0].module;
+ auto wrong=*dev.shaders.verifiedVertices.at(shaders.front())->shader->offsetPatch;
+ auto rejected=[&](){
+  try{(void)Patch(binary.code,"main").build(wrong,1);}catch(const std::exception&){return true;}
+  return false;
+ };
+ wrong.transforms[0].input=1;assert(rejected());wrong.transforms[0].input=0;
+ wrong.transforms[1].historyOutput=0; // The debug world output is not the history projection.
+ assert(rejected());
+ const auto decoy=ms::read(gpu.root+"/bias.vert.spv");
+ std::vector<uint32_t> code(decoy.size()/4);
+ std::memcpy(code.data(),decoy.data(),decoy.size());
+ wrong.transforms.resize(1);
+ bool biasRejected=false;
+ try{(void)Patch(code,"main").build(wrong,1);}catch(const std::exception&){biasRejected=true;}
+ assert(biasRejected);
+ auto indirect=gpu.buffer(sizeof(VkDrawIndirectCommand)+4,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+ const VkDrawIndirectCommand args{6,1,0,0};
+ std::memcpy(static_cast<uint8_t*>(indirect.map)+4,&args,sizeof(args));
+ const VkMultiDrawInfoEXT ranges[]={{0,3},{3,3}};
+ size_t pixels=0,draws=0,indirects=0,batches=0;
+ float historyError=0,depthError=0;
+ for(auto shader:shaders){
+  const auto& spec=*dev.shaders.verifiedVertices.at(shader)->shader->offsetPatch;
+  const float sign=spec.pc=="Reflections"?-1.f:1.f;
+  const float w=spec.pc=="ShadowBangs"||spec.pc=="ShadowLOD"?1.25f:1.f;
+  auto scene=static_cast<float*>(gpu.scene.map);
+  std::fill(scene,scene+64,0.f);
+  for(int i=0;i<4;i++)for(int k=0;k<4;k++)scene[i*16+k*5]=1;
+  scene[12]=.0625f;scene[13]=.03125f;scene[14]=.5f;
+  scene[16+5]=sign;scene[16+6]=.125f;scene[16+15]=w;
+  scene[32+13]=-.0625f;
+  for(const auto& [dy,face]:std::array<std::pair<float,float>,8>{{{0,0},{.1f,0},{-.1f,0},{.5f,0},{-.5f,0},
+                                                                {.125f,.5f},{-.1f,-.25f},{0,0}}}){
+   auto input=issue(left,dy,face).shaderRegex;
+   auto result=plan(shader,input);
+   if(input&&!result.pipeline){prepare();result=plan(shader,input);}
+   assert(bool(result.pipeline)==bool(input));
+   gpu.start();
+   const VkDeviceSize zero=0;
+   vkCmdBindVertexBuffers(gpu.cb,0,1,&gpu.vertices.value,&zero);
+   vkCmdBindPipeline(gpu.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,shader);
+   uint32_t dynamic=0;
+   vkCmdBindDescriptorSets(gpu.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,0,1,&gpu.sets[0],1,&dynamic);
+   ms::vkcap::RenderDraw draw{false,6,1,0,0,0};
+   if(dy==.5f||dy==-.5f){draw.indirect={ms::vkcap::NativeIndirectDraw::Indirect,gpuHandle(indirect.value),4,0,0,1,sizeof(args)};++indirects;}
+   if(face!=0&&gpuCmdDrawMultiEXT.load()){
+    draw.multi={ranges,nullptr,2,sizeof(ranges[0]),true};++batches;
+   }
+   if(result.pipeline)recordRegexDraw(gpu.cb,draw,result);
+   else vkCmdDraw(gpu.cb,6,1,0,0);
+   const auto* data=gpu.finish(true);++draws;
+   const float k=centerSlot(spec.pc)?face:0;
+   const float x=scene[12]-(.1875f-scene[12])*k;
+   const float y=scene[13]+dy-(.28125f-scene[13])*k;
+   const float previous=scene[32+13]+dy-(.28125f-scene[32+13])*k;
+   const float z=scene[14]-(.625f-scene[14])*k;
+   unsigned visible=0;
+   for(unsigned i=0;i<extent*extent;i++){
+    const float u=((i%extent+.5f)*2/extent-1)*w,v=((i/extent+.5f)*2/extent-1)*w*sign;
+    auto edge=std::max(std::abs(u-x),std::abs(v-y))-.1875f;
+    if(std::abs(edge)<.0005f)continue; // top-left ties vary with raster precision
+    const auto& pixel=data[i];const float depth=static_cast<float*>(gpu.depthRead.map)[i];
+    if(edge>0){assert(pixel.a==0&&depth==1.f);continue;}
+    ++visible;++pixels;
+    assert(std::abs(pixel.r-x)<1e-5f&&std::abs(pixel.g-y)<1e-5f&&std::abs(pixel.b-z)<1e-5f);
+    const float de=std::abs(depth-(z+.125f*v)/w);
+    const float he=std::abs(pixel.a-1-previous);
+    depthError=std::max(depthError,de);historyError=std::max(historyError,he);
+    // Depth interpolation uses fixed-point coverage coordinates; budget half
+    // a subpixel times the reference slope, independently of position error.
+    const auto subpixels=std::min(gpu.properties.limits.subPixelPrecisionBits,24u);
+    assert(de<=.125f/(extent*float(1u<<subpixels))+1e-6f&&he<1e-5f);
+   }
+   assert(visible>0);
+  }
+ }
+ gpu.drop(indirect);
+ // Removing a companion invalidates the entire family, even if current's pipeline is cached.
+ dev.shaders.forgetPublic(shaders.back());
+ assert(!plan(shaders.front(),first).pipeline);
+ std::cout<<"Offset offscreen PASS: "<<shaders.size()<<" VS, "<<draws<<" draws, "<<pixels
+          <<" covered pixels + D32 depth, position, history, reflection, face & clean; indirect="<<indirects
+          <<" multi="<<batches<<" depthMax="<<depthError<<" historyMax="<<historyError<<std::endl;
+}
 }
 int main(int argc,char** argv){
  assert(argc==2);Trial gpu;
  if(!gpu.initialize(argv[1]))return 77;
  tracking(gpu);
  health(gpu);
+ offsets(gpu);
  gpu.destroy();
 }

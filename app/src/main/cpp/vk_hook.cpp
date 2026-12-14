@@ -982,6 +982,11 @@ struct PublicIni {
   std::vector<Observer> observers;
  };
  std::unordered_map<uint32_t,Fragment> fragments;
+ struct Vertex {
+  std::shared_ptr<const customShader::offset::Family> family;
+  customShader::ShaderPtr shader;
+ };
+ std::unordered_map<uint32_t,Vertex> vertices;
  std::unordered_set<uint32_t> sampledOnly;
  std::vector<migoto::IniFile> files;
  std::string persistFile;
@@ -1065,6 +1070,7 @@ struct TextureProgram {
   std::map<std::string,customShader::ShaderPtr> customShaders;
   bool usesLibraries=false;
   bool shaderRegex=false;
+  bool offsetRegex=false;
   bool iniParamTexture=false;
   bool presentPre=false;
  };
@@ -1576,6 +1582,7 @@ struct SharedSkin {
  std::shared_ptr<const ms::LogicSpec> logic;
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
+ bool offsetRegex=false;
  std::map<std::string,unsigned> effectImages;
  std::shared_ptr<const ModelShaderStates> modelStates;
  std::shared_ptr<const ShaderResourceAssets> shaderAssets;
@@ -1735,6 +1742,16 @@ struct ShaderPipelines {
  struct EvidenceStage {customShader::StagePtr module;std::string entry;};
  std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
  std::unordered_map<VkPipeline,const PublicIni::Fragment*> verifiedFragments;
+ std::unordered_map<VkPipeline,const PublicIni::Vertex*> verifiedVertices;
+ using OffsetMembers=std::map<VkPipeline,customShader::ShaderPtr>;
+ std::map<const customShader::offset::Family*,OffsetMembers> offsetMembers;
+ void forgetPublic(VkPipeline pipeline){
+  verifiedFragments.erase(pipeline);
+  if(auto it=verifiedVertices.find(pipeline);it!=verifiedVertices.end()){
+   offsetMembers[it->second->family.get()].erase(pipeline);
+   verifiedVertices.erase(it);
+  }
+ }
  std::map<VkPipeline,SceneShader> sceneShaders;
  std::unordered_set<VkPipeline> dynamicFragmentRate;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
@@ -1899,8 +1916,17 @@ struct TintDevice {
 };
 // Protected by the same lock as pipeline publication. No reflection or
 // structural analysis on the draw path, including after hot reload.
-void verifyPublicFragment(ShaderPipelines& shaders,VkPipeline pipeline,const customShader::Graphics& recipe,
+void indexPublicPipeline(ShaderPipelines& shaders,VkPipeline pipeline,const customShader::Graphics& recipe,
                           const PublicIni& program){
+ const auto& vertex=recipe.stages[0];
+ if(vertex.module&&vertex.module->capturedHash&&vertex.entries.empty()&&vertex.specialization.empty()){
+  const auto hash=*vertex.module->capturedHash;
+  auto mapping=program.vertices.find(hash);
+  if(mapping!=program.vertices.end()&&mapping->second.shader->offsetPatch->module.matches(vertex.module->code,vertex.entry,hash)){
+   shaders.verifiedVertices[pipeline]=&mapping->second;
+   shaders.offsetMembers[mapping->second.family.get()][pipeline]=mapping->second.shader;
+  }
+ }
  const auto& stage=recipe.stages[1];
  if(!stage.module||!stage.module->capturedHash||!stage.entries.empty()||!stage.specialization.empty())return;
  const auto id=*stage.module->capturedHash;
@@ -1918,9 +1944,12 @@ struct TintState {
 };
 TintState& tintState(){static TintState state;return state;}
 void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicIni>& program){
- const auto* next=program&&!program->fragments.empty()?program.get():nullptr;
+ const auto* next=program&&(!program->fragments.empty()||!program->vertices.empty())?program.get():nullptr;
  if(next==state.fragmentProgram.get())return;
- for(auto& device:state.devices)device.second.shaders.verifiedFragments.clear();
+ for(auto& device:state.devices){
+  auto& shaders=device.second.shaders;
+  shaders.verifiedFragments.clear();shaders.verifiedVertices.clear();shaders.offsetMembers.clear();
+ }
  state.fragmentProgram=next?program:nullptr;
  T().observeUniforms=next&&std::any_of(next->fragments.begin(),next->fragments.end(),[](const auto& it){
   return !it.second.evidence.fields.empty();
@@ -1928,7 +1957,7 @@ void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicI
  if(!next)return;
  for(auto& device:state.devices){
   auto& shaders=device.second.shaders;
-  for(auto& [pipeline,recipe]:shaders.originals)verifyPublicFragment(shaders,pipeline,*recipe,*next);
+  for(auto& [pipeline,recipe]:shaders.originals)indexPublicPipeline(shaders,pipeline,*recipe,*next);
  }
 }
 std::array<std::shared_ptr<ms::Texture>,2> paimonPixels; // immutable after startup
@@ -5287,7 +5316,7 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
  }
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];for(uint32_t i=0;i<n;i++)if(out[i]){
   dev.pipelines.erase(out[i]);dev.textureSlots.erase(out[i]);dev.vertexFormats.erase(out[i]);dev.skin.graphics.erase(out[i]);
-  dev.shaders.evidenceStages.erase(out[i]);dev.shaders.verifiedFragments.erase(out[i]);
+  dev.shaders.evidenceStages.erase(out[i]);dev.shaders.forgetPublic(out[i]);
   dev.shaders.sceneShaders.erase(out[i]);
   if(T().renderTextures){
    dev.pipelines[out[i]]=p[i].layout;
@@ -5308,7 +5337,7 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
     const auto* attachments=pass!=recipes.attachments.end()&&p[i].subpass<pass->second.size()?&pass->second[p[i].subpass]:nullptr;
     if(auto recipe=customShader::Graphics::capture(p[i],recipes.modules,attachments)){
      if(auto layout=recipes.layouts.find(p[i].layout);layout!=recipes.layouts.end()){recipe->layout=layout->second;}
-     if(s.fragmentProgram)verifyPublicFragment(recipes,out[i],*recipe,*s.fragmentProgram);
+     if(s.fragmentProgram)indexPublicPipeline(recipes,out[i],*recipe,*s.fragmentProgram);
      recipes.originals.emplace(out[i],std::move(recipe));
     }
    }
@@ -5341,7 +5370,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
   dev.shaders.sceneShaders.erase(pipeline);
-  dev.shaders.evidenceStages.erase(pipeline);dev.shaders.verifiedFragments.erase(pipeline);
+  dev.shaders.evidenceStages.erase(pipeline);dev.shaders.forgetPublic(pipeline);
   dev.shaders.dynamicFragmentRate.erase(pipeline);
   if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
@@ -8308,6 +8337,70 @@ bool coveredMaterial(const migoto::ShaderRegexInputs& input){
  return input.transparency&&!input.transparentLayer()&&input.transparencyMatches.empty()&&
         input.textures[0].kind==migoto::Ref::Mod;
 }
+struct OffsetDraw {
+ customShader::ShaderPtr shader;
+ VkBuffer params{};
+ RegexDraw plain{};
+};
+OffsetDraw planWorldOffset(VkDevice logical,TintDevice& device,TintCmd& command,
+                           const migoto::ShaderRegexInputs::Offset& input,const std::string& mod,
+                           const std::vector<customShader::ShaderPtr>& states,
+                           const std::shared_ptr<const customShader::RenderTarget>& target){
+ auto& registry=device.shaders;
+ auto reject=[&](const std::string& why){
+  if(registry.regexReports.size()<256&&registry.regexReports.emplace(command.pipeline,0,why).second)
+   T().noteTextureEvent("vulkan-offset",mod+" 整组保持原位："+why);
+  return OffsetDraw{};
+ };
+ auto at=registry.verifiedVertices.find(command.pipeline);
+ if(at==registry.verifiedVertices.end())return reject("缺少已确认的顶点变换和联动通道");
+ const auto& route=*at->second;
+ const auto& members=registry.offsetMembers.at(route.family.get());
+ if(input.unavailable)return reject("无法取得已引用的伴随中心");
+ if(members.size()>32)return reject("通道组具有过多未区分的管线变体");
+ // Do not publish a partial family while another VS is absent, being compiled,
+ // evicted, or incompatible. Only an attested family can reach this point.
+ std::array<bool,32> covered{};
+ bool ready=true;
+ std::string why;
+ ShaderPipelines::Cached* selected=nullptr;
+ for(const auto& [pipeline,shader]:members){
+  const auto index=size_t(shader->offsetPatch.get()-route.family->passes.data());
+  if(index>=covered.size())return reject("联动通道索引无效");
+  covered[index]=true;
+  ShaderPipelines::Cached* cached=nullptr;
+  if(!queueShaderPipeline(device,pipeline,{shader},why,cached))ready=false;
+  if(pipeline==command.pipeline)selected=cached;
+ }
+ for(size_t i=0;i<route.family->passes.size();++i)
+  if(!covered[i])return reject("缺少通道 "+route.family->passes[i].pc);
+ // Match the two virtual CB slots in one immutable parameter allocation so
+ // dependent passes become resident together. The existing cache owns it.
+ ms::Bytes data(48);
+ std::memcpy(data.data(),input.params.data(),16);
+ std::memcpy(data.data()+16,input.centers[0].data(),16);
+ std::memcpy(data.data()+32,input.centers[1].data(),16);
+ const auto asset=shaderParameters(device,std::move(data));
+ const auto gpu=device.iniBuffers.find(asset);
+ if(!ready||!selected)return reject(why.empty()?"通道尚未就绪":why);
+ if(gpu==device.iniBuffers.end()||!gpu->second.buffer||gpu->second.size<48)return reject("参数快照尚未就绪");
+ if(!states.empty()||target){
+  auto stack=states;stack.push_back(route.shader);
+  if(!queueShaderPipeline(device,command.pipeline,std::move(stack),why,selected,target))return reject(why);
+ }
+ const auto& variant=selected->variant;
+ if(command.graphicsSetsUsed>variant.set||variant.extra.size()!=1||variant.extra.front().binding!=customShader::offset::binding)
+  return reject("独立描述符与原版绑定不兼容");
+ ShaderPipelines::Cached::Values values{};
+ values[0]={{},{},gpu->second.buffer,48,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+ const auto set=extraShaderSet(logical,device,*selected,values,command);
+ if(!set)return reject("参数描述符未就绪");
+ command.pinPipeline(variant.handle);command.pinBuffer(gpu->second.buffer);
+ OffsetDraw result;
+ result.shader=route.shader;result.params=gpu->second.buffer;
+ result.plain={variant.handle,{variant.set,{},set,{},{},{},variant.layout}};
+ return result;
+}
 template<class Image>
 RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
                          const std::string& mod,Image image,bool flippedUv=false,
@@ -8315,6 +8408,8 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
                          const std::shared_ptr<const customShader::RenderTarget>& target={},CompositionToken composition={}){
  using namespace customShader::regex;
  if(!input)return {};
+ const auto moved=input.offset.enabled()?planWorldOffset(device,dev,bind,input.offset,mod,states,target):OffsetDraw{};
+ if(!input.texFx())return moved.plain;
  const auto* guard=composition?findCompositionUniform(bind,composition):nullptr;
  if(composition&&!guard)return {};
  const auto recipe=dev.shaders.originals.find(bind.pipeline);
@@ -8329,7 +8424,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    T().noteTextureEvent("vulkan-shader-regex",mod+" 当前通道未适配，subpass="+std::to_string(source.state.subpass)+
                         "，颜色附件=["+formats+"]");
   }
-  return {};
+  return moved.plain;
  }
  auto note=[&](unsigned effect,const std::string& reason){
   auto& seen=dev.shaders.regexReports;
@@ -8373,11 +8468,12 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   ShaderPipelines::Cached* shader=nullptr;
   std::string reason;
   auto combined=states;
+  if(moved.shader)combined.push_back(moved.shader);
   combined.push_back(regexShader(effect,guard!=nullptr));
   const auto pipeline=queueShaderPipeline(dev,bind.pipeline,std::move(combined),reason,shader,target);
   if(!pipeline){note(effect,reason);continue;}
   const auto& variant=shader->variant;
-  if(effect==OutlineLayerDiscard){
+  if(effect==OutlineLayerDiscard&&!moved.shader){
    bind.pinPipeline(pipeline);
    note(effect,"透明层描边裁切管线就绪");
    return {pipeline};
@@ -8402,6 +8498,10 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   const char* pending=nullptr;
   for(size_t i=0;i<variant.extra.size();i++){
    const auto binding=variant.extra[i].binding;
+   if(binding==customShader::offset::binding&&moved.params){
+    values[i]={{},{},moved.params,48,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+    continue;
+   }
    if(binding==maskBinding||binding==outlineBinding){
     const unsigned slot=binding==maskBinding?0:1;
     const auto& ref=input.textures[slot];
@@ -8449,7 +8549,7 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
   }
   return {pipeline,{variant.set,{},set,{},{},{},variant.layout},hdr,false,channels};
  }
- return {};
+ return layer||guard?RegexDraw{}:moved.plain;
 }
 struct AttachmentTransferScope {
  VkFramebuffer framebuffer{};
@@ -9171,7 +9271,7 @@ RegexDraw planTexFxDraw(VkDevice logical,TintDevice& device,TintCmd& command,con
   if(!resource.compatible)return;
   if(!resource.layer){
    const migoto::ShaderRegexInputs layerInput{input.textures,input.params,input.transparency,
-                                              match?match->backFace:input.backFace};
+                                              match?match->backFace:input.backFace,{},input.offset};
    resource.layer=planTexFxLayers(logical,device,command,layerInput,mod,image,flipped);
   }
   if(!resource.layer)return;
@@ -11060,7 +11160,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   if(check&&std::find(observed.checks.begin(),observed.checks.end(),key)==observed.checks.end()){observed.checks.push_back(key);}
  };
  observed.shaderParams=!original.parameterBuffers.empty()||original.iniParamTexture;
- observed.shaderRegex=original.shaderRegex;
+ observed.shaderRegex=original.shaderRegex;observed.offsetRegex=original.offsetRegex;
  std::map<std::string,std::optional<float>> shaderFilters;
  for(const auto& shader:original.shaders){
   if(!textureRouteStart(command,draw,shader.second))continue;
@@ -11533,7 +11633,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
   const auto roles=device.textureSlots.find(bind.pipeline);
   for(unsigned profile:candidates){
    const auto& program=texturePrograms[profile];
-   if(program.original&&!program.original->shaderRegex&&!program.original->descriptorMatches()&&!program.original->staticTextures.empty()&&!program.loading&&program.linearAlternative.empty()&&observedResources){
+   if(program.original&&!program.original->shaderRegex&&!program.original->offsetRegex&&!program.original->descriptorMatches()&&!program.original->staticTextures.empty()&&!program.loading&&program.linearAlternative.empty()&&observedResources){
     const auto& rules=program.original->staticTextures;
     const bool general=std::any_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return rules.count(index.hash);})||
      std::any_of(device.drawResources.begin(),device.drawResources.end(),[&](const auto& resource){
@@ -11673,6 +11773,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(!original&&ref.kind!=migoto::Ref::Mod)continue;
      if(original&&migoto::startsWith(slot,"cs-"))continue;
      if(autoGeometry&&(slot=="ib"||(migoto::startsWith(slot,"vb")&&migoto::slotName(slot))))continue;
+     if(original&&program.original->offsetRegex&&(slot=="vs-cb12"||slot=="vs-cb13"))continue;
      if(original&&program.original->shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))continue;
      const auto target=targets.find(slot);
      if(target==targets.end()&&ref.kind==migoto::Ref::Null&&injectedDescriptorSlots.count(slot))continue;
@@ -11970,7 +12071,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     auto replay=automaticVertices?planAutomaticVertices(issued.bindings,vertices,&*program.original,procedural,device,bind,autoBindings,reason):
      issued.automatic&&custom?replayAutomaticIndices(issued,draw,*program.original):replayDraw(issued,draw,custom||procedural);
     const auto indirect=indirectGraphics(device,issued);
-    if(!replay&&indirect&&procedural&&!issued.shaderRegex&&!issued.indirect->words){
+    if(!replay&&indirect&&procedural&&!issued.shaderRegex.texFx()&&!issued.indirect->words){
      replay=ms::vkcap::RenderDraw{false,1,1,0,0,0};
     }
     if(!replay){
@@ -12030,7 +12131,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       reason=error;reject(issued.where+" "+issued.line);return;
      }
     }
-    TextureExecution::Graphics graphics{*replay,std::move(*bindings),{},issued.shaderRegex?std::nullopt:indirect};
+    TextureExecution::Graphics graphics{*replay,std::move(*bindings),{},issued.shaderRegex.texFx()?std::nullopt:indirect};
     if(graphics.indirect){bind.pinBuffer(graphics.indirect->buffer);}
     if(graphics.bindings.parameters||graphics.bindings.writesStorage){
      auto& scope=graphics.parameterScope.emplace();
@@ -13014,7 +13115,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
    driver.useRelated(pass.name,pendingRelated->second);
   }else{driver.useRelated(pass.name,cached->second);}
  }
- migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.packedMaterials=true;
+ migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.offsetRegex=profile.offsetRegex;draw.packedMaterials=true;
  draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
  draw.callerGeometry=callerGeometry;
  draw.shaderParams=bool(profile.shaderAssets);
@@ -14562,6 +14663,18 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   program->namespaces.insert(source.ns);
   if(&pack==&libraries.front()&&source.ns=="gimiv8"){program->bundledGuide=true;}
   included.add(source.ini);program->files.push_back(source.ini);
+  if(&pack==&libraries.front()&&source.ns=="global\\offset"){
+   // Enable the public lists only for the packaged, audited PC rule set.
+   // Foreign regex namespaces must keep their existing fail-closed path.
+   const auto& text=source.ini.text;
+   program->files.back().offsetLifecycle=text.find("OffsetFix.ini Version 4.0.5")!=text.npos&&
+    std::all_of(customShader::offset::rules.begin(),customShader::offset::rules.end(),[&](const auto& rule){
+     const auto key="[ShaderRegex"+std::string(rule);
+     const auto start=text.find(key+"]");
+     if(start==text.npos||text.find(key+".Pattern.Replace]")==text.npos)return false;
+     return text.find("post run = CommandListClean",start)<text.find("\n[",start);
+    });
+  }
  }
  if(program->files.empty())return {};
  // GIMI's d3dx.ini owns this unnamespaced variable. The mobile package includes its libraries and key bindings.
@@ -14822,6 +14935,40 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   }
   program->textureAliases=std::move(verified);
  }catch(const std::exception& ex){T().noteTextureEvent("vulkan-public-observation",ex.what());}
+ if(manifest.at("gpuOffsetGroups").type!=Json::Null)try{
+  using namespace ms::vkshader::offset;
+  decltype(program->vertices) routes;
+  auto matrix=[](const Json& value){
+   return Matrix{uint32_t(juint(value,"set",0,7)),uint32_t(juint(value,"binding",0,65535)),uint32_t(juint(value,"member",0,4095))};
+  };
+  for(const auto& row:jarr(manifest,"gpuOffsetGroups",0,64)){
+   auto family=std::make_shared<Family>();
+   family->name=jstr(row,"name",128);
+   require(!family->name.empty()&&jbool(row,"complete",false)&&!jstr(row,"evidence",256).empty(),"Offset 需要完整的联动通道证据");
+   for(const auto& pass:jarr(row,"passes",1,32)){
+    Spec spec;
+    const auto hash=vkcap::drawHash(jstr(pass,"android",8)),check=vkcap::drawHash(jstr(pass,"crc32",8));
+    spec.pc=jstr(pass,"pc",64);
+    require(hash&&check&&std::find(rules.begin(),rules.end(),spec.pc)!=rules.end()&&!jstr(pass,"evidence",256).empty(),
+            "Offset 未知的顶点模式或未验证的变换");
+    spec.module={*hash,*check,uint32_t(juint(pass,"bytes",20,customShader::maxModuleBytes)),jstr(pass,"entry",128)};
+    for(const auto& tr:jarr(pass,"transforms",1,2)){
+     Transform point{matrix(tr.at("model")),matrix(tr.at("view")),uint32_t(juint(tr,"input",0,63))};
+     if(!spec.transforms.empty())point.historyOutput=juint(tr,"historyOutput",0,63);
+     else require(tr.at("historyOutput").type==Json::Null,"Offset 缺少当前姿态");
+     spec.transforms.push_back(point);
+    }
+    family->passes.push_back(std::move(spec));
+   }
+   for(const auto& spec:family->passes){
+    auto shader=std::make_shared<customShader::Shader>();
+    shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
+    shader->offsetPatch=std::shared_ptr<const Spec>(family,&spec);
+    require(routes.emplace(spec.module.crc32c,PublicIni::Vertex{family,shader}).second,"Offset 通道归属存在歧义");
+   }
+  }
+  program->vertices=std::move(routes);
+ }catch(const std::exception& ex){T().noteTextureEvent("vulkan-offset",ex.what());}
  if(manifest.at("gpuShaderAliases").type!=Json::Null)try{
   std::unordered_map<uint32_t,PublicIni::Fragment> verified;
   for(const auto& entry:jarr(manifest,"gpuShaderAliases",0,512)){
@@ -15020,6 +15167,7 @@ struct TextureImport {
     }
     if(effects){needed.erase("texfx");}
    }
+   original.offsetRegex=needed.count("global\\offset")!=0;
    if(effects){original.files.insert(original.files.end(),effects->begin(),effects->end());}
    if(effects||!needed.empty()){original.publicIni=publicIniProgram(sharedDir,libraries);}
    migoto::IniSet included;
@@ -15055,6 +15203,12 @@ struct TextureImport {
      }
      componentPaths.emplace(source.ini.path,&pack);
      original.files.push_back(source.ini);
+     if(original.publicIni&&original.offsetRegex&& &pack==&libraries.front()){
+      const auto& files=original.publicIni->files;
+      original.files.back().offsetLifecycle=std::any_of(files.begin(),files.end(),[&](const auto& f){
+       return f.offsetLifecycle&&f.path==source.ini.path;
+      });
+     }
      included.add(source.ini);
      used=true;
     }
@@ -15660,6 +15814,7 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
     !animationImages&&!model.logic.files.empty()&&model.logic.unsupported.empty()&&model.logic.assignments.size()==model.logic.choices.size()
      ?std::make_shared<const LogicSpec>(model.logic):nullptr;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
+ bool offsetRegex=false;
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<const ModelShaderStates> modelStates;
  std::shared_ptr<ShaderResourceAssets> shaderAssets;
@@ -15713,6 +15868,7 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
     return std::any_of(pack.namespaces.begin(),pack.namespaces.end(),[&](const auto& ns){return referencesLibrary(f.text,ns);});
    });
   });
+  offsetRegex=std::any_of(logic->files.begin(),logic->files.end(),[](const auto& f){return referencesLibrary(f.text,"global\\offset");});
   if(effects){effectLibraries=texFxEffects(libraries);}
   if(effectLibraries||usesPublic){publicIni=publicIniProgram(shared,libraries);}
   for(const auto& symbol:unresolvedPublic(definitionFiles(),publicIni?&publicIni->declarations:nullptr)){
@@ -15791,7 +15947,7 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
     skin.publicIni=publicIni;skin.modelStates=modelStates;
     skin.shaderAssets=shaderAssets;skin.shaderImages=shaderImages;
     skin.presentImages=presentImages;
-    skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
+    skin.offsetRegex=offsetRegex;skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }
    require((!model.logic.driven&&!model.logic.geometrySelector&&part.runtimeDraws.empty())||(skin.logic&&std::all_of(source.begin(),source.end(),[&](const auto& rule){
@@ -16471,7 +16627,7 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
  }
  // Register the installed libraries once, independently of selected scene
  // packages. IB is one possible identity for an untyped hash, not a requirement.
- if(auto program=publicIniProgram(shared,loadIniLibraries(shared,signature[1]));program&&!program->observedSections.empty()){
+ if(auto program=publicIniProgram(shared,loadIniLibraries(shared,signature[1]));program&&(!program->observedSections.empty()||!program->vertices.empty())){
   next->observers=program;
   for(const auto& [hash,routes]:program->indexObservers)next->probes.push_back(hash);
   for(const auto& [hash,routes]:program->resourceObservers){

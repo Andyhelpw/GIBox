@@ -53,6 +53,52 @@ def prepare(pack: Path, output: Path):
           gl_Position = vec4(2*p-1,0.0,1.0);
         }
     """)
+    # Use all actual public vertex group names. These contracts only certify
+    # the generated inputs in this temporary directory, never game pipelines.
+    source, = [root / item["file"] for item in meta["gpuIncludes"]
+               if item["path"].lower().endswith("\\offset.ini")]
+    groups = re.findall(r"^\[ShaderRegex([a-zA-Z]+)\]$", source.read_text(encoding="utf-8-sig"), re.M)
+    assert len(set(groups)) == len(groups) == 14
+    passes = []
+    block = lambda member: dict(set=0, binding=8, member=member)
+    compile_stage("position.frag", """
+        layout(location=0) flat in vec4 point;
+        layout(location=1) in vec4 previous;
+        layout(location=0) out vec4 color;
+        void main(){color=vec4(point.xyz, 1.0 + previous.y);}
+    """)
+    compile_stage("bias.vert", """
+        layout(location=0) in vec3 p;
+        layout(std140,set=0,binding=8) uniform Scene { mat4 object; mat4 view; } b;
+        void main(){gl_Position=b.object*vec4(p,1.0)+b.view[3];}
+    """)
+    for i, name in enumerate(groups):
+        # Two equivalent transforms, register reassignment, a structured
+        # branch, distinct history, and a second output unrelated to position.
+        current = "b.object * vec4(position, 1.0)"
+        if i % 2:
+            current = """vec4((b.object[1].xyz * position.y + b.object[0].xyz * position.x)
+                         + b.object[2].xyz * position.z + b.object[3].xyz,1.0)"""
+        stage = compile_stage("position" + str(i) + ".vert", """
+            layout(location=0) in vec3 position;
+            layout(std140,set=0,binding=8) uniform Scene {
+             mat4 object; mat4 view; mat4 old; mat4 prior;
+            } b;
+            layout(location=0) flat out vec4 point;
+            layout(location=1) out vec4 previous;
+            void main(){
+              if (position.z > %.1f) { point=vec4(0.0); }
+              vec4 world = %s;
+              gl_Position = b.view * world;
+              point = vec4(world.xyz - position.xyz,1.0);
+              previous = b.prior * (b.old * vec4(position,1.0)) - vec4(position,0.0);
+            }
+        """ % (100 + i, current))
+        passes.append(dict(**stage, pc=name, transforms=[
+            dict(input=0, model=block(0), view=block(1)),
+            dict(input=0, model=block(2), view=block(3), historyOutput=1)]))
+    meta["gpuOffsetGroups"] = [dict(name="world", evidence="synthetic world and motion pass family",
+                                    complete=True, passes=passes)]
     tracking = overrides(root, meta, 'tracking')
     assert (len(tracking['Texture']), len(tracking['Shader'])) == (9, 6)
     # Two presentation variants for the first PC shader and one unrelated pipeline.
