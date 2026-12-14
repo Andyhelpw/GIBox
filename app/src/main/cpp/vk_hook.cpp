@@ -965,6 +965,7 @@ struct PublicIni {
   bool textureOnly=false;
   std::optional<uint32_t> originalHash{};
   std::map<std::string,migoto::FuzzyNumber> ranges{};
+  bool tracking=false;
   bool matches(const ms::vkcap::RenderDraw& draw,uint32_t first)const{
    for(const auto& [key,test]:ranges){
     if(draw.opaque())return false;
@@ -980,6 +981,9 @@ struct PublicIni {
  struct Fragment {
   customShader::evidence::Fragment evidence;
   std::vector<Observer> observers;
+  // A single sampled descriptor may distinguish several PC shader variants.
+  // Resolve the original lists once per registry generation.
+  std::unordered_map<uint32_t,std::vector<Observer>> byTexture;
  };
  std::unordered_map<uint32_t,Fragment> fragments;
  struct Vertex {
@@ -1020,6 +1024,7 @@ struct PublicResourceCall {
  struct Hit {const PublicIni::Observer* rule;ms::vkcap::ObservationIdentity id;};
  std::vector<Hit> hits;
  const PublicIni::Fragment* shader=nullptr; // owned by PublicRecording::program
+ const std::vector<PublicIni::Observer>* selected=nullptr;
  std::vector<ms::vkcap::ObservationIdentity> samples;
  std::vector<ms::vkcap::ObservedUniform> fields;
  uintptr_t origin=0;
@@ -1909,6 +1914,7 @@ struct TintDevice {
  size_t publicDiagnostics=0;
  PublicSamples publicSamples;
  std::set<std::string> observationWarnings,observationHits;
+ std::set<std::string> trackingSeen;
  std::map<std::string,float> observedPersist;
  std::map<std::string,std::string> observationSources;
  std::set<std::pair<unsigned,unsigned>> deferredRoutes;
@@ -6282,7 +6288,7 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   const auto saved=T().savedLogic(program->persistFile,"");
   startPublicLogic(*replacement,*program,saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
-  device.observationWarnings.clear();device.observationHits.clear();
+  device.observationWarnings.clear();device.observationHits.clear();device.trackingSeen.clear();
   device.publicSamples.pending.clear();device.publicSamples.status.clear();device.publicSamples.sampleMs=0;
   device.observationSources.clear();
   device.observedPersist=device.publicLogic->persistent();
@@ -6420,8 +6426,14 @@ void captureNativeEvidence(VkCommandBuffer command,ms::vkcap::EvidenceCall call,
   const auto& bind=at->second.second;
   const auto pipeline=compute?bind.compute:bind.pipeline;
   call.command=gpuHandle(command);call.pipeline=gpuHandle(pipeline);
-  if(!T().captureEvidence(call,compute))return;
   const auto& shaders=state.devices.at(at->second.first).shaders;
+  const ms::vkcap::ResourceSlot* sampleSlot=nullptr;
+  if(!compute&&T().publicAudit.enabled){
+   const auto it=shaders.verifiedFragments.find(pipeline);
+   if(it!=shaders.verifiedFragments.end()&&!it->second->byTexture.empty())
+    sampleSlot=&it->second->evidence.textures.front().slot;
+  }
+  if(!T().captureEvidence(call,compute,sampleSlot))return;
   ms::vkcap::ShaderDrawSample sample;
   if(const auto stages=shaders.evidenceStages.find(pipeline);stages!=shaders.evidenceStages.end()){
    const auto load=[&](unsigned index,std::string& entry,std::shared_ptr<const std::vector<uint32_t>>& code){
@@ -6507,7 +6519,7 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
     for(size_t i=0;i<call->samples.size();++i)
      draw.bindings.emplace(shader.evidence.textures.at(i).pc,migoto::Ref::game(call->samples[i].resource.hash));
     const ms::vkcap::ObservationIdentity identity{{{ResourceKind::Shader,0,VK_SHADER_STAGE_FRAGMENT_BIT},shader.evidence.module.crc32c}};
-    for(const auto& rule:shader.observers){
+    for(const auto& rule:call->selected?*call->selected:shader.observers){
      if(rule.filter)draw.call["ps"]=*rule.filter;
      shaderRules.push_back({&rule,call->samples.empty()?identity:call->samples.front()});
     }
@@ -6558,6 +6570,7 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
     const auto reason=engine->observe(section,draw,post,nullptr,debug?&changes:nullptr);
     if(!reason.empty()){warn(section+"："+reason);hit=nullptr;continue;}
     if(T().publicAudit.enabled&&post){
+     if(hit->rule->tracking)device.trackingSeen.insert(section);
      const auto& hitResource=hit->id.resource;
      char hash[9];std::snprintf(hash,sizeof hash,"%08x",hitResource.hash);
      T().publicAudit.once("matched",section+" "+ms::vkcap::resourceSlotName(hitResource.slot)+"="+hash);
@@ -6718,13 +6731,25 @@ struct PublicPass {
       const auto it=projections.find(at->second.second.pipeline);
       if(it==projections.end()||it->second->evidence.module.crc32c!=*fragment)return;
       const auto& shader=*it->second;
+      // A common UI shader is also used by unrelated sprites. Skip those
+      // before allocating a sample list or recording any public command.
+      if(!shader.byTexture.empty()&&std::none_of(resources.begin(),resources.end(),[&](const auto& r){
+       return r.slot==shader.evidence.textures.front().slot&&shader.byTexture.count(r.hash);
+      }))return;
       std::vector<ms::vkcap::ObservationIdentity> samples;
       for(const auto& sample:shader.evidence.textures){
        const auto id=T().sampledObservation(gpuHandle(command),sample.slot,library.textureAliases,resources);
        if(!id)return;
        samples.push_back(*id);
       }
+      const std::vector<PublicIni::Observer>* selected=nullptr;
+      if(!shader.byTexture.empty()){
+       const auto chosen=shader.byTexture.find(samples.front().resource.hash);
+       if(chosen==shader.byTexture.end())return;
+       selected=&chosen->second;
+      }
       if(!resourceCall)resourceCall=std::make_shared<PublicResourceCall>();
+      resourceCall->selected=selected;
       resourceCall->shader=&shader;
       resourceCall->samples=std::move(samples);
       resourceCall->origin=gpuHandle(command);
@@ -7322,6 +7347,7 @@ void auditPublicFrame(TintDevice& dev,migoto::Engine* shared){
  ms::vkcap::PublicAudit::State report;
  if(!shared||!dev.publicIni||!T().publicEnabled){audit.update(report);return;}
  report.active=true;report.tracking=dev.publicIni->trackingRules;report.health=dev.publicIni->healthRules;
+ report.trackingSeen=unsigned(dev.trackingSeen.size());
  const auto read=[&](const char* scope,const char* name,float fallback=0.f){
   const auto* var=shared->privateGlobal(name,scope);
   return var?var->value:fallback;
@@ -15024,6 +15050,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   if(!mapped&&shaderOverride){
    if(pcShader.size()!=16||!commands||!migoto::observationCommands(*commands))continue;
    route.commands=true;route.filter=filter;
+   route.tracking=migoto::lower(section.ns)=="global\\tracking";
    shaderCandidates[pcShader].push_back(std::move(route));
    continue;
   }
@@ -15177,6 +15204,22 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
    const auto found=shaderCandidates.find(mapping.pc);
    if(found==shaderCandidates.end())continue;
    route.observers=found->second;
+   if(entry.at("byTexture").type!=Json::Null){
+    require(mapping.textures.size()==1&&mapping.fields.empty(),"着色器分支需要唯一采样槽");
+    std::set<std::string> registered{mapping.pc};
+    bool primary=false;
+    for(const auto& item:jarr(entry,"byTexture",1,64)){
+     const auto hash=vkcap::drawHash(jstr(item,"hash",8));
+     const auto pc=jstr(item,"shader",16);
+     const auto candidate=shaderCandidates.find(pc);
+     require(hash&&program->resourceObservers.count(*hash)&&candidate!=shaderCandidates.end()&&
+       route.byTexture.emplace(*hash,candidate->second).second,"公共着色器分支冲突或未登记");
+     if(pc==mapping.pc)primary=true;
+     if(registered.insert(pc).second)
+      route.observers.insert(route.observers.end(),candidate->second.begin(),candidate->second.end());
+    }
+    require(primary,"公共着色器缺少主分支");
+   }
    require((!mapping.textures.empty()||!mapping.fields.empty())&&verified.emplace(*android,std::move(route)).second,"公共着色器映射冲突或为空");
   }
   program->fragments=std::move(verified);

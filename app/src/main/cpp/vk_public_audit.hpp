@@ -25,6 +25,7 @@ public:
  struct State {
   bool active=false;
   unsigned tracking=0,health=0; // verified PC shader routes in the registry
+  unsigned trackingSeen=0; // distinct rules executed by submitted draws this session
   std::array<float,6> states{};
   float hp=-1,request=0;
   uint64_t sampleMs=0,accepted=0,rejected=0;
@@ -83,8 +84,8 @@ public:
   }
   char text[432];
   const auto value=[&](unsigned i){return s.tracking&&s.states[i]!=0?'1':s.tracking<6?'?':'0';};
-  std::snprintf(text,sizeof text,"Tracking %u/6  underwater:%c swimming:%c wet:%c\nraining:%c gliding:%c climbing:%c",
-                s.tracking,value(0),value(1),value(2),value(3),value(4),value(5));
+  std::snprintf(text,sizeof text,"Tracking %u/6  underwater:%c swimming:%c wet:%c\nraining:%c gliding:%c climbing:%c  seen:%u",
+                s.tracking,value(0),value(1),value(2),value(3),value(4),value(5),s.trackingSeen);
   std::string tracking=text;
   if(lastState!=tracking){lastState=tracking;append("tracking",tracking);}
   std::snprintf(text,sizeof text,"HPActive=%.0f health=%.6g verified=%u",double(s.request),double(s.hp),s.health);

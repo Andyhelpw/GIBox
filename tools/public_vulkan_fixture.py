@@ -149,6 +149,8 @@ $step = 1
         """ % ((i + 1) / 16))
         if shader:
             stages.append(dict(**info, pc=shader, textures=[dict(slot=0, set=0, binding=5, element=1, region="full")]))
+    # One mobile shader can serve distinct PC rules, selected by the sampled texture.
+    stages[2]["byTexture"] = [dict(hash=tracking["Texture"][i+4], shader=tracking["Shader"][i]) for i in (2, 3)]
     health = overrides(root, meta, "HealthBar")
     assert (len(health["Texture"]), len(health["Shader"])) == (1, 1)
     field = dict(slot=0, element=33, set=0, binding=7, byte=36, predicate="normalized-threshold",

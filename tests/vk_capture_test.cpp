@@ -455,7 +455,7 @@ int main(){
   recorded.allocatedDedicatedBuffer(memory,buffer);
   recorded.bound(buffer,memory,0);
   recorded.pipelineCreated(81,82,{});
-  recorded.descriptorLayout(83,{{0,0}},{{0,1}});
+  recorded.descriptorLayout(83,{{0,0}},{{0,1},{1,1}});
   recorded.descriptorAllocated(84,85,83);
   recorded.descriptorWrite(84,0,0,{ResourceKind::Constant,buffer,4,12});
   const uint64_t sets[]{84};
@@ -515,7 +515,21 @@ int main(){
     assert(recorded.captureEvidence(busy,false));
    }
    busy.pipeline=120;assert(!recorded.captureEvidence(busy,false));
+   // Late HUD: distinct views in one shader must still have a chance to
+   // appear after a saturated scene. Keep the extra work bounded per window.
+   const ResourceSlot icon{ResourceKind::Texture,0,1};
+   recorded.imageCreated(301,1,1,1,1,1,1,4);
+   busy.pipeline=81;
+   for(unsigned i=0;i<33;++i){
+    recorded.imageView(302,301,0,0);
+    recorded.descriptorWrite(84,1,0,{ResourceKind::Texture,302});
+    assert(recorded.captureEvidence(busy,false,&icon)==(i<32));
+    assert(!recorded.captureEvidence(busy,false,&icon));
+   }
    recorded.publicWindow(3);
+   assert(recorded.captureEvidence(busy,false,&icon));
+   recorded.descriptorWrite(84,1,0,{ResourceKind::Texture,0});
+   recorded.viewDestroyed(302);recorded.imageDestroyed(301);
    busy.pipeline=90;assert(!recorded.captureEvidence(busy,false));
    busy.pipeline=120;assert(recorded.captureEvidence(busy,false));
    recorded.publicWindow(4);

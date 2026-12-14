@@ -723,6 +723,7 @@ private:
  uint64_t evidenceSubmissions=0,windowCall=0;
  std::array<std::unordered_set<uint64_t>,2> deferredPipelines;
  std::array<std::unordered_map<uint64_t,unsigned>,2> evidenceUses;
+ std::set<std::tuple<uint64_t,uint64_t,uint64_t>> evidenceSamples;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0,writeSerial=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -1506,13 +1507,14 @@ public:
    evidencePipelines[i].clear();evidenceUses[i].clear();
   }
   windowCall=0;
+  evidenceSamples.clear();
   evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
  }
  bool evidenceActive()const{
   const auto until=evidenceUntil.load(std::memory_order_relaxed);
   return until&&evidenceNow()<until;
  }
- bool captureEvidence(EvidenceCall& call,bool compute){
+ bool captureEvidence(EvidenceCall& call,bool compute,const ResourceSlot* verifiedSample=nullptr){
   std::lock_guard<std::mutex> lock(m);
   if(!evidenceWindow||!call.pipeline)return false;
   const auto now=evidenceNow();
@@ -1521,23 +1523,33 @@ public:
   if(now>=evidenceWindow->endUs)return false;
   if(publicAudit.enabled){
    ++windowCall;
-   if(found==commands.end()||seen.size()>=windowLimit(compute)||deferredPipelines[compute].count(call.pipeline))return false;
+   if(found==commands.end())return false;
    const auto& sets=compute?found->second.compute:found->second.graphics;
-   // UI atlases and bars often use the same pipeline with different
-   // descriptor contents. A pipeline-only key would keep just the first.
-   uint64_t key=call.pipeline;
-   auto mix=[&](uint64_t v){key^=v+0x9e3779b97f4a7c15ull+(key<<6)+(key>>2);};
-   for(const auto& bound:sets.sets)if(bound.handle){
-    mix(bound.handle);mix(bound.generation);
-    const auto d=descriptors.find(bound.handle);
-    if(d!=descriptors.end())mix(d->second.readVersion);
-    for(const auto& it:bound.offsets)mix(it.second);
+   // HUD sprites can arrive after the ordinary scene budget is exhausted.
+   // Reserve a bounded, separate sample per view on proven texture slots.
+   // This records evidence only, never a match or a state transition.
+   if(!compute&&verifiedSample&&verifiedSample->kind==ResourceKind::Texture){
+    if(evidenceSamples.size()>=32)return false;
+    const auto ref=descriptorResource(sets,*verifiedSample);
+    if(!ref||!evidenceSamples.emplace(call.pipeline,ref->handle,ref->generation).second)return false;
+   }else{
+    if(seen.size()>=windowLimit(compute)||deferredPipelines[compute].count(call.pipeline))return false;
+    // UI atlases and bars often use the same pipeline with different
+    // descriptor contents. A pipeline-only key would keep just the first.
+    uint64_t key=call.pipeline;
+    auto mix=[&](uint64_t v){key^=v+0x9e3779b97f4a7c15ull+(key<<6)+(key>>2);};
+    for(const auto& bound:sets.sets)if(bound.handle){
+     mix(bound.handle);mix(bound.generation);
+     const auto d=descriptors.find(bound.handle);
+     if(d!=descriptors.end())mix(d->second.readVersion);
+     for(const auto& it:bound.offsets)mix(it.second);
+    }
+    mix(call.arguments[0]);mix(call.arguments[2]);
+    auto& visits=evidenceUses[compute];
+    // A full set of ordered bars can include stamina, energy and bond.
+    if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
+    ++visits[call.pipeline];
    }
-   mix(call.arguments[0]);mix(call.arguments[2]);
-   auto& visits=evidenceUses[compute];
-   // A full set of ordered bars can include stamina, energy and bond.
-   if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
-   ++visits[call.pipeline];
    if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
    auto& ticket=evidenceOwn[call.command];
    if(!ticket){

@@ -74,6 +74,20 @@ def public_shader_aliases():
                 if not re.fullmatch("[0-9a-f]{8}", pc):
                     raise ValueError("Invalid sampled TextureOverride hash")
             slots.add(texture["slot"])
+        if "byTexture" in item:
+            # Some Android material variants share one PS. The sampled
+            # texture must select exactly one original ShaderOverride.
+            routes = item["byTexture"]
+            if len(slots) != 1 or item.get("fields") or not 1 <= len(routes) <= 64:
+                raise ValueError("Ambiguous public shader texture selection")
+            hashes = set()
+            for row in routes:
+                if (not re.fullmatch("[0-9a-f]{8}", row["hash"]) or row["hash"] in hashes
+                        or not re.fullmatch("[0-9a-f]{16}", row["shader"])):
+                    raise ValueError("Invalid or duplicate public shader texture selector")
+                hashes.add(row["hash"])
+            if item["pc"] not in {row["shader"] for row in routes}:
+                raise ValueError("Missing primary shader texture selector")
         fields = set()
         for field in item.get("fields", []):
             key = (field["slot"], field["element"])

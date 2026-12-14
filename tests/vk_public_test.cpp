@@ -460,22 +460,28 @@ void tracking(Trial& gpu){
  T().publicWindow(0);
  gpu.start();gpu.draw(shaders[0],0);vkCmdEndRenderPass(gpu.cb);check(vkEndCommandBuffer(gpu.cb));
  gpu.present();expect(0); // Recorded and discarded.
+ assert(gpu.live().trackingSeen.empty());
  const auto dropped=T().takeShaderDraws();
  assert(dropped.size()==1&&dropped.front().evidence&&!dropped.front().evidence->recording->submitUs.load());
  T().publicWindow(8);
  gpu.start();gpu.draw(shaders[0],0,0);gpu.finish();gpu.present();expect(0);
  frame({{7,0},{0,9},{2,8}},0); // Wrong shader, wrong element, wrong sampler pair.
  frame({{0,0}},swim|wet);frame({{6,1}},swim|wet);
+ assert(gpu.live().trackingSeen.size()==1);
  frame({{1,5}},underwater|swim|wet);assert(read("wettimeout")==30);
  for(unsigned i=0;i<30;++i){
   // Frame count, not elapsed seconds, controls the timeout.
   gpu.live().logicEpoch-=std::chrono::milliseconds(i%2==0?750:2);
   frame({{0,4}},i<29?wet:0);assert(read("wettimeout")==29-i);
  }
+ frame({{2,8},{0,4}},0);assert(gpu.live().trackingSeen.size()==2);
+ frame({{2,7},{0,4}},wet);assert(gpu.live().trackingSeen.size()==3);
  frame({{2,6},{0,4}},wet);frame({{3,7},{0,4}},wet);frame({{2,6}},0);
+ assert(gpu.live().trackingSeen.size()==4);
  frame({{4,8}},rain);frame({{5,8},{0,3}},rain|glide);frame({{0,2},{0,3}},climb);
  frame({{0,2}},0);frame({{0,3},{1,5},{4,8}},glide|swim|underwater|wet|rain);
  frame({},0);frame({{0,0},{0,0}},swim|wet);frame({},0);
+ assert(T().publicAudit.panelText().find("seen:6")!=std::string::npos);
  // Lose the generation between the command recording and submission. Keep
  // the device object alive for the GPU, but discard its tracker identity.
  gpu.start();gpu.draw(shaders[0],0);
