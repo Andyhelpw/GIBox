@@ -83,6 +83,15 @@ public final class PublicValidationTest {
         if (!draw||!code) throw new AssertionError("missing live export dependency");
     }
     public static void main(String[] args) throws Exception {
+        // An atomic replacement on Android shared storage can return fresh
+        // bytes with the old entry's modification time (or the reverse).
+        long now = 1_800_000_000_000L;
+        if (!Control.recentStatus(now - 300, now - 287_607, now)
+                || Control.recentStatus(now - 15_000, now, now)
+                || Control.recentStatus(now + 1, now, now)
+                || !Control.recentStatus(0, now - 14_999, now)
+                || Control.recentStatus(0, now - 15_000, now))
+            throw new AssertionError("Vulkan key status heartbeat freshness");
         Path game = Files.createTempDirectory("audit-");
         Path root = Files.createDirectory(game.resolve("public-validation"));
         Path latest = root.resolve("latest.txt");

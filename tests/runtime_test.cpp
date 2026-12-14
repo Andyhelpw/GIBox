@@ -175,10 +175,21 @@ int main(){
   assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
   assert(routed.front().seq==2&&routed.front().expires==1900000000000ULL);
   capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3}},{},2,"applied"}}});
+  const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();};
+  const auto before=wall();
   control.poll(1160);
-  const auto feedback=JsonParser(text(shared+"/vulkan-status.json")).parse();
+  const auto path=shared+"/vulkan-status.json";
+  const auto original=text(path);
+  const auto feedback=JsonParser(original).parse();
+  const auto written=feedback.at("writtenAtMs").number;
+  assert(written>=before&&written<=wall());
+  assert(feedback.at("keyResults").at("gpu").at("seq").number==2);
   assert(feedback.at("keyResults").at("gpu").at("result").string=="applied");
   assert(feedback.at("keys").at("gpu").array.front().at("choices").number==3);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  control.poll(1170);
+  assert(text(path)==original); // A clock change alone must not publish every poll.
   write(file,"{");control.poll(1200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   const auto persist=logicPersistFile(shared,"gpu");
@@ -188,7 +199,9 @@ int main(){
   write(file,state(false,3));control.poll(2100);
   write(file,state(true,3));control.poll(2200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
-  assert(JsonParser(text(shared+"/vulkan-status.json")).parse().at("active").boolean);
+  assert(JsonParser(text(path)).parse().at("active").boolean);
+  const auto idle=JsonParser(text(path)).parse().at("writtenAtMs").number;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
   // Loading screens can suspend Runtime ticks while the Vulkan queue keeps
   // presenting. Only the independent control loop polls during this interval.
   capture.inspectResources=true;
@@ -198,6 +211,7 @@ int main(){
    control.poll(3000+i*1000);
    assert(capture.takeImageSamples().empty());
   }
+  assert(JsonParser(text(path)).parse().at("writtenAtMs").number>idle);
   const auto samples=text(shared+"/GIBox Log.txt");
   size_t windows=0;
   for(auto pos=samples.find("vulkan-image-resource uploads=1 ");pos!=std::string::npos;

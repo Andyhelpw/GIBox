@@ -836,6 +836,20 @@ void scopedOffset(Trial& gpu,VkPipeline pipeline){
   assert(!hp->value);
  }
  gpu.drop(ib);
+ // Feed the App's numbered selections through the same Present queue as
+ // other mods. The reply must identify the press even on a repeated choice.
+ uint64_t seq=100;
+ for(int step:{0,1,2,3,4,5,6,7,7}){
+  ++seq;
+  T().queueSkinKeys({{selected.front(),key->name,0,step,0,false,seq,0}});
+  gpu.present();
+  const auto snapshot=T().logicStatus();
+  const auto& reply=snapshot.at(selected.front());
+  assert(reply.seq==seq&&reply.result=="applied");
+  assert(reply.variables.at("$step")==step);
+  assert(reply.keys.size()==1&&reply.keys.front().current==step&&reply.keys.front().choices==8);
+ }
+ std::cout<<"Public key receipts PASS: eight choices and repeat through Present"<<std::endl;
  std::cout<<"Public IB overlay PASS: indexed GPU draw, firstIndex, active and passive callers, pose-gate inputs and restore"<<std::endl;
 }
 void offsets(Trial& gpu){

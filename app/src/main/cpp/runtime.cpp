@@ -476,7 +476,14 @@ struct VulkanControl::Impl {
    const auto status=logicStatusJson("{\"active\":true}",control.ctl);
    if(status!=lastStatus||now>=statusAt){
     std::filesystem::create_directories(shared);
-    writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
+    // Android's shared storage can expose the previous inode's mtime after a
+    // rename. Publish the heartbeat in the same snapshot as the key receipts.
+    // Keep it out of the change comparison so idle polls do not rewrite it.
+    const auto written=std::chrono::duration_cast<std::chrono::milliseconds>(
+       std::chrono::system_clock::now().time_since_epoch()).count();
+    writeAtomic(shared+"/vulkan-status.json",status.substr(0,status.size()-1)+
+       ",\"writtenAtMs\":"+std::to_string(written)+"}");
+    lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
    evidence.poll(capture,shared,now);

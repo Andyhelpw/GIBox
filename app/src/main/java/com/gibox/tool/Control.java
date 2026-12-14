@@ -202,20 +202,39 @@ public final class Control {
 
         @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches, available, choices); }
     }
-    public static Status status(String pkg) {
+    public static Status status(String pkg) { return status(shared(pkg), null, 0); }
+
+    static boolean recentStatus(long writtenAt, long modified, long now) {
+        long published = writtenAt == 0 ? modified : writtenAt;
+        return published > 0 && published <= now && now - published < 15_000L;
+    }
+
+    static Status status(File directory, String pendingModel, long pendingSeq) {
         Status st = new Status();
         JSONObject j = new JSONObject();
         try {
-            j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
+            j = new JSONObject(new String(Files.readAllBytes(new File(directory, "status.json").toPath()), StandardCharsets.UTF_8));
             st.loaded = true; st.state = j.optString("state", ""); st.detail = j.optString("detail", ""); st.scan = j.optString("scan", ""); st.model = j.optString("model", ""); st.characterId = j.optInt("characterId", 0);
             JSONArray a = j.optJSONArray("models"); if (a != null) for (int i = 0; i < a.length(); i++) st.models.add(a.optString(i));
             st.boneRefreshRequest = j.optLong("boneRefreshRequest", 0); st.boneRefreshCharacter = j.optInt("boneRefreshCharacter", 0);
             st.boneRefreshState = j.optString("boneRefreshState", ""); st.boneRefreshDetail = j.optString("boneRefreshDetail", "");
         } catch (Exception ignored) {}
         try {
-            File vulkan = new File(shared(pkg), "vulkan-status.json");
-            if (System.currentTimeMillis() - vulkan.lastModified() < 15_000L)
-                j = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+            File vulkan = new File(directory, "vulkan-status.json");
+            JSONObject snapshot = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+            long writtenAt = snapshot.optLong("writtenAtMs", 0);
+            if (recentStatus(writtenAt, writtenAt == 0 ? vulkan.lastModified() : 0, System.currentTimeMillis())) {
+                j = snapshot;
+            } else if (writtenAt == 0 && pendingModel != null && pendingSeq > 0) {
+                // Older runtimes have no heartbeat. Accept only the receipt
+                // for this press, never the stale live variables or presets.
+                JSONObject results = snapshot.optJSONObject("keyResults");
+                JSONObject result = results == null ? null : results.optJSONObject(pendingModel);
+                if (result != null && result.optLong("seq", 0) == pendingSeq) {
+                    st.keySequences.put(pendingModel, pendingSeq);
+                    st.keyResults.put(pendingModel, result.optString("result", ""));
+                }
+            }
         } catch (Exception ignored) {}
         try {
             JSONObject keys = j.optJSONObject("keys");
