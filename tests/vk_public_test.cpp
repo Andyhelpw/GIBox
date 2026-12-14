@@ -479,6 +479,9 @@ void tracking(Trial& gpu){
  frame({{2,6},{0,4}},wet);frame({{3,7},{0,4}},wet);frame({{2,6}},0);
  assert(gpu.live().trackingSeen.size()==4);
  frame({{4,8}},rain);frame({{5,8},{0,3}},rain|glide);frame({{0,2},{0,3}},climb);
+ // The mobile jump icon is also visible on land. Only the two icons
+ // together in one Present interval mean climbing, in either draw order.
+ frame({{0,2}},0);frame({{0,3}},glide);frame({{0,3},{0,2}},climb);
  frame({{0,2}},0);frame({{0,3},{1,5},{4,8}},glide|swim|underwater|wet|rain);
  frame({},0);frame({{0,0},{0,0}},swim|wet);frame({},0);
  assert(T().publicAudit.panelText().find("seen:6")!=std::string::npos);

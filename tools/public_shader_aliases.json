@@ -7,7 +7,7 @@
       "crc32": "d9586b1a",
       "bytes": 1368,
       "entry": "main",
-      "evidence": "CN Adreno 750, submitted HUD _MainTex: full Btn_Dive_Down and Btn_Swim sprites sampled together. Button icons on land excluded by filter_index.",
+      "evidence": "CN Adreno 750, submitted HUD _MainTex. Full Btn_Swim and Btn_Dive_Down sprites, Btn_Down alone, Btn_Down with Btn_Jump, and Btn_Jump alone on land. Tracking.ini combines the per-frame icon checks.",
       "textures": [
         {
           "slot": 0,

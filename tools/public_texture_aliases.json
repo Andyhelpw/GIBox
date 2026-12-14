@@ -20,5 +20,7 @@
   {"pc": "46d6aa04", "android": "7db27917", "format": 165, "width": 128, "height": 128, "mips": 1, "asset": "Btn_Dive_Down", "sha256": "925d46d5aa7e19a8fd30149892b06e093b4fda9cbe069267dde7cc7857b05d92"},
   {"pc": "45cbdd97", "android": "1c78b88e", "format": 165, "width": 100, "height": 100, "mips": 1, "asset": "Btn_Swim", "sha256": "5623e8c8e675b53b3a31891d3ff717ecfa1a042aa1d4196b4e81f789d504280d"},
   {"pc": "cb888b02", "android": "6b829dc2", "format": 166, "width": 128, "height": 128, "mips": 8, "asset": "Eff_Liquid_Water_Drops_01", "sha256": "0fe80a3f382d363259da3273a2f616c46b9ae5d5757bd5e67a33be2353bf9ce2"},
-  {"pc": "7c273609", "android": "df4a3e7e", "format": 166, "width": 128, "height": 128, "mips": 8, "asset": "Eff_Liquid_Water_Drops_02", "sha256": "243004fe8303e57d355a868e9c6197dc42de5617bbdb02cdf47a355fa6eaa9d9"}
+  {"pc": "7c273609", "android": "df4a3e7e", "format": 166, "width": 128, "height": 128, "mips": 8, "asset": "Eff_Liquid_Water_Drops_02", "sha256": "243004fe8303e57d355a868e9c6197dc42de5617bbdb02cdf47a355fa6eaa9d9"},
+  {"pc": "85e1715d", "android": "30651224", "format": 165, "width": 116, "height": 116, "mips": 1, "asset": "Btn_Down", "sha256": "8053dc795bbe07a94d204a43cb74202e5d825993e4485a5bc54b3732a9dfdce2"},
+  {"pc": "d53e4aec", "android": "99502975", "format": 165, "width": 100, "height": 100, "mips": 1, "asset": "Btn_Jump", "sha256": "da28ed7cf97d92f201bdb54723b43963db6599742a1647359e8d8588a9ef89dc"}
 ]
