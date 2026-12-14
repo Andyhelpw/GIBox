@@ -25,6 +25,7 @@ internal val features = listOf(
     Feature("公共组件验证","Tracking HealthBar Offset 验证",Screen.Debug,Glyph.Wrench),
     Feature("游戏内验证面板","公共组件 状态 显示",Screen.Debug,Glyph.Wrench),
     Feature("生成公共组件测试 MOD","Tracking HealthBar Offset 测试包",Screen.Debug,Glyph.Parcel),
+    Feature("实机验收步骤","Tracking HealthBar Offset 验证 说明",Screen.Debug,Glyph.Wrench),
     Feature("导出公共组件验证包","Shader 采集 下载 诊断",Screen.Debug,Glyph.Share),
     Feature("逐个切换按钮","上一个 下一个 按键",Screen.Debug,Glyph.Wrench),
     Feature("分享日志文件","日志 导出",Screen.Log,Glyph.Share),
