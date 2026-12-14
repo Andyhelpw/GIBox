@@ -495,8 +495,31 @@ int main(){
    assert(otherDraw.recording==firstDraw.recording&&otherDraw.window->label=="public-0");
    recorded.bindDescriptors(first,false,82,0,sets,1,&dynamic,1);
    recorded.executeCommands(98,first);
-   recorded.submitted(98);
+   recorded.submitted(98,901);
    assert(firstDraw.recording->submitUs.load()>=firstDraw.atUs);
+   assert(firstDraw.recording->queue==901&&firstDraw.recording->submittedCount.load()==1);
+   assert(firstDraw.windowCall==1&&otherDraw.windowCall==3);
+   const auto order=firstDraw.recording->submittedOrder;
+   recorded.submitted(98,902);
+   assert(firstDraw.recording->submittedCount.load()==2&&firstDraw.recording->queue==901&&
+          firstDraw.recording->submittedOrder==order);
+   // Same descriptors, new content: the next unsaturated window must sample it.
+   recorded.publicWindow(1);
+   EvidenceCall again{};again.command=first;again.pipeline=81;
+   assert(recorded.captureEvidence(again,false));
+   // Early passes fill the window. The following window must reach late HUD draws.
+   recorded.publicWindow(2);
+   EvidenceCall busy{};busy.command=first;
+   for(unsigned i=0;i<48;++i){
+    busy.pipeline=90+i/16;busy.arguments[2]=i%16;
+    assert(recorded.captureEvidence(busy,false));
+   }
+   busy.pipeline=120;assert(!recorded.captureEvidence(busy,false));
+   recorded.publicWindow(3);
+   busy.pipeline=90;assert(!recorded.captureEvidence(busy,false));
+   busy.pipeline=120;assert(recorded.captureEvidence(busy,false));
+   recorded.publicWindow(4);
+   busy.pipeline=90;assert(recorded.captureEvidence(busy,false));
    recorded.beginCommands(98);
    recorded.publicWindow(8);
    recorded.bindPipeline(98,false,81);

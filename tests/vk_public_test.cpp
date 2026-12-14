@@ -1,10 +1,15 @@
 // Actual offscreen Vulkan commands. Only presentation is simulated, after the
 // queue submission. Fixture aliases point at generated shaders, never the APK.
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <ctime>
+#include <unistd.h>
 extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include "../app/src/main/cpp/vk_hook.cpp"
 
@@ -12,6 +17,18 @@ namespace {
 constexpr unsigned extent=32;
 void check(::VkResult status){
  if(status!=VK_SUCCESS){std::cerr<<"Vulkan result "<<status<<std::endl;std::abort();}
+}
+// Save exactly what the driver receives, including variants constructed on
+// the pipeline worker. Benchmarks run without this test-only callback.
+VKAPI_ATTR ::VkResult VKAPI_CALL saveModule(VkDevice device,const VkShaderModuleCreateInfo* info,
+                                            const VkAllocationCallbacks* allocator,VkShaderModule* module){
+ static std::atomic<unsigned> serial{0};
+ const std::string root=std::getenv("GIBOX_TEST_MODULES");
+ std::ofstream file(root+"/"+std::to_string(++serial)+".spv",std::ios::binary);
+ file.write(reinterpret_cast<const char*>(info->pCode),info->codeSize);
+ file.close();
+ assert(file);
+ return vkCreateShaderModule(device,info,allocator,module);
 }
 struct Pixel {float r,g,b,a;};
 struct Buffer {VkBuffer value{};VkDeviceMemory memory{};void* map=nullptr;};
@@ -31,7 +48,8 @@ struct Trial {
  std::array<Image,11> images{};
  std::array<VkDescriptorSet,11> sets{};
  Buffer constants{},transfer{};
- unsigned stride=256;
+ unsigned stride=256,timestampBits=0;
+ uint64_t allocationBytes=0;
  void bindUniform(Buffer& source){
   for(auto set:sets){
    const VkDescriptorBufferInfo range{source.value,stride,48};
@@ -55,6 +73,7 @@ struct Trial {
   const ::VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,bytes,use,VK_SHARING_MODE_EXCLUSIVE,0,nullptr};
   check(vkCreateBuffer(device,&ci,nullptr,&b.value));
   VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,b.value,&req);
+  allocationBytes+=req.size;
   const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,req.size,
    memoryType(req,VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
   check(vkAllocateMemory(device,&ai,nullptr,&b.memory));check(vkBindBufferMemory(device,b.value,b.memory,0));
@@ -73,6 +92,7 @@ struct Trial {
    {width,width,1},1,1,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,use,VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
   check(vkCreateImage(device,&ci,nullptr,&i.value));
   VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,i.value,&req);
+  allocationBytes+=req.size;
   const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,req.size,memoryType(req,0)};
   check(vkAllocateMemory(device,&ai,nullptr,&i.memory));check(vkBindImageMemory(device,i.value,i.memory,0));
   T().imageCreated(gpuHandle(i.value),width,width,1,1,1,1,format==VK_FORMAT_R8G8B8A8_UNORM?4:16,format,2,1,1,use);
@@ -167,6 +187,7 @@ struct Trial {
   std::vector<VkQueueFamilyProperties> families(n);vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,families.data());
   while(family<n&&!(families[family].queueFlags&VK_QUEUE_GRAPHICS_BIT))++family;
   if(family==n)return false;
+  timestampBits=families[family].timestampValidBits;
   const float priority=1;
   const VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,nullptr,0,family,1,&priority};
   uint32_t countExt=0;check(vkEnumerateDeviceExtensionProperties(physical,nullptr,&countExt,nullptr));
@@ -186,7 +207,9 @@ struct Trial {
   LOAD(CreateImageView);LOAD(DestroyImageView);LOAD(CreateDescriptorSetLayout);LOAD(DestroyDescriptorSetLayout);
   LOAD(CreatePipelineLayout);LOAD(DestroyPipelineLayout);LOAD(AllocateDescriptorSets);LOAD(UpdateDescriptorSets);
   LOAD(CreateShaderModule);LOAD(DestroyShaderModule);LOAD(CreateGraphicsPipelines);LOAD(DestroyPipeline);
+  if(std::getenv("GIBOX_TEST_MODULES"))tintCreateShaderModule=saveModule;
   LOAD(CreateDescriptorPool);
+  LOAD(AllocateCommandBuffers);LOAD(FreeCommandBuffers);
   LOAD(CmdBindPipeline);LOAD(CmdBindDescriptorSets);
   #undef LOAD
   #define UP(F) up##F=vk##F
@@ -306,6 +329,98 @@ struct Trial {
   vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
  }
 };
+// Fixed offscreen schedule. Timing and waits are exclusively test-side.
+// Present runs the real public CPU phase without a window-system swapchain.
+void measure(Trial& gpu,const std::string& mode){
+ const bool disabled=mode=="off",diagnostic=mode=="trace";
+ assert(disabled||diagnostic||mode=="on");
+ const std::vector<std::string> mods{"SharedConsumer"};
+ ms::vkhook::stageVulkanRegistry(gpu.root,mods,{});
+ for(const auto& event:ms::vkhook::publishVulkanRegistry(!disabled,mods,{},"original"))std::cerr<<event<<std::endl;
+ gpu.live().catalogVersion=T().registryVersion;
+ if(!disabled){
+  assert(texturePrograms.size()==1&&texturePrograms.front().original);
+  const auto& program=texturePrograms.front();
+  assert(program.original->publicIni&&program.original->presentPre);
+  auto& running=gpu.live().textureLogic[{textureKey(0),true}];
+  syncTextureLogic(gpu.live(),running,program,0,true);
+ }
+ static unsigned dispatches=0;
+ upCmdDispatch=+[](VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){++dispatches;vkCmdDispatch(cmd,x,y,z);};
+ gpuCmdDispatchIndirect=+[](VkCommandBuffer cmd,VkBuffer buf,VkDeviceSize offset){++dispatches;vkCmdDispatchIndirect(cmd,buf,offset);};
+ const auto shader=gpu.pipeline("sample0.frag");
+ const auto unrelated=gpu.pipeline("sample7.frag");
+ constexpr unsigned warm=100,frames=800,draws=32;
+ const unsigned bits=gpu.timestampBits;
+ VkQueryPool queries{};
+ if(bits){
+  const VkQueryPoolCreateInfo pool{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,2,0};
+  check(vkCreateQueryPool(gpu.device,&pool,nullptr,&queries));
+ }
+ const auto micros=[](){
+  timespec time{};
+  if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&time))std::abort();
+  return time.tv_sec*1e6+time.tv_nsec*.001;
+ };
+ const auto resident=[](){
+  long total=0,used=0;
+  if(auto* f=std::fopen("/proc/self/statm","r")){
+   if(std::fscanf(f,"%ld %ld",&total,&used)!=2)used=0;
+   std::fclose(f);
+  }
+  return used*sysconf(_SC_PAGESIZE)/1024;
+ };
+ std::vector<double> present,graphics,record;
+ for(auto* samples:{&present,&graphics,&record})samples->reserve(frames);
+ unsigned retained=0;
+ const auto before=resident();
+ for(unsigned frame=0;frame<warm+frames;frame++){
+  if(diagnostic&&(frame%120)==0){T().publicWindow(frame);retained+=unsigned(T().takeShaderDraws().size());}
+  const auto start=micros();
+  gpu.begin();
+  if(queries){
+   vkCmdResetQueryPool(gpu.cb,queries,0,2);
+   vkCmdWriteTimestamp(gpu.cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
+  }
+  gpu.start(false);
+  for(unsigned i=0;i<draws;++i)gpu.draw(i==draws-1?shader:unrelated,i==draws-1?0:9);
+  vkCmdEndRenderPass(gpu.cb);
+  if(queries)vkCmdWriteTimestamp(gpu.cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,1);
+  const auto recorded=micros()-start;
+  gpu.send();
+  const auto then=micros();
+  gpu.present();
+  const auto elapsed=micros()-then;
+  if(frame<warm)continue;
+  present.push_back(elapsed);record.push_back(recorded);
+  if(queries){
+   uint64_t stamp[2]{};
+   check(vkGetQueryPoolResults(gpu.device,queries,0,2,sizeof stamp,stamp,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT));
+   const auto mask=bits<64?(uint64_t(1)<<bits)-1:~uint64_t(0);
+   graphics.push_back(double((stamp[1]-stamp[0])&mask)*double(gpu.properties.limits.timestampPeriod)/1000.);
+  }
+ }
+ if(!disabled){
+  auto& engine=gpu.live().textureLogic.at({textureKey(0),true}).engine();
+  const auto* count=engine.privateGlobal("$frames",texturePrograms.front().original->mainNs);
+  assert(count&&count->value==warm+frames);
+ }else{assert(gpu.live().textureLogic.empty());}
+ if(queries)vkDestroyQueryPool(gpu.device,queries,nullptr);
+ if(diagnostic)retained+=unsigned(T().takeShaderDraws().size());
+ const auto stats=[](std::vector<double>& samples){
+  if(samples.empty())return std::string("null");
+  std::sort(samples.begin(),samples.end());
+  double sum=0;for(double n:samples)sum+=n;
+  return "["+std::to_string(sum/samples.size())+","+std::to_string(samples[samples.size()/2])+","+
+         std::to_string(samples[(samples.size()*95-1)/100])+"]";
+ };
+ std::cout<<"BENCH {\"mode\":\""<<mode<<"\",\"frames\":"<<frames<<",\"warmup\":"<<warm<<",\"drawsPerFrame\":"<<draws
+          <<",\"times\":\"mean,median,p95\",\"presentCpuUs\":"<<stats(present)<<",\"recordCpuUs\":"<<stats(record)
+          <<",\"gpuUs\":"<<stats(graphics)<<",\"variants\":"<<gpu.live().shaders.cached.size()
+          <<",\"dispatches\":"<<dispatches<<",\"captures\":"<<retained<<",\"readbacks\":"<<gpu.live().publicSamples.transfers
+          <<",\"readbackBytes\":"<<gpu.live().publicSamples.transfers*4<<",\"gpuAllocBytes\":"<<gpu.allocationBytes
+          <<",\"rssStartKiB\":"<<before<<",\"rssEndKiB\":"<<resident()<<"}"<<std::endl;
+}
 void tracking(Trial& gpu){
  std::array<VkPipeline,8> shaders{};
  for(unsigned i=0;i<shaders.size();++i)shaders[i]=gpu.pipeline("sample"+std::to_string(i)+".frag");
@@ -463,12 +578,36 @@ $\global\HealthBar\HPActive = 1
  activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
  assert(gpu.finish()[0].r==fraction);expect(fraction,2);
  assert(samples.transfers==2&&samples.pages.size()==1);
+ // The game's next CB only knows about its fragment read. It can overwrite
+ // the same UBO without a host wait. Our copy must observe the *old* bar.
+ activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ vkCmdEndRenderPass(gpu.cb);check(tintOnEndCommandBuffer(gpu.cb));
+ VkCommandBuffer update{};
+ const VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,gpu.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+ check(tintOnAllocateCommandBuffers(gpu.device,&ai,&update));
+ const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
+ check(vkBeginCommandBuffer(update,&bi));T().beginCommands(gpuHandle(update));tintBegin(update,bi.flags);
+ vkCmdPipelineBarrier(update,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,0,nullptr);
+ const float next=.3125f;
+ vkCmdUpdateBuffer(update,gpu.transfer.value,gpu.stride*2+36,4,&next);
+ T().updated(gpuHandle(update),gpuHandle(gpu.transfer.value),gpu.stride*2+36,4,&next);
+ vkCmdPipelineBarrier(update,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,1,&visible,0,nullptr,0,nullptr);
+ check(tintOnEndCommandBuffer(update));
+ const VkCommandBuffer batch[]{gpu.cb,update};
+ const VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,2,batch,0,nullptr};
+ check(vkQueueSubmit(gpu.queue,1,&si,gpu.fence));
+ for(auto command:batch)submittedCommand(gpu.queue,command);
+ check(vkWaitForFences(gpu.device,1,&gpu.fence,VK_TRUE,10000000000ull));check(vkResetFences(gpu.device,1,&gpu.fence));
+ expect(fraction,2);tintOnFreeCommandBuffers(gpu.device,gpu.pool,1,&update);
+ activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
+ assert(gpu.finish()[0].r==next);expect(next,2);
+ assert(samples.transfers==6&&samples.pages.size()==1);
  // Invalidate before Present. No later frame may receive this sample.
  const auto before=samples.accepted;
  activate();gpu.start();gpu.draw(bar,9);gpu.draw(bar,9,3,1);
- gpu.finish();gpu.bindUniform(gpu.constants);expect(fraction,2);
+ gpu.finish();gpu.bindUniform(gpu.constants);expect(next,2);
  assert(before==samples.accepted&&samples.pending.empty()&&samples.pages.size()==1);
- activate(false);fill(.125f);expect(fraction,2);
+ activate(false);fill(.125f);expect(next,2);
  std::cout<<"HealthBar offscreen PASS: 5 ratios, dynamic offsets, changed order, extra bars, copies, CPU and GPU; samples="
           <<samples.accepted<<" rejected="<<samples.rejected<<" transfers="<<samples.transfers<<" bytes="<<4*samples.transfers<<std::endl;
 }
@@ -489,7 +628,10 @@ void probeIni(migoto::Engine& engine,const std::string& ns,uint32_t ib,unsigned 
  original.bindings["ib"]=migoto::Ref::game(ib);original.checks={"ib"};
  auto* request=engine.global("$hpactive","global\\healthbar");
  assert(request);
- const auto active=request->value;
+ auto* face=engine.global("$faceoffset","global\\offset");
+ assert(face);
+ const auto active=request->value,initialFace=face->value;
+ face->value=.25f; // Simulate another caller's persistent faceOffset between draws.
  const float vertical[]={0,.1f,-.1f,.5f,-.5f,.1f,0,0};
  for(unsigned i=0;i<8;++i){
   request->value=0; // caller-side setup, emulating the preceding HealthBar post
@@ -509,9 +651,9 @@ void probeIni(migoto::Engine& engine,const std::string& ns,uint32_t ib,unsigned 
   assert(!result.unsupported&&!result.matched.empty()&&request->value==float(i!=7));
   const auto& offset=result.shaderRegex.offset;
   assert(offset.params[0]==vertical[i]&&offset.params[1]==(i==5?.5f:0.f));
-  assert(!read("global\\offset","$active")&&!read("global\\offset","$faceoffset"));
+  assert(!read("global\\offset","$active")&&read("global\\offset","$faceoffset")==.25f);
  }
- request->value=active;
+ face->value=initialFace;request->value=active;
  std::cout<<"Shared validation INI PASS: eight live presets, scoped IB, HP requests, published states and Offset cleanup"<<std::endl;
 }
 void publicProbe(Trial& gpu){
@@ -536,6 +678,159 @@ void publicProbe(Trial& gpu){
  assert(!rules.empty());
  probeIni(running.engine(),program.original->mainNs,*ms::vkcap::drawHash(rules.front().at("hash").string),
           unsigned(rules.front().at("first").number));
+}
+// Both callers share the installed INI and its post lists. The ORFix API
+// consumes the three saved material references before Clear. No assumption
+// about Android lighting or original pass membership is made by this test.
+void componentSnapshots(Trial& gpu){
+ auto shared=publicLogic(gpu.live(),publicObservers);
+ const std::string ini=R"ini(
+[ResourceGeometry]
+[ResourcePaint]
+[ResourceLight]
+[ResourceNormal]
+[ResourceMask]
+[TextureOverrideSurface]
+hash = 13572468
+handling = skip
+ib = ResourceGeometry
+Resource\GIMI\Diffuse = ref ResourcePaint
+Resource\GIMI\LightMap = ref ResourceLight
+Resource\GIMI\NormalMap = ref ResourceNormal
+run = CommandList\GIMI\SetTextures
+$\global\offset\offset = 0.1
+run = CommandList\global\offset\Offset
+ps-t69 = ResourceMask
+$\TexFx\glow = 0.5
+$\TexFx\bloom = 0.75
+$\TexFx\alpha = 1
+run = CommandList\TexFx\T
+drawindexed = 3, 0, 0
+ps-t69 = null
+$\global\offset\offset = -0.5
+run = CommandList\global\offset\Offset
+drawindexed = 3, 3, 0
+)ini";
+ ms::LogicSpec spec;spec.files.push_back({"","",ini});
+ spec.resources={{"resourcegeometry","mesh"},{"resourcepaint","paint"},{"resourcelight","light"},{"resourcenormal","normal"}};
+ auto& fields=spec.parts["Surface"];
+ fields.push_back({"ib","Surface","ib"});
+ for(auto name:{"diffuse","lightmap","normalmap"}){
+  auto slot=std::string("mat-")+name;
+  spec.materialCalls["commandlist\\gimi\\settextures"][slot]=std::string("resource\\gimi\\")+name;
+  fields.push_back({slot,"Surface",slot});
+ }
+ migoto::Engine raw;raw.linkPublic(shared);raw.materialCalls=spec.materialCalls;
+ raw.load({{"",ini}},true);raw.start();
+ ms::LogicDriver skin(spec,{},ms::LogicDriver::Source::VulkanModel,{},shared);
+ migoto::DrawInfo input;input.live=true;input.shaderRegex=true;input.offsetRegex=true;
+ input.callerGeometry=migoto::DrawArguments{true,6,1,0};
+ input.call={{"first_index",0},{"index_count",6},{"instance_count",1},{"first_instance",0}};
+ input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x13572468);
+ for(bool outline:{false,true}){
+  input.shaderRegexOutline=outline;
+  auto result=raw.draw(input);
+  for(const auto& error:result.unsupportedCommands)std::cerr<<error<<std::endl;
+  assert(!result.unsupported&&result.skip&&result.draws.size()==2);
+  auto live=input;live.packedMaterials=true;
+  auto packed=skin.drawLive("Surface",live);
+  for(const auto& error:packed.unsupported)std::cerr<<error<<std::endl;
+  assert(!packed.original&&packed.packed==2&&packed.effects.size()==2);
+  for(unsigned i=0;i<2;++i){
+   auto& draw=result.draws[i];
+   assert(draw.bindings.at("mat-diffuse")==migoto::Ref::mod("resourcepaint"));
+   assert(draw.bindings.at("mat-lightmap")==migoto::Ref::mod("resourcelight"));
+   assert(draw.bindings.at("mat-normalmap")==migoto::Ref::mod("resourcenormal"));
+   const auto& effect=packed.effects[i];
+   assert(draw.shaderRegex.offset==effect.offset&&effect.offset.params[0]==(i?-.5f:.1f));
+   assert(draw.shaderRegex.textures==effect.textures&&draw.shaderRegex.params==effect.params);
+   assert(draw.shaderRegex.transparency==effect.transparency);
+  }
+  const auto& first=packed.effects.front();
+  assert(first.textures[0]==migoto::Ref::mod("resourcemask")&&first.transparency);
+  assert(first.params[1]==.5f&&first.params[2]==.75f);
+  assert(!shared->global("$active","global\\offset")->value);
+  assert(!shared->global("$offset","global\\offset")->value);
+ }
+ std::cout<<"Public command snapshots PASS: Offset, TexFx and ORFix API across raw and packed draws"<<std::endl;
+}
+// Select the real validation package through the live key table, then obtain
+// the INI match from an actual IB upload and execute the planned pipeline.
+void scopedOffset(Trial& gpu,VkPipeline pipeline){
+ const std::vector<std::string> selected{"GIBox-Public-Test"};
+ ms::vkhook::stageVulkanRegistry(gpu.root,selected,{});
+ ms::vkhook::publishVulkanRegistry(true,selected,{}, "original");
+ auto& dev=gpu.live();dev.catalogVersion=T().registryVersion;
+ assert(texturePrograms.size()==1&&texturePrograms[0].original&&texturePrograms[0].original->offsetRegex);
+ auto& running=dev.textureLogic[{textureKey(0),true}];
+ syncTextureLogic(dev,running,texturePrograms.front(),0,true);
+ auto keys=running.engine().keyStates();
+ auto key=std::find_if(keys.begin(),keys.end(),[](const auto& k){return k.choices==8;});
+ assert(key!=keys.end());
+ const uint16_t indices[]={0,0,0,0,1,2,3,4,5};
+ auto ib=gpu.buffer(sizeof(indices),VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+ std::memcpy(ib.map,indices,sizeof indices);
+ const auto hash=ms::vkcap::crc32c(0,reinterpret_cast<const uint8_t*>(indices),sizeof(indices));
+ assert(textureIBPrograms.count(hash)||textureHashPrograms.count(hash));
+ cmdDrawIndexed=+[](void* cb,uint32_t n,uint32_t instances,uint32_t first,int32_t base,uint32_t start){
+  vkCmdDrawIndexed(static_cast<VkCommandBuffer>(cb),n,instances,first,base,start);
+ };
+ for(int step:{1,2,6,7}){
+  running.engine().keySelect(key->name,step);
+  running.engine().frame(10.+.1*step);
+  const auto* hp=running.engine().global("$hpactive","global\\healthbar");
+  gpu.start();
+  const VkDeviceSize zero=0;
+  const auto id=gpuHandle(gpu.cb);
+  uint32_t dynamic=0;
+  tintOnCmdBindPipeline(gpu.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+  tintOnCmdBindDescriptorSets(gpu.cb,VK_PIPELINE_BIND_POINT_GRAPHICS,gpu.layout,0,1,&gpu.sets[0],1,&dynamic);
+  vkCmdBindVertexBuffers(gpu.cb,0,1,&gpu.vertices.value,&zero);
+  vkCmdBindIndexBuffer(gpu.cb,ib.value,0,VK_INDEX_TYPE_UINT16);
+  T().indexBound(gpuHandle(ib.value),0,id,VK_INDEX_TYPE_UINT16);
+  const auto current=[&](uint32_t first){
+   ms::vkcap::RenderDraw draw{true,6,1,first,0,0};
+   T().drawIndexed(id,6,1,first,0,0,nullptr,&draw.indices);
+   assert(std::any_of(draw.indices.begin(),draw.indices.end(),[hash](const auto& i){return i.hash==hash;}));
+   return planTextureDraw(gpu.cb,draw);
+  };
+  const auto wrong=current(0);
+  assert(!wrong||wrong->passive());
+  auto plan=current(3);
+  const float dy=step==1?.1f:step==2?-.1f:0.f;
+  if(dy!=0){
+   if(!plan||!plan->offsetOnly()){
+    for(const auto& e:T().takeTextureEvents())std::cerr<<e.first<<" "<<e.second<<std::endl;
+    std::cerr<<"scoped offset step="<<step<<" prepared="<<bool(plan)<<" pipeline="<<bool(plan&&plan->pipeline)
+             <<" sets="<<(plan?plan->bindings.size():0)<<" HP="<<hp->value<<" recorded="<<dev.pipelines.count(pipeline)<<std::endl;
+   }
+   assert(plan&&plan->offsetOnly()&&plan->callerOffset->params[0]==dy);
+   ms::LogicDriver::LiveDraw model;
+   model.total=3;model.instances.resize(3);
+   model.instances[1].procedural=migoto::DrawArguments{false,3,1,0};
+   model.dispatches.emplace(2,migoto::IssuedDraw{});
+   model.texFxRequests.resize(1);model.texFxRequests.front().nativeGeometry=true;
+   inheritCallerOffset(model,*plan->callerOffset);
+   assert(model.callerEffect.offset.params[0]==dy&&model.effects[0].offset.params[0]==dy);
+   assert(model.texFxRequests.front().issued.shaderRegex.offset.params[0]==dy);
+   assert(!model.effects[1].offset.enabled()&&!model.effects[2].offset.enabled());
+   recordRegexDraw(gpu.cb,{true,6,1,3,0,0},{plan->pipeline,plan->bindings.front()});
+   plan->writesStorage=true;assert(!plan->offsetOnly());plan->writesStorage=false;
+   plan->before.emplace_back(TextureExecution::Graphics{});assert(!plan->offsetOnly());
+  }else{
+   assert(!plan||plan->passive());
+   vkCmdDrawIndexed(gpu.cb,6,1,3,0,0);
+  }
+  assert(hp&&hp->value==float(step!=7));
+  const auto* pixels=gpu.finish();
+  auto visible=std::find_if(pixels,pixels+extent*extent,[](const auto& pixel){return pixel.a!=0;});
+  assert(visible!=pixels+extent*extent);
+  assert(std::abs(visible->g-(static_cast<float*>(gpu.scene.map)[13]+dy))<1e-5f);
+  gpu.present();
+  assert(!hp->value);
+ }
+ gpu.drop(ib);
+ std::cout<<"Public IB overlay PASS: indexed GPU draw, firstIndex, active and passive callers, pose-gate inputs and restore"<<std::endl;
 }
 void offsets(Trial& gpu){
  using namespace customShader::offset;
@@ -697,6 +992,7 @@ drawindexed = 3, 3, 0
   }
  }
  gpu.drop(indirect);
+ scopedOffset(gpu,shaders.front());
  // Removing a companion invalidates the entire family, even if current's pipeline is cached.
  dev.shaders.forgetPublic(shaders.back());
  assert(!plan(shaders.front(),first).pipeline);
@@ -706,9 +1002,11 @@ drawindexed = 3, 3, 0
 }
 }
 int main(int argc,char** argv){
- assert(argc==2);Trial gpu;
- T().publicAudit.enabled=true;T().publicAudit.panel=true;T().inspectShaders=true;
+ assert(argc==2||argc==3);Trial gpu;
+ const bool validation=argc==2||std::string(argv[2])=="trace";
+ T().publicAudit.enabled=validation;T().publicAudit.panel=argc==2;T().inspectShaders=validation;
  if(!gpu.initialize(argv[1]))return 77;
+ if(argc==3){measure(gpu,argv[2]);gpu.destroy();return 0;}
  tracking(gpu);
  const auto observed=T().takeShaderDraws();
  bool sampled=false;
@@ -724,6 +1022,7 @@ int main(int argc,char** argv){
   assert(std::any_of(report.entries.begin(),report.entries.end(),[&](const auto& event){return event.kind==kind;}));
  }
  std::cout<<"Public validation PASS: real VkSubmit, texture hash, views, modules, non-submitted draw and live state"<<std::endl;
+ componentSnapshots(gpu);
  offsets(gpu);
  publicProbe(gpu);
  gpu.destroy();

@@ -4448,7 +4448,7 @@ uint64_t skinSubmitHostEpoch(uint32_t n,const VkSubmitInfo2* p){
 void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial);
 std::atomic<uint64_t> publicSubmitSerial{0};
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,uint64_t hostEpoch){
- if(T().gpuBuffersEnabled()){T().submitted(gpuHandle(command));}
+ if(T().gpuBuffersEnabled()){T().submitted(gpuHandle(command),gpuHandle(queue));}
  if(livePublicRecordings.load(std::memory_order_relaxed)){
   submitPublicResources(queue,command,publicSubmitSerial.fetch_add(1,std::memory_order_relaxed)+1);
  }
@@ -5611,15 +5611,22 @@ void recordPublicReads(VkCommandBuffer cb){
   const auto page=publicReadPage(it->second.first,dev);if(!page)return;
   recording.page=page;recording.readFrame=engine.frameNumber;recording.copies=copies.size();
   samples.reserved+=copies.size();
+  std::array<VkBufferMemoryBarrier,PublicReadPage::capacity> before;
+  uint32_t count=0;
   for(const auto& [source,copy]:copies){
-   const VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,
+   before[count++]={VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,
     VK_ACCESS_TRANSFER_READ_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,source,copy.srcOffset,copy.size};
-   upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&before,0,nullptr);
-   cmdCopyBuffer.load()(cb,gpuHandle(source),gpuHandle(page->staging.buffer),1,&copy);
   }
+  upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0,0,nullptr,count,before.data(),0,nullptr);
+  for(const auto& [source,copy]:copies)cmdCopyBuffer.load()(cb,gpuHandle(source),gpuHandle(page->staging.buffer),1,&copy);
   const VkBufferMemoryBarrier after{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,
    VK_ACCESS_HOST_READ_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,page->staging.buffer,0,4*copies.size()};
-  upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&after,0,nullptr);
+  // The application's next UBO update may only wait on the fragment
+  // stage. Order our additional read before subsequent same-queue transfer
+  // writes too. Writable storage/aliased sources are excluded upstream.
+  upCmdPipelineBarrier.load()(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0,0,nullptr,1,&after,0,nullptr);
   gpuCmdSetEvent.load()(cb,page->complete,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
  });
 }
@@ -9673,6 +9680,20 @@ struct TextureExecution : TextureDraw {
  AttachmentOperations attachments;
  std::optional<ComputeRestore> restoreCompute;
  bool passthrough=false,callerFallback=false;
+ // Set only by a standalone original-INI caller without a material or state
+ // replacement. Do not treat the extra vertex set as a game material.
+ std::optional<migoto::ShaderRegexInputs::Offset> callerOffset{};
+ bool plainCaller()const{
+  return !passthrough&&!callerFallback&&!skip&&before.empty()&&after.empty()&&attachments.empty()&&
+   !attachments.changesOutputs&&!restoreCompute&&!parameters&&!writesStorage&&!transparency&&!transparencyOnly&&
+   viewports.original.empty()&&viewports.positive.empty()&&vertices.empty()&&!index&&firstImages.empty()&&!ui;
+ }
+ bool offsetOnly()const{
+  return callerOffset&&callerOffset->enabled()&&!callerOffset->unavailable&&pipeline&&originalPipeline&&
+   originalIni&&plainCaller()&&bindings.size()==1&&bindings.front().extraLayout&&
+   bindings.front().replacement&&!bindings.front().original;
+ }
+ bool passive()const{return !pipeline&&bindings.empty()&&plainCaller();}
 };
 struct TextureLayerPass {size_t beforeDraw,request;TextureExecution::Graphics pass;};
 using TextureLayerPasses=std::vector<TextureLayerPass>;
@@ -12265,9 +12286,12 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     const bool custom=independent(selected.bindings);
     auto caller=resolveBindings(selected.bindings,draw,custom,reason,selected.preDraws,true);
     if(!caller){if(strict||custom){reject("原版绘制");}return;}
+    const bool pureOffset=original&&!strict&&!custom&&!caller->pipeline&&caller->bindings.empty()&&
+     selected.shaderRegex.offset.enabled()&&!selected.shaderRegex.texFx();
     if(!applyRegex(*caller,selected.shaderRegex,draw.count)&&!execution.attachments.empty()){
      reason="着色器效果尚未就绪";reject("原版绘制");return;
     }
+    if(pureOffset&&caller->pipeline)execution.callerOffset=selected.shaderRegex.offset;
     static_cast<TextureDraw&>(execution)=std::move(*caller);
    }else if(!original&&!program.loading){return;}
    for(auto& phase:texFxLayers){
@@ -13325,8 +13349,23 @@ void reportSkinIni(SkinLogic* logic,unsigned profile,const std::string& reason){
   T().noteTextureEvent("vulkan-ini-unsupported",T().skinMods[profile]+"："+reason);
  }
 }
+// A verified position-only overlay describes the original indexed call. Carry
+// its immutable values into the same geometry and paired TexFx layers. Never
+// propagate a caller's world transform to a procedural quad or compute task.
+void inheritCallerOffset(ms::LogicDriver::LiveDraw& plan,const migoto::ShaderRegexInputs::Offset& offset){
+ if(plan.original)plan.callerEffect.offset=offset;
+ if(plan.effects.empty())plan.effects.resize(plan.total);
+ for(size_t i=0;i<plan.effects.size()&&i<plan.instances.size();++i){
+  if(plan.dispatches.count(i)||plan.instances[i].procedural)continue;
+  plan.effects[i].offset=offset;
+ }
+ for(auto& request:plan.texFxRequests){
+  if(request.nativeGeometry||!request.packedSignature.empty())request.issued.shaderRegex.offset=offset;
+ }
+}
 TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},uint32_t firstInstance=0,const TextureDraw::Binding* overlay=nullptr,
-                  uint32_t instanceCount=1,const std::optional<migoto::DrawArguments>& callerGeometry={},bool allowDeferred=true){
+                  uint32_t instanceCount=1,const std::optional<migoto::DrawArguments>& callerGeometry={},bool allowDeferred=true,
+                  const TextureExecution* position=nullptr){
  using ms::vkcap::SkinMiss;
  using ms::vkcap::SkinPhase;
  TintDraw result;tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& state=i->second.second;
@@ -13428,6 +13467,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
    }
    const auto& profile=sharedSkins[shared.profile];auto& buffers=s.profiles[shared.profile];
+   // A model with its own Offset lists owns its choice, including zero.
+   if(position&&(!position->offsetOnly()||profile.offsetRegex||state.pipeline!=position->originalPipeline))position=nullptr;
    if(profile.animated&&profile.logic&&T().skinActive(shared.profile)){
     auto& logic=skinLogicFor(d,profile);
     syncSkinLogic(logic,profile,shared.profile);
@@ -13547,6 +13588,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    };
    auto shaderFor=[&](const migoto::ShaderRegexInputs& inputs,uint32_t drawCount,bool flipped,const std::vector<customShader::ShaderPtr>& states={},
                       const std::shared_ptr<const customShader::RenderTarget>& target={},VkDescriptorSet set={},bool packed=false){
+    if(position&&!inputs.texFx()&&!target&&states.empty()&&inputs.offset==*position->callerOffset)
+     return RegexDraw{position->pipeline,position->bindings.front()};
     const auto resolve=[&](const auto& match){
      if(texFxPlans.empty())return TexFxLayerMatch{{},nullptr,!match.confirmMaterial};
      auto& candidate=texFxPlans.at(match.request);
@@ -13566,6 +13609,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
                             undo.emplace(),pendingLogic,pendingRelated,plan.attachments,vertices,callerGeometry,!plan.deferredSkin.empty());
     plan.preDraws=selection.pre;
     if(selection.signature.empty())return;
+    if(position)inheritCallerOffset(selection,*position->callerOffset);
     if(!plan.deferredSkin.empty()){
      auto effects=skinAttachmentEffects(plan.attachments,true);
      // An unchanged caller without a replacement stream never enters finish().
@@ -13832,7 +13876,9 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       if(!replay->count){plan.draws.emplace_back().instances=instance;continue;}
      }
      const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(drawIndex);
-     if(!replacesShader&&drawIndex<selection.effects.size()&&selection.effects[drawIndex]){
+     if(position&&!live){
+      shader={position->pipeline,position->bindings.front()};
+     }else if(!replacesShader&&drawIndex<selection.effects.size()&&selection.effects[drawIndex]){
       const uint32_t count=instance.callerGeometry?callerCount:instance.procedural?instance.procedural->count:row.range.count;
       shader=shaderFor(selection.effects[drawIndex],count,row.flippedUv,states,target,set?set:originalMaterial,instance.packedGeometry());
       if(!shader.pipeline&&!plan.attachments.empty())return;
@@ -13909,6 +13955,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    plan.slot=profile.mesh->slots[shared.slot];
    if(!plan.slot.count){plan.skip=true;finish();return;}
+   if(position)plan.callerShader={position->pipeline,position->bindings.front()};
    const auto tex=profile.images[shared.slot],binding=bindings[0];
    if(tex!=~0u&&binding!=~0u){
     if(!materials||binding>=tintBindings||!(imageMask(*materials)&(1u<<binding)))miss(SkinMiss::Material);
@@ -14007,11 +14054,13 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   const TextureExecution* texture;
   ~AfterDraw(){if(texture){recordTexturePasses(command,texture->after,texture->attachments.after,texture->restoreCompute);}}
  } after{command,texture?&*texture:nullptr};
- const auto* overlay=!texture||texture->bindings.empty()||texture->bindings.front().index?nullptr:&texture->bindings.front();
+ const auto* overlay=!texture||texture->bindings.empty()||texture->bindings.front().index||
+                     texture->bindings.front().extraLayout?nullptr:&texture->bindings.front();
+ const auto* position=texture&&texture->offsetOnly()?&*texture:nullptr;
  if(shared&&T().skinActive(shared.profile)){T().noteSkinTime(shared.profile,ms::vkcap::SkinPhase::Index);}
  if((part>=0||shared)&&T().tintHooks){
   auto plan=tintDraw(command,shared?shared.slot:unsigned(part),shared,firstInstance,overlay,instances,
-                     migoto::DrawArguments{true,count,instances,first,firstInstance,baseVertex},!texture);
+                     migoto::DrawArguments{true,count,instances,first,firstInstance,baseVertex},!texture||position||texture->passive(),position);
   const bool active=shared?T().skinActive(shared.profile):T().tintOn.load(std::memory_order_relaxed);
   if(plan.skip&&plan.gateBuffer){
    gpuCmdDrawIndexedIndirect.load()(command,plan.gateBuffer,plan.gateOffset,1,sizeof(VkDrawIndexedIndirectCommand));
@@ -14076,7 +14125,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
     auto original=[&]{bindGeometry(false);bindMaterial(overlay?overlay->replacement:plan.original);drawWithShader(plan.callerShader,render);};
     if(plan.draws.empty()){
      bindGeometry(true);bindMaterial(plan.replacement);
-     drawWithShader({}, {true,plan.slot.count,instances,plan.slot.start,firstInstance,0});
+     drawWithShader(plan.callerShader,{true,plan.slot.count,instances,plan.slot.start,firstInstance,0});
     }else{
      for(size_t i=0;i<plan.draws.size();i++){
       if(i<=plan.preDraws){recordAttachmentOperations(command,plan.attachments.before,beforeClear,i);}

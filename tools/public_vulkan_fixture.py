@@ -39,15 +39,37 @@ def prepare(pack: Path, output: Path):
     model = output / "models" / name
     model.mkdir(parents=True)
     source = (output / "probe.ini").read_text(encoding="utf-8")
-    source += "\n[TextureOverrideVerify1]\nhash = 13572468\nmatch_first_index = 3\nrun = CommandListCheck\n"
+    # Match the actual bytes of the two triangles and the unused prefix in the GPU test.
+    index_hash = crc32c(bytes(v for i in (0, 0, 0, 0, 1, 2, 3, 4, 5) for v in (i, 0)))
+    source += f"\n[TextureOverrideVerify1]\nhash = {index_hash}\nmatch_first_index = 3\nrun = CommandListCheck\n"
     (model / "source.ini").write_text(source, encoding="utf-8")
     (model / "texture.json").write_text(json.dumps({
         "format": "gibox-texture-mod", "version": 3, "name": name, "generation": "test",
         "character": {"id": 0}, "gpuIni": "source.ini", "textures": [],
         "variants": {"vars": [{"name": "$step", "values": list(range(8))}], "default": {"$step": 0}},
         "diag": {"format": "gibox-texture-diag", "version": 1, "name": name, "rules": [
-            {"section": "TextureOverrideVerify1", "hash": "13572468", "first": 3, "kind": "control"}]},
+            {"section": "TextureOverrideVerify1", "hash": index_hash, "first": 3, "kind": "control"}]},
     }), encoding="utf-8")
+    # Same original INI consumer on both sides of a performance comparison.
+    # Does not require a synthetic shader mapping or newer Offset extensions.
+    consumer = output / "models" / "SharedConsumer"
+    consumer.mkdir(parents=True)
+    manifest = json.loads((model / "texture.json").read_text(encoding="utf-8"))
+    manifest["name"] = manifest["diag"]["name"] = consumer.name
+    manifest["diag"]["rules"][0]["hash"] = "13572468"
+    (consumer / "texture.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (consumer / "source.ini").write_text(r"""[Constants]
+global $step = 0
+global $frames = 0
+global $state = 0
+[Present]
+$frames = $frames + 1
+$state = $\global\tracking\swimming + $\global\HealthBar\health
+[TextureOverrideVerify1]
+hash = 13572468
+match_first_index = 3
+$step = 1
+""", encoding="utf-8")
     path = root / "texture.json"
     meta = json.loads(path.read_bytes())
     stages = []
@@ -154,3 +176,16 @@ def prepare(pack: Path, output: Path):
         meta["gpuTextureAliases"].append(dict(pc=pc, android=crc32c(data), width=4, height=4, mips=1, format=37,
                                               asset="offscreen", sha256=hashlib.sha256(data).hexdigest()))
     path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return len(passes)
+
+
+def validate_driver_variants(root: Path, expected: int):
+    """Check the actual generated modules in addition to the source fixtures."""
+    originals = {p.read_bytes() for p in root.glob("*.spv")}
+    variants = {p.read_bytes(): p for p in (root / "driver").glob("*.spv")}
+    generated = [p for code, p in variants.items() if code not in originals]
+    if len(generated) < expected:
+        raise RuntimeError(f"Observed {len(generated)} generated modules for {expected} Offset passes")
+    for path in generated:
+        subprocess.run([os.getenv("GIBOX_SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.1", path], check=True)
+    print(f"SPIR-V driver variants: {len(generated)} PASS (spirv-val, Vulkan 1.1)")

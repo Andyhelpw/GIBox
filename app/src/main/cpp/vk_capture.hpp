@@ -301,8 +301,9 @@ struct EvidenceBinding {
  uint32_t dynamic=0;
 };
 struct EvidenceReceipt {
- uint64_t id=0;
+ uint64_t id=0,queue=0,submittedOrder=0; // published by submitUs, immutable after first submit
  std::atomic<uint64_t> submitUs{0};
+ std::atomic<uint64_t> submittedCount{0};
 };
 struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
 struct EvidenceCall {
@@ -313,6 +314,7 @@ struct EvidenceCall {
  std::shared_ptr<const EvidenceWindow> window;
  std::vector<EvidenceBinding> bindings;
  std::shared_ptr<EvidenceReceipt> recording{};
+ uint64_t windowCall=0; // ordinal includes draws skipped by the sampler
 };
 struct ShaderDrawSample {
  std::string mod,entry;
@@ -717,8 +719,10 @@ private:
  uint64_t evidenceSerial=0;
  std::map<uintptr_t,std::vector<std::shared_ptr<EvidenceReceipt>>> evidenceCommands;
  std::map<uintptr_t,std::shared_ptr<EvidenceReceipt>> evidenceOwn;
- std::unordered_set<uint64_t> recentEvidence;
- std::unordered_map<uint64_t,unsigned> evidenceUses;
+ static constexpr unsigned windowLimit(bool compute){return compute?8u:48u;}
+ uint64_t evidenceSubmissions=0,windowCall=0;
+ std::array<std::unordered_set<uint64_t>,2> deferredPipelines;
+ std::array<std::unordered_map<uint64_t,unsigned>,2> evidenceUses;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0,writeSerial=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -1492,9 +1496,16 @@ public:
   std::lock_guard<std::mutex> lock(m);
   const auto now=evidenceNow();
   evidenceWindow=std::make_shared<const EvidenceWindow>(EvidenceWindow{"public-"+std::to_string(index),now,now+125000});
-  for(auto& pipelines:evidencePipelines)pipelines.clear();
-  evidenceUses.clear();
-  if(index%8==0||recentEvidence.size()>=1024)recentEvidence.clear();
+  // A busy scene may consume the entire cap before the HUD. Rotate past
+  // previously sampled pipelines only after saturation. A descriptor may
+  // keep its identity across new UBO values: deduplicate within one window.
+  for(unsigned i=0;i<2;i++){
+   auto& previous=deferredPipelines[i];
+   if(index%8==0||evidencePipelines[i].size()<windowLimit(i))previous.clear();
+   else for(const auto& entry:evidenceUses[i])previous.insert(entry.first);
+   evidencePipelines[i].clear();evidenceUses[i].clear();
+  }
+  windowCall=0;
   evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
  }
  bool evidenceActive()const{
@@ -1509,7 +1520,8 @@ public:
   const auto found=commands.find(call.command);
   if(now>=evidenceWindow->endUs)return false;
   if(publicAudit.enabled){
-   if(found==commands.end()||seen.size()>=(compute?8u:48u))return false;
+   ++windowCall;
+   if(found==commands.end()||seen.size()>=windowLimit(compute)||deferredPipelines[compute].count(call.pipeline))return false;
    const auto& sets=compute?found->second.compute:found->second.graphics;
    // UI atlases and bars often use the same pipeline with different
    // descriptor contents. A pipeline-only key would keep just the first.
@@ -1522,15 +1534,17 @@ public:
     for(const auto& it:bound.offsets)mix(it.second);
    }
    mix(call.arguments[0]);mix(call.arguments[2]);
-   if(evidenceUses.size()>=128||evidenceUses[call.pipeline]>=12||recentEvidence.count(key)||!seen.insert(key).second)return false;
-   ++evidenceUses[call.pipeline];recentEvidence.insert(key);
+   auto& visits=evidenceUses[compute];
+   // A full set of ordered bars can include stamina, energy and bond.
+   if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
+   ++visits[call.pipeline];
    if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
    auto& ticket=evidenceOwn[call.command];
    if(!ticket){
     ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
     evidenceCommands[call.command].push_back(ticket);
    }
-   call.recording=ticket;
+   call.windowCall=windowCall;call.recording=ticket;
   }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
   call.bindings.clear();
@@ -2248,11 +2262,14 @@ public:
    else for(const auto& op:img.ops)recordImage(primary,handle,img.generation,&op);
   }
  }
- void submitted(uintptr_t command){std::lock_guard<std::mutex> l(m);
+ void submitted(uintptr_t command,uint64_t queue=0){std::lock_guard<std::mutex> l(m);
   if(publicAudit.enabled){
+   const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
     const auto now=evidenceNow();
-    for(const auto& ticket:at->second)if(!ticket->submitUs.load(std::memory_order_relaxed)){
+    for(const auto& ticket:at->second){
+     if(ticket->submittedCount.fetch_add(1,std::memory_order_relaxed))continue;
+     ticket->queue=queue;ticket->submittedOrder=order;
      ticket->submitUs.store(now,std::memory_order_release);
     }
    }

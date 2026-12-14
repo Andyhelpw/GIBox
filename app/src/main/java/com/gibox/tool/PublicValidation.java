@@ -113,31 +113,38 @@ final class PublicValidation {
         return dir.toFile();
     }
 
-    static void export(File dir, OutputStream output) throws IOException {
-        Path root = dir.toPath();
-        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("验证目录已失效");
-        List<String> draws = new ArrayList<>(), modules = new ArrayList<>();
+    private static List<String> payload(Path root, boolean modules) throws IOException {
+        List<String> names = new ArrayList<>();
+        if (!modules) {
+            names.add("session.json");
+            names.add("events.json");
+        }
+        List<String> matches = new ArrayList<>();
         try (java.nio.file.DirectoryStream<Path> list = Files.newDirectoryStream(root)) {
             for (Path path : list) {
                 String name = path.getFileName().toString();
-                if (PAYLOAD.matcher(name).matches() && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                    (name.endsWith(".spv") ? modules : draws).add(name);
-                    if (draws.size() + modules.size() > 8192) throw new IOException("验证文件过多");
-                }
+                if (name.endsWith(".spv") != modules || !PAYLOAD.matcher(name).matches() ||
+                    !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                matches.add(name);
+                if (matches.size() > (modules ? 4160 : 160)) throw new IOException("验证文件过多");
             }
         }
-        Collections.sort(draws);
-        Collections.sort(modules);
-        List<String> names = new ArrayList<>();
-        names.add("session.json");
-        names.add("events.json");
-        names.addAll(draws);
-        names.addAll(modules);
+        Collections.sort(matches);
+        names.addAll(matches);
+        return names;
+    }
+
+    static void export(File dir, OutputStream output) throws IOException {
+        Path root = dir.toPath();
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("验证目录已失效");
         int remaining = LIMIT;
         byte[] buffer = new byte[65536];
         try (ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(output))) {
             zip.setLevel(Deflater.BEST_SPEED);
-            for (String name : names) {
+            // Draw chunks rotate atomically. Each referenced module is already
+            // published before its draw chunk, so list the modules *after*
+            // copying all chunks, including when the game is still running.
+            for (int pass = 0; pass < 2; ++pass) for (String name : payload(root, pass == 1)) {
                 Path path = root.resolve(name);
                 if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("验证文件发生变化，请重试");
                 try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {

@@ -3342,6 +3342,12 @@ static void tintTrial(){
  T().allSkins=true;T().skinMods={"Alpha","Beta"};T().setSkinReplacement(true,true,{"Alpha","Beta"});
  skin.drawLayouts[p]={7,{20,{}}};
  sharedSkins.resize(2);skin.profiles.resize(2);
+ TextureExecution position;
+ assert(position.passive());
+ position.originalIni=true;position.originalPipeline=p;position.pipeline=fake<VkPipeline>(9001);
+ position.callerOffset.emplace().params[0]=.125f;
+ position.bindings.push_back({1,{},fake<VkDescriptorSet>(9002),{},{},{},fake<VkPipelineLayout>(9003)});
+ assert(position.offsetOnly()&&!position.passive());
  for(unsigned i=0;i<2;i++){
   auto& profile=sharedSkins[i];profile.originalVertices=123+i;profile.bones=10+i;profile.mesh->slots[0]={6+i,120+i*3};
   profile.images={~0u,~0u};auto& gpu=skin.profiles[i];gpu.ready=true;
@@ -3352,6 +3358,9 @@ static void tintTrial(){
   assert(!tintDraw(c,0,{i,0}).replacement&&skin.sourceProfiles.at({rest,weights})==Profiles{i});
   skin.sharedOutput[{state.vertex[0],i}]={{fake<VkBuffer>((i+1)*100+4),{},120},true};
   auto plan=tintDraw(c,0,{i,0});assert(plan.replacement==original&&plan.slot.count==120+i*3&&plan.newIndex==gpu.input[Indices].buffer);
+  const auto shifted=tintDraw(c,0,{i,0},0,nullptr,1,{},true,&position);
+  assert(shifted.callerShader.pipeline==position.pipeline&&shifted.slot.count==plan.slot.count);
+  assert(!tintDraw(c,0,{i,0}).callerShader.pipeline);
  }
  auto& profile=sharedSkins[1];profile.originalVertices=0;profile.bones=0;profile.mesh->requiredBones=21;
  profile.iniDraws={{{{8,6},{},{}},{{14,9},{},{}}}};
@@ -3364,6 +3373,14 @@ static void tintTrial(){
  assert(!tintDraw(c,0,{1,0}).replacement); // Default keeps the game's draw.
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
  auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
+ {
+  auto shifted=[&]{return tintDraw(c,0,{1,0},0,nullptr,1,{},true,&position);};
+  auto rows=shifted();assert(rows.draws.size()==2);
+  for(const auto& row:rows.draws)assert(row.shader.pipeline==position.pipeline);
+  profile.offsetRegex=true;assert(!shifted().draws.at(0).shader.pipeline);profile.offsetRegex=false;
+  position.writesStorage=true;assert(!shifted().draws.at(0).shader.pipeline);position.writesStorage=false;
+  position.originalPipeline={};assert(!shifted().draws.at(0).shader.pipeline);position.originalPipeline=p;
+ }
  {
   auto spec=std::make_shared<ms::LogicSpec>();
   const uint32_t ibHash=0x12345678;
@@ -3392,7 +3409,13 @@ drawindexedinstanced = auto
   assert(active.draws[0].instances.callerGeometry&&active.draws[0].instances.first==5&&active.draws[0].instances.count==3);
   assert(active.draws[1].range.start==8&&active.draws[1].instances.count==2&&active.draws[1].instances.first==6);
   assert(active.draws[2].range.start==14&&active.draws[2].instances.count==3&&active.draws[2].instances.first==5);
+  const auto shifted=tintDraw(c,0,hit,5,nullptr,3,{},true,&position);
+  assert(shifted.draws.size()==active.draws.size());
+  for(const auto& draw:shifted.draws)assert(draw.shader.pipeline==position.pipeline);
+  const auto gate=skinGateArguments(shifted,{true,15,3,0,5},true,true);
+  assert(gate&&gate->size()==4);
   assert(!tintDraw(c,0,hit,5,nullptr,2).replacement);
+  std::cout<<"Vulkan Offset overlay: PASS (live, static, per-call isolation, gate slots and authored priority)\n";
   dev.logic.erase(profile.logic.get());
   profile.logic.reset();profile.logicPasses.clear();
  }

@@ -18,6 +18,9 @@
 #include <cstdio>
 #include <deque>
 #include <elf.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <string_view>
 #include <mutex>
 #include <optional>
 #include <sys/stat.h>
@@ -214,7 +217,10 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
    const auto hash=hex8(vkcap::crc32c(0,data,bytes));
    const auto file=((sample.evidence||!chunk.empty())?"native":std::to_string(first+i))+stage+hash+".spv";
    const auto path=dir+"/"+file;
-   if(!std::filesystem::exists(path)){write(path,data,bytes);}
+   if(!std::filesystem::exists(path)){
+    if(chunk.empty()){write(path,data,bytes);}
+    else{writeAtomic(path,std::string(reinterpret_cast<const char*>(data),bytes));}
+   }
    return {file,hash};
   };
   const auto [file,hash]=emit(sample.fragment,"-");
@@ -228,7 +234,13 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
   if(const auto& evidence=sample.evidence){
    if(evidence->recording){
     const auto submitted=evidence->recording->submitUs.load(std::memory_order_acquire);
-    report<<",\"recording\":"<<evidence->recording->id<<",\"submittedUs\":"<<submitted;
+    report<<",\"recording\":"<<evidence->recording->id<<",\"windowCall\":"<<evidence->windowCall
+          <<",\"submittedUs\":"<<submitted;
+    if(submitted){
+     report<<",\"firstQueue\":"<<quote(hex(evidence->recording->queue))
+           <<",\"firstSubmitOrder\":"<<evidence->recording->submittedOrder
+           <<",\"executionsAtExport\":"<<evidence->recording->submittedCount.load(std::memory_order_relaxed);
+    }
    }
    const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
    constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
@@ -282,9 +294,70 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
  require(bool(file),"无法写入 ShaderRegex 抓取清单");
 }
 
+// Advisory record locks work on Android shared storage even where flock
+// isn't available. If a session cannot be claimed, never prune its files.
+struct ValidationLease {
+ static constexpr const char* marker=".gibox-public-cache";
+ int fd=-1;
+ ValidationLease()=default;
+ ValidationLease(const ValidationLease&)=delete;
+ ValidationLease& operator=(const ValidationLease&)=delete;
+ ~ValidationLease(){if(fd>=0)::close(fd);}
+ bool take(const std::filesystem::path& dir,bool create){
+  const auto name=dir.filename().string();
+  fd=::open((dir/marker).c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|(create?O_CREAT|O_EXCL:0),0600);
+  struct stat st{};
+  struct flock lock{};
+  lock.l_type=F_WRLCK;lock.l_whence=SEEK_SET;
+  if(fd<0||::fstat(fd,&st)||!S_ISREG(st.st_mode)||::fcntl(fd,F_SETLK,&lock)<0)return false;
+  if(create)return ::write(fd,name.data(),name.size())==ssize_t(name.size());
+  char id[64]{};
+  return ::pread(fd,id,sizeof(id),0)==ssize_t(name.size())&&std::string_view(id,name.size())==name;
+ }
+};
+bool validationPayload(std::string_view name){
+ auto ends=[&](std::string_view suffix){return name.size()>=suffix.size()&&name.substr(name.size()-suffix.size())==suffix;};
+ if(ends(".tmp"))name.remove_suffix(4);
+ if(name=="session.json"||name=="events.json")return true;
+ if(name.substr(0,6)=="draws-"&&ends(".jsonl")&&name.size()>=13&&name.size()<=15)
+  return name.substr(6,name.size()-12).find_first_not_of("0123456789")==std::string_view::npos;
+ if(name.substr(0,7)!="native-"||!ends(".spv"))return false;
+ name.remove_prefix(7);
+ if(name.substr(0,3)=="vs-"||name.substr(0,3)=="cs-")name.remove_prefix(3);
+ return name.size()==12&&name.substr(0,8).find_first_not_of("0123456789abcdefABCDEF")==std::string_view::npos;
+}
+void pruneValidation(const std::filesystem::path& base){
+ namespace fs=std::filesystem;
+ // Locks are per process. Never open another local writer's lease.
+ const auto self=std::to_string(::getpid())+"-";
+ std::vector<std::pair<fs::file_time_type,fs::path>> old;
+ for(const auto& entry:fs::directory_iterator(base)){
+  const auto name=entry.path().filename().string();
+  const auto dash=name.find('-');
+  if(!dash||dash==std::string::npos||dash+1>=name.size()||name.size()>41||name.rfind(self,0)==0||
+     name.find_first_not_of("0123456789-")!=std::string::npos||name.rfind('-')!=dash||
+     !fs::is_directory(entry.symlink_status()))continue;
+  const auto marker=entry.path()/ValidationLease::marker;
+  if(fs::is_regular_file(fs::symlink_status(marker)))old.emplace_back(fs::last_write_time(marker),entry.path());
+ }
+ std::sort(old.rbegin(),old.rend());
+ unsigned kept=0;
+ for(const auto& dir:old){
+  ValidationLease lease;
+  if(!lease.take(dir.second,false)||kept++<2)continue;
+  for(const auto& item:fs::directory_iterator(dir.second)){
+   if(fs::is_regular_file(item.symlink_status())&&validationPayload(item.path().filename().string()))fs::remove(item.path());
+  }
+  fs::remove(dir.second/ValidationLease::marker);
+  std::error_code ec;
+  fs::remove(dir.second,ec); // Unrelated or user-added files always survive.
+ }
+}
+
 // This worker continues across loading screens. No filesystem access in Draw,
 // dispatch, QueueSubmit or Present. The user exports one bounded session.
 struct PublicAuditWriter {
+ ValidationLease lease;
  std::string dir;
  uint64_t at=0,epoch=0,lastEvent=0;
  unsigned recent=0,history=0;
@@ -298,9 +371,13 @@ struct PublicAuditWriter {
    std::filesystem::create_directories(next);
    writeAtomic(next+"/session.json","{\"version\":1,\"session\":"+quote(name)+
     ",\"clock\":\"monotonic_us\",\"origin\":\"vulkan\",\"startUs\":"+std::to_string(vkcap::PublicAudit::nowUs())+
-    ",\"subject\":\"Tracking,HealthBar,Offset\",\"submittedUsZero\":\"unconfirmed\"}");
+    ",\"subject\":\"Tracking,HealthBar,Offset\",\"submittedUsZero\":\"unconfirmed\","
+    "\"order\":\"first successful host submission per recording, not GPU completion\","
+    "\"windowCall\":\"sampled recording order, gaps can include uncaptured operations\"}");
    writeAtomic(base+"/latest.txt",name);
    dir=next;
+   try{if(lease.take(dir,true))pruneValidation(base);}
+   catch(const std::filesystem::filesystem_error&){capture.publicAudit.once("storage","Session cache cleanup incomplete");}
    capture.publicAudit.event("session","Public component verification started");
   }
   auto samples=capture.takeShaderDraws();

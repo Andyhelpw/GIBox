@@ -48,6 +48,40 @@ public final class PublicValidationTest {
         }
         System.out.println("Public diagnostic MOD: PASS (scoped source draws, deduplication and both importer modes)");
     }
+    // Rotate a draw chunk while export is in progress, publishing its module
+    // first just as the control worker does. The ZIP must include both.
+    private static void liveExport(Path dir) throws Exception {
+        byte[] noise = new byte[131072];
+        new java.util.Random(7).nextBytes(noise);
+        Files.write(dir.resolve("draws-0.jsonl"),noise);
+        String module = "native-1100aa21.spv";
+        byte[] ref = module.getBytes(StandardCharsets.US_ASCII);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream() {
+            boolean published;
+            @Override public void write(byte[] data, int off, int count) {
+                if (!published) {
+                    try {
+                        Files.write(dir.resolve(module),ref);
+                        Files.write(dir.resolve("draws-141.jsonl"),ref);
+                    } catch (IOException e) { throw new AssertionError(e); }
+                    published = true;
+                }
+                super.write(data,off,count);
+            }
+        };
+        PublicValidation.export(dir.toFile(),bytes);
+        boolean draw=false,code=false;
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            for (ZipEntry e; (e=zip.getNextEntry())!=null;) {
+                if (e.getName().equals(module)) code=true;
+                if (e.getName().equals("draws-141.jsonl")) {
+                    for (byte b:ref) if(zip.read()!=b) throw new AssertionError("expected updated draw");
+                    draw=true;
+                }
+            }
+        }
+        if (!draw||!code) throw new AssertionError("missing live export dependency");
+    }
     public static void main(String[] args) throws Exception {
         Path game = Files.createTempDirectory("audit-");
         Path root = Files.createDirectory(game.resolve("public-validation"));
@@ -78,6 +112,7 @@ public final class PublicValidationTest {
                 }
             }
             if (!names.equals(expected)) throw new AssertionError(names);
+            liveExport(dir);
             Files.delete(dir.resolve("events.json"));
             Files.createSymbolicLink(dir.resolve("events.json"),dir.resolve("control.json"));
             invalid(game);

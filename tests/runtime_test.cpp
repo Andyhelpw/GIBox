@@ -7,6 +7,8 @@
 #include "model_fixture.hpp"
 #include <array>
 #include <cassert>
+#include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <iostream>
 #include <sys/mman.h>
@@ -204,8 +206,26 @@ int main(){
   capture.imageDestroyed(400);capture.inspectResources=false;
   const auto auditRoot=shared+"/public-validation/";
   assert(!exists(auditRoot+"latest.txt"));
+  namespace fs=std::filesystem;
+  const auto old=auditRoot+"98765432-";
+  for(int i=0;i<6;++i){
+   const auto name=old+std::to_string(i);
+   fs::create_directories(name);
+   write(name+"/events.json","{}");
+   write(name+"/native-vs-1234abcd.spv","test");
+   write(name+"/draws-157.jsonl.tmp","test");
+   if(i==5)continue;
+   const auto marker=name+"/.gibox-public-cache";
+   write(marker,i==4?"different":fs::path(name).filename().string());
+   fs::last_write_time(marker,fs::file_time_type::clock::now()-std::chrono::hours(6-i));
+  }
+  write(old+"0/sentinel.txt","keep");
   capture.inspectShaders=true;capture.publicAudit.enabled=true;
   control.poll(31000);
+  assert(text(old+"0/sentinel.txt")=="keep"&&!exists(old+"0/events.json"));
+  assert(!exists(old+"0/native-vs-1234abcd.spv")&&!exists(old+"0/draws-157.jsonl.tmp"));
+  assert(!exists(old+"1")&&exists(old+"2/events.json")&&exists(old+"3/events.json"));
+  assert(exists(old+"4/events.json")&&exists(old+"5/events.json"));
   const auto session=auditRoot+text(auditRoot+"latest.txt")+"/";
   assert(JsonParser(text(session+"session.json")).parse().at("origin").string=="vulkan");
   vkcap::ShaderDrawSample sample{};
@@ -214,11 +234,13 @@ int main(){
   vkcap::EvidenceCall ev{};ev.command=601;ev.pipeline=502;
   assert(capture.captureEvidence(ev,false));sample.evidence=std::move(ev);
   capture.noteEvidence(sample);
-  capture.submitted(601);
+  capture.submitted(601,500);
   capture.publicAudit.once("test","submitted draw");
   control.poll(32000);
   const auto draw=JsonParser(text(session+"draws-0.jsonl")).parse();
   assert(draw.at("submittedUs").number>0&&draw.at("label").string=="public-0");
+  assert(draw.at("windowCall").number==1&&draw.at("firstSubmitOrder").number>0&&
+         draw.at("executionsAtExport").number==1&&!draw.at("firstQueue").string.empty());
   assert(draw.at("file").string.find("native-")==0&&exists(session+draw.at("file").string));
   assert(text(session+"events.json").find("submitted draw")!=std::string::npos);
   capture.publicAudit.enabled=false;capture.inspectShaders=false;capture.beginCommands(601);
