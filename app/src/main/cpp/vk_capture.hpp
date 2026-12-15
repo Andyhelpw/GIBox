@@ -304,6 +304,11 @@ inline std::optional<std::vector<ResourceMatch>> resourceMatches(std::string_vie
  return std::nullopt;
 }
 struct SkinLayoutMiss {unsigned profile;uintptr_t pipeline;std::string details;};
+struct EvidenceUniform {
+ ObservedUniform id;
+ std::vector<uint32_t> words;
+ const char* source="unsubmitted";
+};
 struct EvidenceBinding {
  ResourceSlot slot;ResourceBinding resource;
  std::optional<uint32_t> hash;
@@ -312,11 +317,13 @@ struct EvidenceBinding {
  uint32_t width=0,height=0,mips=0,layers=0,format=0,mip=0,layer=0;
  uint64_t set=0,setGeneration=0;
  uint32_t dynamic=0;
+ std::shared_ptr<EvidenceUniform> uniform{};
 };
 struct EvidenceReceipt {
  uint64_t id=0,queue=0,submittedOrder=0; // published by submitUs, immutable after first submit
  std::atomic<uint64_t> submitUs{0};
  std::atomic<uint64_t> submittedCount{0};
+ std::vector<std::weak_ptr<EvidenceUniform>> uniforms;
 };
 struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
 struct EvidenceCall {
@@ -734,6 +741,7 @@ private:
  std::map<uintptr_t,std::shared_ptr<EvidenceReceipt>> evidenceOwn;
  static constexpr unsigned windowLimit(bool compute){return compute?8u:48u;}
  uint64_t evidenceSubmissions=0,windowCall=0;
+ size_t evidenceUniformBytes=0;
  std::array<std::unordered_set<uint64_t>,2> deferredPipelines;
  std::array<std::unordered_map<uint64_t,unsigned>,2> evidenceUses;
  std::set<std::tuple<uint64_t,uint64_t,uint64_t>> evidenceSamples;
@@ -1429,6 +1437,24 @@ private:
   });
   return writer?writtenWord(*writer,offset):std::nullopt;
  }
+ // Audit-only evidence. Retain descriptor identities rather than mapped
+ // pointers. Never use a diagnostic snapshot as the value of an INI store.
+ void readEvidenceUniform(EvidenceUniform& sample){
+  const auto& id=sample.id;
+  const auto& ref=id.bound;
+  sample.source="binding-changed";
+  if(!uniformCurrentLocked(id)||!isolatedWord(ref,ref.offset,ref.size))return;
+  const auto& buffer=buffers.at(ref.handle);
+  sample.source="gpu-writable";
+  if(buffer.usage&transferDst||buffer.writer)return;
+  sample.source="unverified-coherence";
+  if(!coherentAllocations.count(buffer.memory))return;
+  sample.source="unmapped";
+  const auto* data=host(buffer,ref.offset,ref.size);
+  if(!data)return;
+  std::memcpy(sample.words.data(),data,ref.size);
+  sample.source="coherent-submit";
+ }
 public:
  std::optional<AtlasDraw> observeAtlas(uintptr_t cmd,const RenderDraw& draw,const AtlasLayout& layout){
   if(draw.opaque()||!draw.hasWork()||draw.count%3||draw.count>384||draw.first>UINT32_MAX-(draw.count-1)||layout.stride<8||
@@ -1587,6 +1613,7 @@ public:
    evidencePipelines[i].clear();evidenceUses[i].clear();
   }
   windowCall=0;
+  evidenceUniformBytes=0;
   evidenceSamples.clear();
   evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
  }
@@ -1675,8 +1702,21 @@ public:
    }
    if(slot.kind==ResourceKind::Constant){
     const auto max=std::min<uint64_t>(binding.size/4,256);
-    for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
-    if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
+    if(item.writer){
+     for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
+     if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
+    }else if(publicAudit.enabled&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
+             max&&binding.size==max*4&&evidenceUniformBytes+binding.size<=16384&&
+             call.recording->uniforms.size()<128&&!call.recording->submitUs.load()){
+     auto request=std::make_shared<EvidenceUniform>();
+     auto& id=request->id;
+     id.slot=slot;id.bound=binding;id.set=item.set;id.setGeneration=item.setGeneration;
+     id.descriptor=descriptors.at(item.set).slots.at({slot.binding,slot.element});
+     request->words.resize(max);
+     evidenceUniformBytes+=binding.size;
+     call.recording->uniforms.emplace_back(request);
+     item.uniform=std::move(request);
+    }
    }
    call.bindings.push_back(std::move(item));
   };
@@ -2362,6 +2402,8 @@ public:
     for(const auto& ticket:at->second){
      if(ticket->submittedCount.fetch_add(1,std::memory_order_relaxed))continue;
      ticket->queue=queue;ticket->submittedOrder=order;
+     for(const auto& weak:ticket->uniforms)if(auto sample=weak.lock())readEvidenceUniform(*sample);
+     ticket->uniforms.clear();
      ticket->submitUs.store(now,std::memory_order_release);
     }
    }

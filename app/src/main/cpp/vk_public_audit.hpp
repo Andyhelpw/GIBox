@@ -112,10 +112,11 @@ public:
   if(lastSample!=signature){lastSample=signature;append("health",signature);}
   // Keep clock changes out of the trace. Rebuild glyphs only on a visible change.
   const bool valid=s.health&&s.sampleMs&&s.hp>=0&&s.hp<=1&&!latestRejected&&s.request;
-  const auto label=!s.health?"unmapped":!s.request?"idle":latestRejected?"invalid":!valid?"waiting":"ok";
+  const auto label=!s.health?"unmapped":!s.request?"inactive":latestRejected?"invalid":!valid?"waiting":"ok";
   const auto sample=s.health&&s.sampleMs?std::to_string(s.sampleMs)+"ms":"-";
   const auto ratio=valid?std::to_string(s.hp):"?";
-  std::snprintf(text,sizeof text,"\nhealth:%s HPActive:%.0f %s @%s",ratio.c_str(),double(s.request),label,sample.c_str());
+  std::snprintf(text,sizeof text,"\nHPActive:%.0f %s  health:%s %s @%s",double(s.request),
+                s.request?"requested":"idle",ratio.c_str(),label,sample.c_str());
   auto next=tracking+text;
   if(!lastOffsetUs||now-lastOffsetUs>1500000){
    next+="\nOffset: idle";

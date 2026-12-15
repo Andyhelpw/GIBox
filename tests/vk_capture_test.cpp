@@ -480,6 +480,31 @@ int main(){
   mapped.beginCommands(1);
   assert(mapped.skinInput(1,1,40,true,40).hash!=tail.hash);
  }
+ {Tracker audit;audit.hotReload=true;audit.publicAudit.enabled=true;audit.inspectShaders=true;
+  uint32_t data[]={0,1,2,3};
+  audit.created(31,sizeof data,0x10);audit.bound(31,32,0);
+  audit.allocatedCoherent(32);audit.mapped(32,0,sizeof data,data);
+  audit.descriptorLayout(33,{},{{0,1}});audit.descriptorAllocated(34,35,33);
+  audit.pipelineCreated(36,37,{});
+  const uint64_t set=34;
+  auto capture=[&](uintptr_t cmd){
+   audit.publicWindow(cmd);
+   audit.descriptorWrite(set,0,0,{ResourceKind::Constant,31,0,8});
+   audit.bindPipeline(cmd,false,36);audit.bindDescriptors(cmd,false,37,0,&set,1,nullptr,0);
+   EvidenceCall call{};call.command=cmd;call.pipeline=36;
+   assert(audit.captureEvidence(call,false)&&call.bindings.size()==1);
+   auto item=call.bindings.front().uniform;
+   assert(item&&std::string_view(item->source)=="unsubmitted");return item;
+  };
+  auto changed=capture(40);
+  audit.descriptorWrite(set,0,0,{ResourceKind::Constant,31,8,8});audit.submitted(40);
+  assert(std::string_view(changed->source)=="binding-changed");
+  auto missing=capture(41);audit.unmapped(32);audit.submitted(41);
+  assert(std::string_view(missing->source)=="unmapped");
+  auto recycled=capture(42);audit.destroyed(31);audit.created(31,sizeof data,0x10);
+  audit.bound(31,32,0);audit.mapped(32,0,sizeof data,data);audit.submitted(42);
+  assert(std::string_view(recycled->source)=="binding-changed");
+ }
  {Tracker recorded;recorded.hotReload=true;
   constexpr uint64_t buffer=51,memory=61,source=52;
   constexpr uintptr_t first=70,second=71;

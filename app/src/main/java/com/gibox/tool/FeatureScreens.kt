@@ -267,7 +267,7 @@ private fun PublicValidationGroup(state: AppState, target: String?) {
             Divider()
             ActionRow("2  动作与天气", "从陆地进入水面，潜水后上岸，等潮湿消退。再攀爬、滑翔、落地、开关菜单并传送。遇到雨天时观察雨停前后，无需等雨。")
             Divider()
-            ActionRow("3  血量", "保持目标在画面中，依次观察满血、受伤、低血量及治疗。对比当前值除以最大值。切人、跑动和使用技能，有条件时再测生命之契。")
+            ActionRow("3  血量", "选 0，切到生成测试包时绑定的角色和衣装。HPActive 为 1 表示已请求血量，0 表示未请求。unmapped 表示尚未验证血条绘制。依次测试满血、受伤、治疗和切人。")
             Divider()
             ActionRow("4  位置", "在测试 MOD 里选数字，或用 Alt+F8 轮换。0 原位，1 和 2 上下移 0.1，3 和 4 上下移 0.5，5 测面部联动。转动镜头、跑跳和攻击，检查武器、描边、阴影、反射、发光和拖影。")
             Divider()

@@ -232,8 +232,8 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
         <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
         <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
   if(const auto& evidence=sample.evidence){
+   const auto submitted=evidence->recording?evidence->recording->submitUs.load(std::memory_order_acquire):0;
    if(evidence->recording){
-    const auto submitted=evidence->recording->submitUs.load(std::memory_order_acquire);
     report<<",\"recording\":"<<evidence->recording->id<<",\"windowCall\":"<<evidence->windowCall
           <<",\"submittedUs\":"<<submitted;
     if(submitted){
@@ -268,8 +268,17 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
                        <<",\"mips\":"<<item.mips<<",\"layers\":"<<item.layers<<",\"baseMip\":"<<item.mip<<",\"baseLayer\":"<<item.layer;
     if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
     if(item.slot.kind==vkcap::ResourceKind::Constant){
+     const auto* snapshot=submitted?item.uniform.get():nullptr;
+     if(item.uniform)report<<",\"wordSource\":"<<quote(snapshot?snapshot->source:"unsubmitted");
      report<<",\"words\":";
-     if(item.words.empty()){report<<"null";}
+     if(snapshot&&std::string_view(snapshot->source)=="coherent-submit"){
+      report<<'[';
+      for(size_t j=0;j<snapshot->words.size();++j){
+       if(j)report<<',';
+       report<<quote(hex8(snapshot->words[j]));
+      }
+      report<<']';
+     }else if(item.words.empty()){report<<"null";}
      else{
       report<<'[';
       for(size_t j=0;j<item.words.size();++j){

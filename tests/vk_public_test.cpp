@@ -580,8 +580,20 @@ $\global\HealthBar\HPActive = 1
  };
  activate(false);gpu.start();gpu.draw(other,10);gpu.finish();
  assert(!read("$bondoflifeactive"));expect(-1,0);
+ T().publicWindow(16);
  activate(false);fill(.75f);expect(-1,2);assert(!samples.transfers);
+ assert(T().publicAudit.panelText().find("HPActive:0 idle")!=std::string::npos);
+ bool submittedRatio=false;
+ for(const auto& draw:T().takeShaderDraws())if(draw.evidence&&draw.evidence->recording->submitUs.load()){
+  for(const auto& b:draw.evidence->bindings)if(b.slot.binding==7&&b.dynamic==gpu.stride&&b.uniform){
+   assert(std::string_view(b.uniform->source)=="coherent-submit");
+   assert(b.uniform->words.at(9)==0x3f400000u);
+   submittedRatio=true;
+  }
+ }
+ assert(submittedRatio);
  activate(true,1);fill(.5f);expect(-1,2); // Original UpdateRate expression is false.
+ assert(T().publicAudit.panelText().find("HPActive:1 requested")!=std::string::npos);
  for(float ratio:{0.f,.25f,.5f,.75f,1.f}){
   activate();fill(ratio);expect(ratio,2);
  }
