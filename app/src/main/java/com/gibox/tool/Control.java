@@ -209,6 +209,24 @@ public final class Control {
         return published > 0 && published <= now && now - published < 15_000L;
     }
 
+    // Atomic replacement on Android shared storage can expose stale metadata.
+    // Only a producer timestamp is evidence of a running game. AppState also
+    // checks visible processes for versions without a heartbeat.
+    static boolean hasRecentHeartbeat(File directory, long now) {
+        return freshHeartbeat(new File(directory, "status.json"), now)
+            || freshHeartbeat(new File(directory, "vulkan-status.json"), now);
+    }
+
+    private static boolean freshHeartbeat(File file, long now) {
+        if (!file.isFile()) return false;
+        try {
+            Object stamp = Json.obj(Json.read(file, 8L << 20), "status").get("writtenAtMs");
+            return stamp != null && recentStatus(Json.integer(stamp, "writtenAtMs", 1, Long.MAX_VALUE), 0, now);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     static Status status(File directory, String pendingModel, long pendingSeq) {
         Status st = new Status();
         JSONObject j = new JSONObject();

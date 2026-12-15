@@ -97,6 +97,18 @@ public final class PublicValidationTest {
         Path latest = root.resolve("latest.txt");
         Path dir = Files.createDirectory(root.resolve("123-45"));
         try {
+            for (String name : Arrays.asList("status.json", "vulkan-status.json")) {
+                Path status = game.resolve(name);
+                Files.write(status, ("{\"writtenAtMs\":" + (now - 100) + "}").getBytes(StandardCharsets.UTF_8));
+                Files.setLastModifiedTime(status, java.nio.file.attribute.FileTime.fromMillis(now - 120_000));
+                if (!Control.hasRecentHeartbeat(game.toFile(), now)) throw new AssertionError("stale mtime " + name);
+                for (String value : Arrays.asList("{}", "{", "{\"writtenAtMs\":" + (now - 15_000) + "}",
+                        "{\"writtenAtMs\":" + (now + 1) + "}")) {
+                    Files.write(status, value.getBytes(StandardCharsets.UTF_8));
+                    Files.setLastModifiedTime(status, java.nio.file.attribute.FileTime.fromMillis(now));
+                    if (Control.hasRecentHeartbeat(game.toFile(), now)) throw new AssertionError("fresh mtime " + name);
+                }
+            }
             checkProbe(game,java.nio.file.Paths.get("app/src/main/assets/validation/public.ini"));
             invalid(game);
             Files.write(latest, "../123-45".getBytes(StandardCharsets.US_ASCII));

@@ -374,11 +374,7 @@ class AppState private constructor(private val context: Context) {
 
     private fun gameRenderingRecently(): Boolean {
         val time = System.currentTimeMillis()
-        if (Control.GAMES.any { pkg ->
-                val modified = maxOf(File(Control.shared(pkg), "status.json").lastModified(),
-                    File(Control.shared(pkg), "vulkan-status.json").lastModified())
-                modified > 0L && time - modified < 15_000L
-            }) return true
+        if (Control.GAMES.any { Control.hasRecentHeartbeat(Control.shared(it), time) }) return true
         return runCatching {
             context.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty().any { process ->
                 Control.GAMES.any { pkg -> process.processName == pkg || process.processName.startsWith("$pkg:") }

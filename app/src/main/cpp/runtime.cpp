@@ -477,10 +477,7 @@ struct VulkanControl::Impl {
     // Android's shared storage can expose the previous inode's mtime after a
     // rename. Publish the heartbeat in the same snapshot as the key receipts.
     // Keep it out of the change comparison so idle polls do not rewrite it.
-    const auto written=std::chrono::duration_cast<std::chrono::milliseconds>(
-       std::chrono::system_clock::now().time_since_epoch()).count();
-    writeAtomic(shared+"/vulkan-status.json",status.substr(0,status.size()-1)+
-       ",\"writtenAtMs\":"+std::to_string(written)+"}");
+    writeAtomic(shared+"/vulkan-status.json",withStatusHeartbeat(status));
     lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
@@ -1643,7 +1640,7 @@ struct Runtime::Impl {
   if(full==lastStatus&&tickAt<statusHeartbeatAt)return;
   lastStatus=full;statusHeartbeatAt=tickAt+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
-  auto dir=shared;worker.post([dir,full]{write(dir+"/status.json.tmp",full);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");});}
+  auto dir=shared;worker.post([dir,snapshot=withStatusHeartbeat(full)]{writeAtomic(dir+"/status.json",snapshot);});}
 
  // ---------------------------------------------------------------- tick
  bool boneRefreshPending()const{return ctl.refreshBones&&(boneRefreshDone!=ctl.refreshBones||boneRefreshDoneId!=ctl.refreshBonesCharacter);}
