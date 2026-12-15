@@ -1753,7 +1753,7 @@ struct ShaderPipelines {
  bool parameterImagesUnsupported=false;
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
- struct EvidenceStage {customShader::StagePtr module;std::string entry;};
+ struct EvidenceStage {customShader::StagePtr module;std::string entry;bool fillCandidate=false;};
  std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
  std::unordered_map<VkPipeline,const PublicIni::Fragment*> verifiedFragments;
  std::map<std::pair<VkPipeline,uint32_t>,ms::vkcap::AtlasLayout> atlasLayouts;
@@ -5339,6 +5339,20 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
  }
  return result;
 }
+// A mask can draw health, stamina, loading progress or unrelated UI. Its name
+// only routes validation samples. It never authorizes a HealthBar mapping.
+bool hasFillParameters(const std::vector<uint32_t>& code){
+ for(size_t at=5;at<code.size();){
+  const auto length=code[at]>>16;
+  if(!length||length>code.size()-at)return false;
+  const customShader::regex::Instruction inst{code.data()+at,length};
+  const auto op=inst[0]&0xffff;
+  if(op==SpvOpMemberName&&inst.name(3)=="_SmoothMaskFillParams")return true;
+  if(op==SpvOpFunction)break;
+  at+=length;
+ }
+ return false;
+}
 void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkPipelineShaderStageCreateInfo& stage){
  if(!T().inspectShaders||!stage.pName)return;
  const unsigned index=stage.stage==VK_SHADER_STAGE_VERTEX_BIT?0:stage.stage==VK_SHADER_STAGE_FRAGMENT_BIT?1:
@@ -5350,7 +5364,8 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
   found=shaders.evidenceStages.try_emplace(pipeline).first;
  }
  if(const auto module=shaders.modules.find(stage.module);module!=shaders.modules.end()){
-  found->second[index]={module->second,stage.pName};
+  found->second[index]={module->second,stage.pName,
+   index==1&&T().publicAudit.enabled&&module->second&&hasFillParameters(module->second->code)};
  }
 }
 ::VkResult tintOnCreateGraphicsPipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkGraphicsPipelineCreateInfo* p,const VkAllocationCallbacks* a,VkPipeline* out){
@@ -6462,9 +6477,11 @@ void captureNativeEvidence(VkCommandBuffer command,ms::vkcap::EvidenceCall call,
    if(it!=shaders.verifiedFragments.end()&&!it->second->byTexture.empty())
     sampleSlot=&it->second->evidence.textures.front().slot;
   }
-  if(!T().captureEvidence(call,compute,sampleSlot))return;
+  const auto stages=shaders.evidenceStages.find(pipeline);
+  const bool fill=stages!=shaders.evidenceStages.end()&&stages->second[1].fillCandidate;
+  if(!T().captureEvidence(call,compute,sampleSlot,fill))return;
   ms::vkcap::ShaderDrawSample sample;
-  if(const auto stages=shaders.evidenceStages.find(pipeline);stages!=shaders.evidenceStages.end()){
+  if(stages!=shaders.evidenceStages.end()){
    const auto load=[&](unsigned index,std::string& entry,std::shared_ptr<const std::vector<uint32_t>>& code){
     const auto& stage=stages->second[index];
     if(stage.module){entry=stage.entry;code={stage.module,&stage.module->code};}

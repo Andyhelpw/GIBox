@@ -594,6 +594,19 @@ static void texFxTransparencySpanTrial(){
  std::cout<<"Vulkan TexFx range: PASS (ordered layer requests, multiple paired ranges, independent fallback)\n";
 }
 static void shaderCaptureTrial(){
+ {
+  constexpr char name[]="_SmoothMaskFillParams";
+  constexpr unsigned words=3+(sizeof(name)+3)/4;
+  std::vector<uint32_t> code(5+words);
+  code[5]=(words<<16)|SpvOpMemberName;
+  std::memcpy(code.data()+8,name,sizeof(name));
+  assert(hasFillParameters(code));
+  code[5]=(words<<16)|SpvOpName;
+  assert(!hasFillParameters(code));
+  code[5]=(words<<16)|SpvOpMemberName;
+  code.pop_back();
+  assert(!hasFillParameters(code));
+ }
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
  ShaderPipelines shaders;

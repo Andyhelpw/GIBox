@@ -504,6 +504,47 @@ int main(){
   auto recycled=capture(42);audit.destroyed(31);audit.created(31,sizeof data,0x10);
   audit.bound(31,32,0);audit.mapped(32,0,sizeof data,data);audit.submitted(42);
   assert(std::string_view(recycled->source)=="binding-changed");
+  // A saturated scene must not lose consecutive bars sharing an atlas,
+  // pipeline and descriptors, even if only the dynamic UBO offset changes.
+  audit.publicWindow(43);
+  audit.descriptorLayout(38,{{0,0}},{{0,1}});audit.descriptorAllocated(39,35,38);
+  audit.descriptorWrite(39,0,0,{ResourceKind::Constant,31,0,8});
+  const uint64_t bars=39;
+  audit.bindPipeline(43,false,36);
+  EvidenceCall bar{};bar.command=43;bar.pipeline=36;
+  audit.created(48,1024,0x10);audit.bound(48,49,0);
+  audit.descriptorWrite(set,0,0,{ResourceKind::Constant,48,0,1024});
+  auto saturate=[&](uintptr_t cmd,bool fill){
+   audit.bindPipeline(cmd,false,36);audit.bindDescriptors(cmd,false,37,0,&set,1,nullptr,0);
+   EvidenceCall scene{};scene.command=cmd;scene.pipeline=36;
+   for(unsigned i=0;i<16;++i){
+    scene.arguments[2]=i;
+    assert(audit.captureEvidence(scene,false,nullptr,fill)&&scene.bindings.front().uniform);
+   }
+  };
+  saturate(45,false);
+  std::vector<std::shared_ptr<EvidenceUniform>> values;
+  for(unsigned i=0;i<40;++i){
+   const uint32_t offset=(i/2)%2*8;
+   audit.bindDescriptors(43,false,37,0,&bars,1,&offset,1);
+   assert(audit.captureEvidence(bar,false,nullptr,true)&&bar.windowCall==i+17);
+   assert(bar.bindings.size()==1&&bar.bindings.front().uniform);
+   values.push_back(bar.bindings.front().uniform);
+  }
+  assert(!audit.captureEvidence(bar,false,nullptr,true));
+  audit.submitted(43);
+  for(unsigned i=0;i<values.size();++i){
+   assert(std::string_view(values[i]->source)=="coherent-submit");
+   assert(values[i]->words[0]==data[(i/2)%2*2]);
+  }
+  audit.publicWindow(44);
+  saturate(46,true);
+  audit.bindPipeline(44,false,36);
+  const uint32_t zero=0;
+  audit.bindDescriptors(44,false,37,0,&bars,1,&zero,1);
+  bar.command=44;
+  assert(audit.captureEvidence(bar,false,nullptr,true)&&!bar.bindings.front().uniform);
+  assert(audit.captureEvidence(bar,false)&&bar.bindings.front().uniform);
  }
  {Tracker recorded;recorded.hotReload=true;
   constexpr uint64_t buffer=51,memory=61,source=52;
@@ -572,6 +613,8 @@ int main(){
     assert(recorded.captureEvidence(busy,false));
    }
    busy.pipeline=120;assert(!recorded.captureEvidence(busy,false));
+   assert(recorded.captureEvidence(busy,false,nullptr,true));
+   assert(recorded.captureEvidence(busy,false,nullptr,true));
    // Late HUD: distinct views in one shader must still have a chance to
    // appear after a saturated scene. Keep the extra work bounded per window.
    const ResourceSlot icon{ResourceKind::Texture,0,1};
