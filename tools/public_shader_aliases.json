@@ -1,5 +1,30 @@
 {
   "version": 1,
+  "validationTextures": {
+    "1129fa70": "Eff_Water_Trail_01_Horiz",
+    "1c78b88e": "Btn_Swim",
+    "1ed6797e": "Eff_Water_Trail_04",
+    "210cc8d0": "Eff_Water_Trail_11_2",
+    "286a7046": "Eff_Water_Trail_03_4",
+    "2b977f13": "Eff_Water_Trail_10",
+    "41148be3": "Eff_Water_Trail_07",
+    "4893aea7": "Eff_Water_Trail_01_02",
+    "4959017f": "Eff_Liquid_Water_Trail_01_Normal",
+    "49f5b14b": "Eff_Water_Trail_05_01_NoStream",
+    "50776fc3": "Eff_Water_Trail_06",
+    "54e135f3": "Eff_Water_Trail_05_Clamp",
+    "564bf65b": "Eff_Water_Trail_11",
+    "58f212d3": "Eff_Water_Trail_02",
+    "5970b99e": "Eff_Water_Trail_01",
+    "7db27917": "Btn_Dive_Down",
+    "95da9342": "GIMI Water Trails (PC)",
+    "96ac69c6": "Eff_Liquid_Water_Trail_01",
+    "9f86c908": "Eff_Water_Trail_03",
+    "b0d2673a": "Eff_Water_Trail_01_03",
+    "c766df38": "Eff_Water_Trail_03_3",
+    "d44b6550": "Eff_Water_Trail_05",
+    "f0e5d9e5": "Btn_Dive_Up"
+  },
   "fragments": [
     {
       "pc": "04911d8f38cd5d4b",

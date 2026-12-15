@@ -263,15 +263,28 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
           <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
     if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
     report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+    if(evidence->textureProbe&&evidence->textureProbe->slot==item.slot&&item.hash==evidence->textureProbe->hash)
+     report<<",\"validationTexture\":true";
     if(item.set)report<<",\"set\":"<<quote(hex(item.set))<<",\"setGeneration\":"<<item.setGeneration<<",\"dynamicOffset\":"<<item.dynamic;
     if(item.width)report<<",\"width\":"<<item.width<<",\"height\":"<<item.height<<",\"format\":"<<item.format
                        <<",\"mips\":"<<item.mips<<",\"layers\":"<<item.layers<<",\"baseMip\":"<<item.mip<<",\"baseLayer\":"<<item.layer;
     if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
     if(item.slot.kind==vkcap::ResourceKind::Constant){
      const auto* snapshot=submitted?item.uniform.get():nullptr;
+     if(evidence->waterMode&&evidence->waterMode->slot==item.slot){
+      const auto offset=evidence->waterMode->byte;
+      const auto i=offset/4;
+      std::optional<uint32_t> bits;
+      if(snapshot&&std::string_view(snapshot->source)=="coherent-submit"){
+       const auto start=snapshot->id.relative/4;
+       if(i>=start&&i-start<snapshot->words.size())bits=snapshot->words[i-start];
+      }
+      else if(submitted&&i<item.words.size())bits=item.words[i];
+      report<<",\"waterModeByte\":"<<offset<<",\"waterModeBits\":"<<(bits?quote(hex8(*bits)):"null");
+     }
      if(item.uniform)report<<",\"wordSource\":"<<quote(snapshot?snapshot->source:"unsubmitted");
      report<<",\"words\":";
-     if(snapshot&&std::string_view(snapshot->source)=="coherent-submit"){
+     if(snapshot&&snapshot->words.size()*4==snapshot->id.bound.size&&std::string_view(snapshot->source)=="coherent-submit"){
       report<<'[';
       for(size_t j=0;j<snapshot->words.size();++j){
        if(j)report<<',';

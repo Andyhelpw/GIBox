@@ -580,18 +580,29 @@ $\global\HealthBar\HPActive = 1
  };
  activate(false);gpu.start();gpu.draw(other,10);gpu.finish();
  assert(!read("$bondoflifeactive"));expect(-1,0);
+ const float mode=1.f;
+ std::memcpy(static_cast<uint8_t*>(gpu.constants.map)+gpu.stride+4,&mode,4);
  T().publicWindow(16);
  activate(false);fill(.75f);expect(-1,2);assert(!samples.transfers);
  assert(T().publicAudit.panelText().find("HPActive:0 idle")!=std::string::npos);
- bool submittedRatio=false;
+ bool submittedRatio=false,submittedMode=false;
  for(const auto& draw:T().takeShaderDraws())if(draw.evidence&&draw.evidence->recording->submitUs.load()){
+  if(draw.evidence->waterMode){
+   const auto& field=*draw.evidence->waterMode;
+   assert(field.slot.binding==7&&field.slot.set==0&&field.byte==4&&draw.evidence->pipeline==gpuHandle(other));
+   for(const auto& b:draw.evidence->bindings)if(b.slot==field.slot&&b.uniform){
+    assert(std::string_view(b.uniform->source)=="coherent-submit");
+    assert(b.uniform->words.at(field.byte/4)==0x3f800000u);
+    submittedMode=true;
+   }
+  }
   for(const auto& b:draw.evidence->bindings)if(b.slot.binding==7&&b.dynamic==gpu.stride&&b.uniform){
    assert(std::string_view(b.uniform->source)=="coherent-submit");
    assert(b.uniform->words.at(9)==0x3f400000u);
    submittedRatio=true;
   }
  }
- assert(submittedRatio);
+ assert(submittedRatio&&submittedMode);
  activate(true,1);fill(.5f);expect(-1,2); // Original UpdateRate expression is false.
  assert(T().publicAudit.panelText().find("HPActive:1 requested")!=std::string::npos);
  for(float ratio:{0.f,.25f,.5f,.75f,1.f}){
@@ -1075,13 +1086,15 @@ int main(int argc,char** argv){
  if(argc==3){measure(gpu,argv[2]);gpu.destroy();return 0;}
  tracking(gpu);
  const auto observed=T().takeShaderDraws();
- bool sampled=false;
+ bool sampled=false,probed=false;
  for(const auto& item:observed)if(item.evidence&&item.fragment&&item.vertex&&item.evidence->recording->submitUs.load()){
   for(const auto& binding:item.evidence->bindings)if(binding.slot.kind==ms::vkcap::ResourceKind::Texture){
    if(binding.set&&binding.setGeneration&&binding.hash&&binding.format&&binding.width)sampled=true;
+   const auto& hint=item.evidence->textureProbe;
+   if(hint&&binding.slot==hint->slot&&binding.hash==hint->hash&&binding.slot.element==1)probed=true;
   }
  }
- assert(sampled&&T().publicAudit.panelText().find("Tracking 6/6")!=std::string::npos);
+ assert(probed&&sampled&&T().publicAudit.panelText().find("Tracking 6/6")!=std::string::npos);
  health(gpu);
  const auto report=T().publicAudit.snapshot(0);
  for(const auto* kind:{"tracking","health","sample","sample-rejected"}){

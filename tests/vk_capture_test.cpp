@@ -532,7 +532,17 @@ int main(){
    values.push_back(bar.bindings.front().uniform);
   }
   assert(!audit.captureEvidence(bar,false,nullptr,true));
+  // A water-mode load must survive ordinary uniform saturation. A short
+  // descriptor cannot supply the field. Dynamic offsets count exactly once.
+  EvidenceField mode{{ResourceKind::Constant,0,0},8};
+  assert(!audit.captureEvidence(bar,false,nullptr,false,&mode)&&!bar.waterMode);
+  mode.byte=4;
+  assert(audit.captureEvidence(bar,false,nullptr,false,&mode)&&bar.waterMode);
+  assert(bar.bindings.size()==1&&bar.bindings.front().uniform);
+  const auto field=bar.bindings.front().uniform;
+  assert(!audit.captureEvidence(bar,false,nullptr,false,&mode)&&!bar.waterMode);
   audit.submitted(43);
+  assert(std::string_view(field->source)=="coherent-submit"&&field->words.at(1)==data[3]);
   for(unsigned i=0;i<values.size();++i){
    assert(std::string_view(values[i]->source)=="coherent-submit");
    assert(values[i]->words[0]==data[(i/2)%2*2]);
@@ -545,6 +555,20 @@ int main(){
   bar.command=44;
   assert(audit.captureEvidence(bar,false,nullptr,true)&&!bar.bindings.front().uniform);
   assert(audit.captureEvidence(bar,false)&&bar.bindings.front().uniform);
+  // A large scene UBO should contribute only the verified scalar, read on
+  // submission at the declared offset, even outside the normal prefix.
+  std::array<uint32_t,512> scene{};
+  audit.created(50,sizeof scene,0x10);audit.bound(50,51,0);
+  audit.allocatedCoherent(51);audit.mapped(51,0,sizeof scene,scene.data());
+  audit.descriptorWrite(bars,0,0,{ResourceKind::Constant,50,0,sizeof scene});
+  audit.publicWindow(45);
+  mode.byte=1300;
+  assert(audit.captureEvidence(bar,false,nullptr,false,&mode)&&bar.waterMode);
+  const auto scalar=bar.bindings.front().uniform;
+  assert(scalar&&scalar->id.relative==mode.byte&&scalar->words.size()==1);
+  scene[325]=0x3f800000u;
+  audit.submitted(44);
+  assert(std::string_view(scalar->source)=="coherent-submit"&&scalar->words[0]==scene[325]);
  }
  {Tracker recorded;recorded.hotReload=true;
   constexpr uint64_t buffer=51,memory=61,source=52;

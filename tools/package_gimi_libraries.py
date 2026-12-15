@@ -424,6 +424,14 @@ def package(output):
         identity = hashlib.sha256(b"gibox-public-components-v2\0")
         aliases = public_texture_aliases()
         shader_aliases = public_shader_aliases()
+        # Capture hints only. No PC filter, override or shader route is implied.
+        probes = json.loads(SHADER_ALIASES.read_text(encoding="utf-8")).get("validationTextures", {})
+        if not isinstance(probes, dict) or len(probes) > 128 or any(
+                not re.fullmatch(r"[0-9a-f]{8}", key) or not isinstance(label, str) or not label
+                for key, label in probes.items()):
+            raise ValueError("Invalid validation texture catalog")
+        if probes:
+            identity.update(b"validationTextures\0" + json.dumps(sorted(probes)).encode())
         groups = offset_groups()
         if groups:
             identity.update(json.dumps(groups, sort_keys=True, separators=(",", ":")).encode())
@@ -443,6 +451,7 @@ def package(output):
             "gpuShaderSources": shader_sources,
             "giboxCpuText": 1,
             "gpuTextureAliases": aliases,
+            **({"gpuValidationTextures": sorted(probes)} if probes else {}),
             **({"gpuOffsetGroups": groups} if groups else {}),
             **({"gpuShaderAliases": shader_aliases} if shader_aliases else {}),
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,

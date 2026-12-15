@@ -324,9 +324,10 @@ struct EvidenceReceipt {
  std::atomic<uint64_t> submitUs{0};
  std::atomic<uint64_t> submittedCount{0};
  std::vector<std::weak_ptr<EvidenceUniform>> uniforms;
- unsigned fillUniforms=0;
+ unsigned fillUniforms=0,probeUniforms=0;
 };
 struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
+struct EvidenceField {ResourceSlot slot;uint32_t byte;};
 struct EvidenceCall {
  enum Kind {Draw,DrawIndexed,DrawIndirect,DrawIndexedIndirect,Dispatch,DispatchIndirect,DrawMulti,DrawMultiIndexed} kind;
  uint64_t command=0,pipeline=0,atUs=0;
@@ -335,6 +336,8 @@ struct EvidenceCall {
  std::shared_ptr<const EvidenceWindow> window;
  std::vector<EvidenceBinding> bindings;
  std::shared_ptr<EvidenceReceipt> recording{};
+ std::optional<EvidenceField> waterMode{};
+ std::optional<ResourceMatch> textureProbe{};
  uint64_t windowCall=0; // ordinal includes draws skipped by the sampler
 };
 struct ShaderDrawSample {
@@ -744,6 +747,9 @@ private:
  uint64_t evidenceSubmissions=0,windowCall=0;
  size_t evidenceUniformBytes=0,fillUniformBytes=0;
  unsigned fillSamples=0;
+ static constexpr size_t probeLimit=8;
+ std::set<std::pair<uint64_t,uint32_t>> sampledTextures;
+ std::unordered_set<uint64_t> sampledFields;
  std::array<std::unordered_set<uint64_t>,2> deferredPipelines;
  std::array<std::unordered_map<uint64_t,unsigned>,2> evidenceUses;
  std::set<std::tuple<uint64_t,uint64_t,uint64_t>> evidenceSamples;
@@ -1445,16 +1451,18 @@ private:
   const auto& id=sample.id;
   const auto& ref=id.bound;
   sample.source="binding-changed";
-  if(!uniformCurrentLocked(id)||!isolatedWord(ref,ref.offset,ref.size))return;
+  const auto bytes=sample.words.size()*sizeof(uint32_t);
+  if(id.relative>ref.size||bytes>ref.size-id.relative||!uniformCurrentLocked(id)||
+     !isolatedWord(ref,ref.offset+id.relative,bytes))return;
   const auto& buffer=buffers.at(ref.handle);
   sample.source="gpu-writable";
   if(buffer.usage&transferDst||buffer.writer)return;
   sample.source="unverified-coherence";
   if(!coherentAllocations.count(buffer.memory))return;
   sample.source="unmapped";
-  const auto* data=host(buffer,ref.offset,ref.size);
+  const auto* data=host(buffer,ref.offset+id.relative,bytes);
   if(!data)return;
-  std::memcpy(sample.words.data(),data,ref.size);
+  std::memcpy(sample.words.data(),data,bytes);
   sample.source="coherent-submit";
  }
 public:
@@ -1631,14 +1639,15 @@ public:
   windowCall=0;
   evidenceUniformBytes=fillUniformBytes=0;
   fillSamples=0;
-  evidenceSamples.clear();
+  evidenceSamples.clear();sampledTextures.clear();sampledFields.clear();
   evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
  }
  bool evidenceActive()const{
   const auto until=evidenceUntil.load(std::memory_order_relaxed);
   return until&&evidenceNow()<until;
  }
- bool captureEvidence(EvidenceCall& call,bool compute,const ResourceSlot* verifiedSample=nullptr,bool fillCandidate=false){
+ bool captureEvidence(EvidenceCall& call,bool compute,const ResourceSlot* verifiedSample=nullptr,bool fillCandidate=false,
+                      const EvidenceField* field=nullptr,const std::unordered_set<uint32_t>* probes=nullptr){
   std::lock_guard<std::mutex> lock(m);
   if(!evidenceWindow||!call.pipeline)return false;
   const auto now=evidenceNow();
@@ -1646,20 +1655,43 @@ public:
   const auto found=commands.find(call.command);
   if(now>=evidenceWindow->endUs)return false;
   const bool fill=publicAudit.enabled&&!compute&&!verifiedSample&&fillCandidate;
+  call.waterMode.reset();call.textureProbe.reset();
   if(publicAudit.enabled){
    ++windowCall;
    if(found==commands.end())return false;
    const auto& sets=compute?found->second.compute:found->second.graphics;
+   // Diagnostic lanes cannot activate an override. Keep late effects and HUD
+   // controls even after the normal budgets expire. Only consult cached hashes.
+   if(!compute&&!fill&&probes&&!probes->empty()&&sampledTextures.size()<probeLimit){
+    const auto* resources=drawResourcesLocked(call.command);
+    const auto probe=[&](const auto& list){
+     for(const auto& resource:list){
+      if(resource.slot.kind==ResourceKind::Texture&&!resource.raw&&probes->count(resource.hash)&&
+         sampledTextures.emplace(call.pipeline,resource.hash).second){
+       call.textureProbe=resource;break;
+      }
+     }
+    };
+    probe(resources->observed);
+    if(!call.textureProbe)probe(resources->vertexDescriptors); // array elements, never derived hashes
+   }
+   if(!compute&&!fill&&field&&sampledFields.size()<probeLimit&&field->slot.kind==ResourceKind::Constant){
+    const auto ref=descriptorResource(sets,field->slot);
+    if(ref&&uint64_t(field->byte)+4<=ref->size&&sampledFields.insert(call.pipeline).second)
+     call.waterMode=*field;
+   }
    // HUD sprites can arrive after the ordinary scene budget is exhausted.
    // Reserve a bounded, separate sample per view on proven texture slots.
    // This records evidence only, never a match or a state transition.
-   if(!compute&&verifiedSample&&verifiedSample->kind==ResourceKind::Texture){
+   if(call.textureProbe||call.waterMode){
+    // At most two additional groups of probeLimit samples per window.
+   }else if(!compute&&verifiedSample&&verifiedSample->kind==ResourceKind::Texture){
     if(evidenceSamples.size()>=32)return false;
     const auto ref=descriptorResource(sets,*verifiedSample);
     if(!ref||!evidenceSamples.emplace(call.pipeline,ref->handle,ref->generation).second)return false;
    }else if(fill){
     // Ordered fills can share every descriptor and draw argument. Keep
-    // duplicates within the existing 128-call cap (48 + 8 + 32 + 40).
+    // duplicates within their existing 40-call budget.
     if(fillSamples>=40)return false;
     ++fillSamples;
    }else{
@@ -1726,19 +1758,27 @@ public:
    if(slot.kind==ResourceKind::Constant){
     const auto max=std::min<uint64_t>(binding.size/4,256);
     auto& uniformBytes=fill?fillUniformBytes:evidenceUniformBytes;
+    const bool targeted=call.waterMode&&call.waterMode->slot==slot;
+    const auto& receipt=call.recording;
     if(item.writer){
      for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
      if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
     }else if(publicAudit.enabled&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
-             max&&binding.size==max*4&&uniformBytes+binding.size<=16384&&
-             (fill?call.recording->fillUniforms<80:call.recording->uniforms.size()-call.recording->fillUniforms<128)&&
+             max&&(targeted||binding.size==max*4)&&
+             (targeted?receipt->probeUniforms<probeLimit:
+              uniformBytes+binding.size<=16384&&(fill?receipt->fillUniforms<80:
+               receipt->uniforms.size()-receipt->fillUniforms-receipt->probeUniforms<128))&&
              !call.recording->submitUs.load()){
      auto request=std::make_shared<EvidenceUniform>();
      auto& id=request->id;
      id.slot=slot;id.bound=binding;id.set=item.set;id.setGeneration=item.setGeneration;
      id.descriptor=descriptors.at(item.set).slots.at({slot.binding,slot.element});
-     request->words.resize(max);
-     uniformBytes+=binding.size;
+     // Large scene blocks exceed the general snapshot limit. Keep only
+     // the proven field in that case and preserve its original byte offset.
+     if(targeted&&binding.size!=max*4){
+      id.relative=call.waterMode->byte;request->words.resize(1);
+     }else request->words.resize(max);
+     if(targeted)++receipt->probeUniforms;else uniformBytes+=binding.size;
      call.recording->uniforms.emplace_back(request);
      if(fill)++call.recording->fillUniforms;
      item.uniform=std::move(request);
@@ -1761,12 +1801,19 @@ public:
     call.bindings.push_back({{ResourceKind::Shader,0,stage},{ResourceKind::Shader},hash,{}});
    }
   }
+  // A target binding may be beyond the ordinary 32-slot snapshot.
+  const auto priority=[&](const ResourceSlot& slot){
+   if(const auto ref=descriptorResource(sets,slot))add(slot,*ref);
+  };
+  if(call.waterMode)priority(call.waterMode->slot);
+  if(call.textureProbe)priority(call.textureProbe->slot);
   for(unsigned i=0;i<sets.sets.size()&&call.bindings.size()<32;++i){
    const auto& bound=sets.sets[i];
    const auto descriptorsAt=descriptors.find(bound.handle);
    if(descriptorsAt==descriptors.end()||descriptorsAt->second.generation!=bound.generation)continue;
    for(const auto& [key,binding]:descriptorsAt->second.slots){
     const ResourceSlot slot{binding.kind,i,key.first,key.second};
+    if((call.waterMode&&call.waterMode->slot==slot)||(call.textureProbe&&call.textureProbe->slot==slot))continue;
     if(const auto resource=descriptorResource(sets,slot)){add(slot,*resource);}
     if(call.bindings.size()>=32)break;
    }
@@ -1776,7 +1823,7 @@ public:
  void noteEvidence(ShaderDrawSample sample){
   std::lock_guard<std::mutex> lock(m);
   constexpr size_t maxBytes=32u<<20;
-  if(publicAudit.enabled&&shaderDrawSamples.size()>=128)return;
+  if(publicAudit.enabled&&shaderDrawSamples.size()>=128+2*probeLimit)return;
   for(auto* module:{&sample.vertex,&sample.fragment,&sample.compute}){
    if(!*module||evidenceModules.count(*module))continue;
    const auto bytes=(*module)->size()*sizeof(uint32_t);

@@ -179,16 +179,21 @@ $step = 1
         field[key] = "$\\global\\healthbar\\" + var
     for name, expr in (("bar", "b.ratio.y"), ("unrelated", "b.ratio.x")):
         info = compile_stage(name + ".frag", """
-            layout(std140,set=0,binding=7) uniform Bar { vec4 pad[2]; vec4 ratio; } b;
+            layout(std140,set=0,binding=7) uniform Bar {
+                float pad0; float _IsUnderWaterRenderMode; vec4 pad; vec4 ratio;
+            } b;
             layout(location=0) out vec4 color;
-            void main(){color=vec4(b.ratio.y,gl_FragCoord.x/32.0 <= %s ? 1.0:0.0,0,1);}
-        """ % expr)
+            void main(){color=vec4(b.ratio.y,gl_FragCoord.x/32.0 <= %s ? 1.0:0.0,%s,1);}
+        """ % (expr, "b._IsUnderWaterRenderMode" if name == "unrelated" else "0"))
         if name == "bar":
             stages.append(dict(**info, pc=health["Shader"][0], textures=[], fields=[field]))
     # Require bond detection to go through a sampled slot of the synthetic HUD.
     for stage in stages:
         if stage["pc"] == tracking["Shader"][0]:
             stage["textures"][0]["observe"] = health["Texture"]
+    # The diagnostic hint must not register a new override, including for
+    # descriptor arrays where the first image is a different texture.
+    meta["gpuValidationTextures"] = [atlas["android"]]
     # Index 9 deliberately has no rule. The last slot is the bond icon.
     textures = tracking["Texture"] + [None] + health["Texture"]
     for index, pc in enumerate(textures):

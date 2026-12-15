@@ -953,6 +953,7 @@ struct ShaderResourceAssets {
  bool computeImages=false;
 };
 struct PublicIni {
+ std::unordered_set<uint32_t> validationTextures;
  ModelShaderStates modelStates;
  customShader::ShaderPtr texFxComposite;
  ShaderResourceAssets graphicsAssets;
@@ -1764,7 +1765,7 @@ struct ShaderPipelines {
  bool parameterImagesUnsupported=false;
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
- struct EvidenceStage {customShader::StagePtr module;std::string entry;bool fillCandidate=false;};
+ struct EvidenceStage {customShader::StagePtr module;std::string entry;bool fillCandidate=false;std::optional<ms::vkcap::EvidenceField> waterMode{};};
  std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
  std::unordered_map<VkPipeline,const PublicIni::Fragment*> verifiedFragments;
  std::map<std::pair<VkPipeline,uint32_t>,ms::vkcap::AtlasLayout> atlasLayouts;
@@ -2003,7 +2004,7 @@ struct TintState {
 };
 TintState& tintState(){static TintState state;return state;}
 void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicIni>& program){
- const auto* next=program&&(!program->fragments.empty()||!program->vertices.empty())?program.get():nullptr;
+ const auto* next=program&&(!program->fragments.empty()||!program->vertices.empty()||!program->validationTextures.empty())?program.get():nullptr;
  if(next==state.fragmentProgram.get())return;
  for(auto& device:state.devices){
   auto& shaders=device.second.shaders;
@@ -5360,17 +5361,24 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
 }
 // A mask can draw health, stamina, loading progress or unrelated UI. Its name
 // only routes validation samples. It never authorizes a HealthBar mapping.
-bool hasFillParameters(const std::vector<uint32_t>& code){
+bool hasEvidenceMember(const std::vector<uint32_t>& code,std::string_view name){
  for(size_t at=5;at<code.size();){
   const auto length=code[at]>>16;
   if(!length||length>code.size()-at)return false;
   const customShader::regex::Instruction inst{code.data()+at,length};
   const auto op=inst[0]&0xffff;
-  if(op==SpvOpMemberName&&inst.name(3)=="_SmoothMaskFillParams")return true;
+  if(op==SpvOpMemberName&&inst.name(3)==name)return true;
   if(op==SpvOpFunction)break;
   at+=length;
  }
  return false;
+}
+std::optional<ms::vkcap::EvidenceField> waterModeField(const std::vector<uint32_t>& code,std::string_view entry){
+ constexpr std::string_view name="_IsUnderWaterRenderMode";
+ if(!hasEvidenceMember(code,name))return {};
+ try{
+  return customShader::evidence::Flow(code,entry,SpvExecutionModelFragment).loadedFloat(name);
+ }catch(const std::exception&){return {};}
 }
 void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkPipelineShaderStageCreateInfo& stage){
  if(!T().inspectShaders||!stage.pName)return;
@@ -5383,8 +5391,12 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
   found=shaders.evidenceStages.try_emplace(pipeline).first;
  }
  if(const auto module=shaders.modules.find(stage.module);module!=shaders.modules.end()){
-  found->second[index]={module->second,stage.pName,
-   index==1&&T().publicAudit.enabled&&module->second&&hasFillParameters(module->second->code)};
+  auto& info=found->second[index];
+  info={module->second,stage.pName};
+  if(index==1&&T().publicAudit.enabled&&module->second){
+   info.fillCandidate=hasEvidenceMember(module->second->code,"_SmoothMaskFillParams");
+   info.waterMode=waterModeField(module->second->code,info.entry);
+  }
  }
 }
 ::VkResult tintOnCreateGraphicsPipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkGraphicsPipelineCreateInfo* p,const VkAllocationCallbacks* a,VkPipeline* out){
@@ -6509,8 +6521,10 @@ void captureNativeEvidence(VkCommandBuffer command,ms::vkcap::EvidenceCall call,
     sampleSlot=&it->second->evidence.textures.front().slot;
   }
   const auto stages=shaders.evidenceStages.find(pipeline);
-  const bool fill=stages!=shaders.evidenceStages.end()&&stages->second[1].fillCandidate;
-  if(!T().captureEvidence(call,compute,sampleSlot,fill))return;
+  const auto* ps=stages!=shaders.evidenceStages.end()&&!compute?&stages->second[1]:nullptr;
+  const auto* probes=state.fragmentProgram?&state.fragmentProgram->validationTextures:nullptr;
+  if(!T().captureEvidence(call,compute,sampleSlot,ps&&ps->fillCandidate,
+                         ps&&ps->waterMode?&*ps->waterMode:nullptr,probes))return;
   ms::vkcap::ShaderDrawSample sample;
   if(stages!=shaders.evidenceStages.end()){
    const auto load=[&](unsigned index,std::string& entry,std::shared_ptr<const std::vector<uint32_t>>& code){
@@ -15312,6 +15326,14 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   }
   program->vertices=std::move(routes);
  }catch(const std::exception& ex){T().noteTextureEvent("vulkan-offset",ex.what());}
+ if(T().publicAudit.enabled&&manifest.at("gpuValidationTextures").type!=Json::Null)try{
+  std::unordered_set<uint32_t> probes;
+  for(const auto& value:jarr(manifest,"gpuValidationTextures",0,128)){
+   const auto hash=vkcap::drawHash(value.string);
+   require(hash&&probes.insert(*hash).second,"验证纹理标识无效或重复");
+  }
+  program->validationTextures=std::move(probes);
+ }catch(const std::exception& ex){T().noteTextureEvent("vulkan-validation",ex.what());}
  if(manifest.at("gpuShaderAliases").type!=Json::Null)try{
   std::unordered_map<uint32_t,PublicIni::Fragment> verified;
   for(const auto& entry:jarr(manifest,"gpuShaderAliases",0,512)){

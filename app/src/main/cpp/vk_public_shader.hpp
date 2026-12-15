@@ -188,6 +188,33 @@ struct Flow : regex::Module {
   if(offset%4||!def(type).is(SpvOpTypeFloat,3)||def(type)[2]!=32)return {};
   return uint32_t(offset);
  }
+ // Audit only. A declaration alone is insufficient. Require a direct,
+ // scalar load from an unambiguous uniform descriptor in this entry point.
+ std::optional<vkcap::EvidenceField> loadedFloat(std::string_view name)const{
+  std::optional<vkcap::EvidenceField> result;
+  for(size_t i=0;i<types;i++){
+   const auto& member=instructions[i];
+   if(opcode(member)!=SpvOpMemberName||member.name(3)!=name)continue;
+   for(size_t j=begin+1;j<end;++j){
+    const auto& load=instructions[j];
+    if(!load.is(SpvOpLoad,4)||!definitions.count(load[3]))continue;
+    const auto& chain=def(load[3]);
+    if(!chain.is(SpvOpAccessChain,5)&&!chain.is(SpvOpInBoundsAccessChain,5))continue;
+    if(!definitions.count(chain[3]))continue;
+    const auto& var=def(chain[3]);
+    if(opcode(var)!=SpvOpVariable||var[3]!=SpvStorageClassUniform||
+       def(var[1])[3]!=member[1]||literal(chain[4])!=member[2])continue;
+    const auto offset=fieldOffset(load[3],chain[3]);
+    const auto set=decoration(chain[3],SpvDecorationDescriptorSet),binding=decoration(chain[3],SpvDecorationBinding);
+    if(!offset||!set||!binding||*set>=8||*binding>65535)return {};
+    const vkcap::ResourceSlot slot{vkcap::ResourceKind::Constant,*set,*binding};
+    if(descriptor(slot,SpvStorageClassUniform)!=chain[3]||
+       (result&&(!(result->slot==slot)||result->byte!=*offset)))return {};
+    result=vkcap::EvidenceField{slot,*offset};
+   }
+  }
+  return result;
+ }
  bool namedUniform(uint32_t block,std::string_view suffix,uint32_t offset)const{
   if(!block)return false;
   const auto type=def(def(block)[1])[3];

@@ -600,12 +600,12 @@ static void shaderCaptureTrial(){
   std::vector<uint32_t> code(5+words);
   code[5]=(words<<16)|SpvOpMemberName;
   std::memcpy(code.data()+8,name,sizeof(name));
-  assert(hasFillParameters(code));
+  assert(hasEvidenceMember(code,name));
   code[5]=(words<<16)|SpvOpName;
-  assert(!hasFillParameters(code));
+  assert(!hasEvidenceMember(code,name));
   code[5]=(words<<16)|SpvOpMemberName;
   code.pop_back();
-  assert(!hasFillParameters(code));
+  assert(!hasEvidenceMember(code,name));
  }
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
