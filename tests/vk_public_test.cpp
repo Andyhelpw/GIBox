@@ -578,22 +578,27 @@ $\global\HealthBar\HPActive = 1
    assert(pixels[i].g==float(((i%extent)+0.5f)/extent<=ratio));
   }
  };
- activate(false);gpu.start();gpu.draw(other,10);gpu.finish();
+ // Record both values deliberately. The preceding Tracking window can still
+ // be open on fast devices, so its expiry must not determine our expectation.
+ T().publicWindow(15);
+ activate(false);gpu.start();gpu.draw(other,10);assert(gpu.finish()[0].b==0.f);
  assert(!read("$bondoflifeactive"));expect(-1,0);
  const float mode=1.f;
  std::memcpy(static_cast<uint8_t*>(gpu.constants.map)+gpu.stride+4,&mode,4);
  T().publicWindow(16);
  activate(false);fill(.75f);expect(-1,2);assert(!samples.transfers);
  assert(T().publicAudit.panelText().find("HPActive:0 idle")!=std::string::npos);
- bool submittedRatio=false,submittedMode=false;
+ bool submittedRatio=false;unsigned submittedModes=0;
  for(const auto& draw:T().takeShaderDraws())if(draw.evidence&&draw.evidence->recording->submitUs.load()){
   if(draw.evidence->waterMode){
    const auto& field=*draw.evidence->waterMode;
    assert(field.slot.binding==7&&field.slot.set==0&&field.byte==4&&draw.evidence->pipeline==gpuHandle(other));
    for(const auto& b:draw.evidence->bindings)if(b.slot==field.slot&&b.uniform){
     assert(std::string_view(b.uniform->source)=="coherent-submit");
-    assert(b.uniform->words.at(field.byte/4)==0x3f800000u);
-    submittedMode=true;
+    const auto& label=draw.evidence->window->label;
+    assert(label=="public-15"||label=="public-16");
+    assert(b.uniform->words.at(field.byte/4)==(label=="public-15"?0u:0x3f800000u));
+    submittedModes|=label=="public-15"?1u:2u;
    }
   }
   for(const auto& b:draw.evidence->bindings)if(b.slot.binding==7&&b.dynamic==gpu.stride&&b.uniform){
@@ -602,7 +607,7 @@ $\global\HealthBar\HPActive = 1
    submittedRatio=true;
   }
  }
- assert(submittedRatio&&submittedMode);
+ assert(submittedRatio&&submittedModes==3);
  activate(true,1);fill(.5f);expect(-1,2); // Original UpdateRate expression is false.
  assert(T().publicAudit.panelText().find("HPActive:1 requested")!=std::string::npos);
  for(float ratio:{0.f,.25f,.5f,.75f,1.f}){
