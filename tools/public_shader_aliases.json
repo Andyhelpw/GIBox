@@ -74,6 +74,24 @@
           "shader": "b9707c413ce793db"
         }
       ]
+    },
+    {
+      "pc": "4f028a0d23349e1f",
+      "android": "2d9cb03f", "crc32": "70dda367", "bytes": 19820, "entry": "main",
+      "evidence": "CN Adreno 750. Mask fill Y controlled 0/32/64/96/128 pixels in replay. The same fragment also draws party, stamina and loading masks, so require the reviewed VS and ordered UI scope.",
+      "textures": [],
+      "fields": [{
+        "slot": 0, "element": 33, "set": 1, "binding": 0, "byte": 36,
+        "active": "$\\global\\healthbar\\hpactive", "count": "$\\global\\healthbar\\barcount",
+        "total": "$\\global\\healthbar\\total", "adjust": "$\\global\\healthbar\\bondoflifeactive",
+        "predicate": "paired-horizontal-mask",
+        "orderEvidence": "Seven submitted HUD groups: both bottom-center layers agreed at three independently observed HP levels within one HP. Reject divergent layers, extra layers and changes of scope.",
+        "mask": {
+          "vertex": {"android": "50f6f524", "crc32": "a85ff369", "bytes": 5192, "entry": "main"},
+          "set": 1, "binding": 1, "byte": 128,
+          "aspectMilli": 25600, "translationYMilli": 30200
+        }
+      }]
     }
   ],
   "offsetGroups": []

@@ -1034,6 +1034,7 @@ struct PublicResourceCall {
  std::vector<ms::vkcap::ObservationIdentity> samples;
  struct AtlasCheck {const ms::vkcap::AtlasRegion* region;ms::vkcap::AtlasDraw input;};
  std::unique_ptr<AtlasCheck> atlas;
+ std::unique_ptr<ms::vkcap::ObservedUniform> maskTransform;
  std::vector<ms::vkcap::ObservedUniform> fields;
  uintptr_t origin=0;
  migoto::DrawArguments args;
@@ -1190,9 +1191,19 @@ struct PublicSample {
  ms::vkcap::ObservedUniform identity{};
  customShader::evidence::Field field;
  std::optional<float> value;
+ bool paired=false;
  float previous=0,adjust=0,total=0;
 };
 struct PublicSamples {
+ struct Layers {
+  uint64_t epoch=0,frame=0;
+  VkQueue queue{};
+  float ratio=0;
+  unsigned count=0;
+  bool consistent=true;
+  std::array<ms::vkcap::ObservedUniform,2> transform,input;
+ };
+ std::map<std::string,Layers> layers;
  std::vector<std::shared_ptr<PublicReadPage>> pages;
  std::map<std::string,PublicSample> pending;
  uint64_t transfers=0,accepted=0,rejected=0,sampleMs=0,submit=0,readBudgetFrame=~0ull;
@@ -1954,6 +1965,14 @@ void indexPublicPipeline(ShaderPipelines& shaders,VkPipeline pipeline,const cust
  const auto it=program.fragments.find(id);
  if(it==program.fragments.end())return;
  if(customShader::evidence::verified(it->second.evidence,stage.module->code,stage.entry,id)){
+  if(const auto& mask=it->second.evidence.mask){
+   if(!vertex.module||!vertex.module->capturedHash||!vertex.entries.empty()||!vertex.specialization.empty()||
+      !mask->vertex.matches(vertex.module->code,vertex.entry,*vertex.module->capturedHash))return;
+   try{
+    customShader::evidence::Flow vs(vertex.module->code,vertex.entry,SpvExecutionModelVertex);
+    if(!vs.maskTransform(*mask))return;
+   }catch(const std::exception&){return;}
+  }
   shaders.verifiedFragments[pipeline]=&it->second;
   // A reviewed VS passes this attribute unchanged to the sampled UV.
   // A matching fragment shader alone cannot establish that contract.
@@ -5641,7 +5660,7 @@ void recordPublicReads(VkCommandBuffer cb){
   std::vector<std::pair<VkBuffer,ms::vkcap::Copy>> copies;
   std::map<std::tuple<uint64_t,uint64_t,uint64_t>,size_t> locations;
   for(const auto& call:recording.calls){
-   if(call->origin!=gpuHandle(cb)||!call->shader)continue;
+   if(call->origin!=gpuHandle(cb)||!call->shader||call->shader->evidence.mask)continue;
    for(size_t n=0;n<call->fields.size();++n){
     const auto& id=call->fields[n];
     const auto& field=call->shader->evidence.fields[n];
@@ -5690,13 +5709,25 @@ void publicSampleStatus(PublicSamples& state,const char* reason,bool accepted=fa
 }
 void finishPublicSamples(VkQueue queue,VkDevice handle,TintDevice& device){
  auto& samples=device.publicSamples;
- if(samples.pending.empty())return;
+ if(samples.pending.empty()){samples.layers.clear();return;}
+ auto layers=std::move(samples.layers);samples.layers.clear();
  auto work=std::move(samples.pending);samples.pending.clear();
  if(!device.publicLogic||device.publicIni!=publicObservers||!T().publicEnabled)return;
  auto& engine=*device.publicLogic;
  for(auto& [target,request]:work){
   auto& vars=engine.globals;
   const auto& field=request.field;
+  if(request.paired){
+   const auto pair=layers.find(field.count);
+   if(pair==layers.end()){publicSampleStatus(samples,"界面遮罩未匹配");continue;}
+   const auto& group=pair->second;
+   if(!group.consistent||group.count!=2||group.queue!=queue||group.epoch!=request.epoch||
+      group.frame!=request.frame||request.value!=group.ratio||
+      !T().uniformCurrent(group.input[0])||!T().uniformCurrent(group.input[1])||
+      !T().uniformCurrent(group.transform[0])||!T().uniformCurrent(group.transform[1])){
+    publicSampleStatus(samples,"界面遮罩层缺失、比例不同或资源已失效");continue;
+   }
+  }
   auto dest=vars.find(target);
   // Reject roster changes and interrupted HUD sequences. Do not guess which
   // of several bars is health when the previous frame's count is no longer valid.
@@ -6333,7 +6364,7 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   startPublicLogic(*replacement,*program,saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();device.observationHits.clear();device.trackingSeen.clear();
-  device.publicSamples.pending.clear();device.publicSamples.status.clear();device.publicSamples.sampleMs=0;
+  device.publicSamples.pending.clear();device.publicSamples.layers.clear();device.publicSamples.status.clear();device.publicSamples.sampleMs=0;
   device.observationSources.clear();
   device.observedPersist=device.publicLogic->persistent();
  for(const auto* scope:{"global\\tracking","global\\region","global\\healthbar"}){
@@ -6531,6 +6562,32 @@ std::string observationTrace(const PublicResourceCall::Hit& hit,uint64_t serial,
 }
 // This is a submission-order observation, not proof of rasterized pixels.
 // Nothing from an abandoned, reset or failed recording is published.
+bool observeMaskLayers(ms::vkcap::Tracker& tracker,const PublicResourceCall& call,PublicSamples& samples,
+                       VkQueue queue,uint64_t epoch,uint64_t frame){
+ const auto& mapping=call.shader->evidence;
+ if(!mapping.mask)return true;
+ if(!call.maskTransform||call.fields.size()!=1)return false;
+ const auto& field=mapping.fields.front();
+ const auto& input=call.fields.front();
+ std::array<float,16> matrix{};
+ std::array<float,4> fill{};
+ if(!tracker.uniformSpan(*call.maskTransform,mapping.mask->byte,matrix)||
+    !tracker.uniformSpan(input,field.byte-4,fill)||!mapping.mask->accepts(matrix,fill))return false;
+ // Preserve draw order and the original INI count/total/adjust checks. Both
+ // visible layers must independently agree before the chosen store can publish.
+ auto& group=samples.layers[field.count];
+ if(!group.count){
+  group.epoch=epoch;group.frame=frame;group.queue=queue;group.ratio=fill[1];
+ }else if(group.epoch!=epoch||group.frame!=frame||group.queue!=queue||group.ratio!=fill[1]||
+          (group.input[0].bound.handle==input.bound.handle&&group.input[0].bound.offset==input.bound.offset)){
+  group.consistent=false;
+ }
+ if(group.count<group.input.size()){
+  group.input[group.count]=input;group.transform[group.count]=*call.maskTransform;
+ }
+ ++group.count;
+ return true;
+}
 void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial){
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(!T().publicEnabled||!publicObservers)return;
@@ -6562,7 +6619,8 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
    std::vector<PublicResourceCall::Hit> shaderRules;
    const auto* mismatch=call->atlas?T().atlasMismatch(call->origin,call->samples.front(),call->atlas->input,*call->atlas->region):nullptr;
    if(mismatch&&T().publicAudit.enabled)T().publicAudit.once("atlas-rejected",mismatch);
-   if(call->shader&&!mismatch&&std::all_of(call->samples.begin(),call->samples.end(),[](const auto& id){return T().observationCurrent(id);})){
+   if(call->shader&&!mismatch&&std::all_of(call->samples.begin(),call->samples.end(),[](const auto& id){return T().observationCurrent(id);})&&
+      observeMaskLayers(T(),*call,device.publicSamples,queue,recording.version,engine->frameNumber)){
     const auto& shader=*call->shader;
     for(size_t i=0;i<call->samples.size();++i)
      draw.bindings.emplace(shader.evidence.textures.at(i).pc,migoto::Ref::game(call->samples[i].resource.hash));
@@ -6588,6 +6646,7 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
       request.queue=queue;request.frame=engine->frameNumber;request.epoch=recording.version;request.serial=serial;
       request.previous=dest.value;request.total=vars.at(field.total).value;request.adjust=vars.at(field.adjust).value;
       request.field=field;request.identity=id;request.value=T().uniformValue(id);
+      request.paired=call->shader->evidence.mask.has_value();
       if(!request.value){
        const auto at=recording.positions.find({call.get(),i});
        if(!recording.page||recording.readFrame!=request.frame||at==recording.positions.end()){
@@ -6821,6 +6880,10 @@ struct PublicPass {
       resourceCall->shader=&shader;
       resourceCall->samples=std::move(samples);
       resourceCall->origin=gpuHandle(command);
+      if(const auto& mask=shader.evidence.mask){
+       resourceCall->maskTransform=std::make_unique<ms::vkcap::ObservedUniform>(
+        T().observeUniform(gpuHandle(command),mask->slot,mask->byte));
+      }
       for(const auto& field:shader.evidence.fields){
        resourceCall->fields.push_back(T().observeUniform(gpuHandle(command),field.slot,field.byte));
       }
@@ -15276,7 +15339,22 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
     field.pc="ps-cb"+std::to_string(juint(item,"slot",0,13));field.element=juint(item,"element",0,16383);
     field.slot={ResourceKind::Constant,uint32_t(juint(item,"set",0,7)),uint32_t(juint(item,"binding",0,65535))};
     field.byte=juint(item,"byte",0,65532);
-    require(!(field.byte%4)&&jstr(item,"predicate",32)=="normalized-threshold"&&!jstr(item,"orderEvidence",256).empty()&&
+    const auto predicate=jstr(item,"predicate",32);
+    if(predicate=="paired-horizontal-mask"){
+     const auto& scope=item.at("mask");
+     const auto& vertex=scope.at("vertex");
+     const auto vs=vkcap::drawHash(jstr(vertex,"android",8)),crc=vkcap::drawHash(jstr(vertex,"crc32",8));
+     require(vs&&crc&&field.byte%16==4&&mapping.textures.empty()&&jarr(entry,"fields",1,1).size()==1,
+             "遮罩采样缺少唯一的顶点或片元接口");
+     auto& mask=mapping.mask.emplace();
+     mask.vertex={*vs,*crc,uint32_t(juint(vertex,"bytes",20,customShader::maxModuleBytes)),jstr(vertex,"entry",128)};
+     mask.slot={ResourceKind::Constant,uint32_t(juint(scope,"set",0,7)),uint32_t(juint(scope,"binding",0,65535))};
+     mask.byte=juint(scope,"byte",0,65472);
+     require(mask.byte%16==0,"遮罩矩阵未对齐");
+     mask.aspect=juint(scope,"aspectMilli",1000,100000)/1000.f;
+     mask.translationY=juint(scope,"translationYMilli",1,1000000)/1000.f;
+    }
+    require(!(field.byte%4)&&(mapping.mask||predicate=="normalized-threshold")&&!jstr(item,"orderEvidence",256).empty()&&
       slots.insert(field.pc+"/"+std::to_string(field.element)).second,"缺少 UBO 阈值或绘制顺序证据");
     const auto variable=[&](const char* key){
      const auto name=migoto::lower(jstr(item,key,256));

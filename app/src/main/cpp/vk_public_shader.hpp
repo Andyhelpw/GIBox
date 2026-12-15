@@ -3,6 +3,7 @@
 #include "vk_capture.hpp"
 #include "vk_shader_regex.hpp"
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -39,11 +40,26 @@ struct Field {
  // The original INI still chooses if/when store runs and its destination.
  std::string active,count,total,adjust;
 };
+// A scoped pair of mask passes can represent a single visible HUD bar.
+// Layout units are mask-relative, independent of the swapchain resolution.
+struct HorizontalMask {
+ Identity vertex;
+ vkcap::ResourceSlot slot{};
+ uint32_t byte=0;
+ float aspect=0,translationY=0;
+ bool accepts(const std::array<float,16>& matrix,const std::array<float,4>& fill)const{
+  return fill[0]==1&&fill[2]==0&&fill[3]==1&&fill[1]>=0&&fill[1]<=1&&
+   matrix[0]>0&&matrix[5]>0&&std::abs(matrix[1])<1e-6f&&std::abs(matrix[4])<1e-6f&&
+   std::abs(matrix[12])<0.001f&&std::abs(matrix[13]-translationY)<0.001f&&
+   std::abs(matrix[5]/matrix[0]-aspect)<0.001f&&matrix[15]==1;
+ }
+};
 struct Fragment {
  Identity module;
  std::string pc;
  std::vector<Sample> textures;
  std::vector<Field> fields;
+ std::optional<HorizontalMask> mask{};
 };
 
 struct Flow : regex::Module {
@@ -171,6 +187,60 @@ struct Flow : regex::Module {
   }
   if(offset%4||!def(type).is(SpvOpTypeFloat,3)||def(type)[2]!=32)return {};
   return uint32_t(offset);
+ }
+ bool namedUniform(uint32_t block,std::string_view suffix,uint32_t offset)const{
+  if(!block)return false;
+  const auto type=def(def(block)[1])[3];
+  for(size_t i=0;i<types;i++){
+   const auto& x=instructions[i];
+   if(opcode(x)!=SpvOpMemberName||x[1]!=type)continue;
+   const auto name=x.name(3);
+   if(name.size()<suffix.size()||name.substr(name.size()-suffix.size())!=suffix)continue;
+   const auto member=members.find({type,x[2],SpvDecorationOffset});
+   if(member!=members.end()&&member->second==offset)return true;
+  }
+  return false;
+ }
+ bool maskTransform(const HorizontalMask& mask)const{
+  const auto block=descriptor(mask.slot,SpvStorageClassUniform);
+  if(!namedUniform(block,"_SmoothMaskTransform",mask.byte))return false;
+  unsigned columns=0;
+  for(size_t i=begin+1;i<end;++i){
+   const auto& x=instructions[i];
+   if(!x.is(SpvOpLoad,4)||!definitions.count(x[3]))continue;
+   const auto& path=def(x[3]);
+   if(!path.is(SpvOpAccessChain,6)||path[3]!=block)continue;
+   const auto type=def(def(block)[1])[3],member=literal(path[4]);
+   const auto offset=members.find({type,member,SpvDecorationOffset});
+   if(offset==members.end()||offset->second!=mask.byte)continue;
+   const auto array=def(type)[2+member],column=literal(path[5]);
+   if(column<4&&decoration(array,SpvDecorationArrayStride)==16&&
+      def(x[1]).is(SpvOpTypeVector,4)&&def(x[1])[3]==4&&def(def(x[1])[2]).is(SpvOpTypeFloat,3)&&
+      def(def(x[1])[2])[2]==32)columns|=1u<<column;
+  }
+  return columns==15;
+ }
+ // Only for a reviewed VS/PS pair with measured output. The translated PS
+ // spills a comparison to a private bool before the conditional 1/0 mask.
+ // Keep the stricter, unconditional threshold proof for ordinary mappings.
+ bool maskedThreshold(const Field& field)const{
+  const auto block=descriptor(field.slot,SpvStorageClassUniform);
+  if(field.byte%16!=4||!namedUniform(block,"_SmoothMaskFillParams",field.byte-4))return false;
+  for(size_t i=begin+1;i+11<end;++i){
+   const auto* x=&instructions[i];
+   if(!x[0].is(SpvOpFOrdGreaterThanEqual,5)||!definitions.count(x[0][3]))continue;
+   const auto& load=def(x[0][3]);
+   if(!load.is(SpvOpLoad,4)||fieldOffset(load[3],block)!=field.byte)continue;
+   if(!x[1].is(SpvOpStore,3)||x[1][2]!=x[0][2]||!x[2].is(SpvOpLoad,4)||x[2][3]!=x[1][1]||
+      !x[3].is(SpvOpSelectionMerge,3)||!x[4].is(SpvOpBranchConditional,4)||x[4][1]!=x[2][2]||
+      !x[5].is(SpvOpLabel,2)||x[5][1]!=x[4][2]||!x[8].is(SpvOpLabel,2)||x[8][1]!=x[4][3]||
+      !x[6].is(SpvOpStore,3)||!x[9].is(SpvOpStore,3)||x[6][1]!=x[9][1]||
+      !x[7].is(SpvOpBranch,2)||!x[10].is(SpvOpBranch,2)||x[7][1]!=x[3][1]||x[10][1]!=x[3][1]||
+      !x[11].is(SpvOpLabel,2)||x[11][1]!=x[3][1])continue;
+   const auto& yes=def(x[6][2]);const auto& no=def(x[9][2]);
+   if(yes.is(SpvOpConstant,4)&&yes[3]==0x3f800000u&&no.is(SpvOpConstant,4)&&!no[3])return true;
+  }
+  return false;
  }
  bool threshold(const Field& field)const{
   const auto block=descriptor(field.slot,SpvStorageClassUniform);
@@ -341,6 +411,7 @@ inline bool verified(const Fragment& mapping,const std::vector<uint32_t>& code,s
  if(!mapping.module.matches(code,entry,hash))return false;
  try{
   Flow flow(code,entry,SpvExecutionModelFragment);
+  if(mapping.mask)return mapping.fields.size()==1&&mapping.textures.empty()&&flow.maskedThreshold(mapping.fields.front());
   for(const auto& sample:mapping.textures)if(!flow.sampled(sample.slot))return false;
   for(const auto& field:mapping.fields)if(!flow.threshold(field))return false;
   return !mapping.textures.empty()||!mapping.fields.empty();

@@ -115,9 +115,22 @@ def public_shader_aliases():
         fields = set()
         for field in item.get("fields", []):
             key = (field["slot"], field["element"])
-            if (key in fields or field["predicate"] != "normalized-threshold" or field["byte"] % 4
+            paired = field["predicate"] == "paired-horizontal-mask"
+            if (key in fields or (not paired and field["predicate"] != "normalized-threshold") or field["byte"] % 4
                     or not field["orderEvidence"]):
                 raise ValueError("Invalid or ambiguous uniform field evidence")
+            if paired:
+                mask = field["mask"]
+                vertex = mask["vertex"]
+                if (slots or len(item["fields"]) != 1 or field["byte"] % 16 != 4 or not vertex["entry"]
+                        or not all(re.fullmatch("[0-9a-f]{8}", vertex[k]) for k in ("android", "crc32"))
+                        or not 20 <= vertex["bytes"] <= 4 << 20 or vertex["bytes"] % 4
+                        or mask["byte"] % 16 or not 0 <= mask["byte"] <= 65472):
+                    raise ValueError("Invalid ordered mask interface")
+                for name, lo, hi in (("set", 0, 7), ("binding", 0, 65535), ("aspectMilli", 1000, 100000),
+                                     ("translationYMilli", 1, 1000000)):
+                    if type(mask[name]) is not int or not lo <= mask[name] <= hi:
+                        raise ValueError(f"Invalid ordered mask {name}")
             for name, limit in (("slot", 13), ("element", 16383), ("set", 7), ("binding", 65535), ("byte", 65532)):
                 if type(field[name]) is not int or not 0 <= field[name] <= limit:
                     raise ValueError(f"Invalid uniform field {name}")

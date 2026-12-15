@@ -2628,6 +2628,54 @@ template<size_t N=9>static std::array<uint16_t,N> observerFixture(uint32_t targe
  assert(digest(mask)==target);
  return words;
 }
+static void publicMaskTrial(){
+ using namespace ms::vkcap;
+ Tracker tracker;tracker.hotReload=true;tracker.observeUniforms=true;
+ constexpr uintptr_t cb=90;
+ constexpr uint64_t set=4;
+ std::array<float,192> data{};
+ tracker.created(1,sizeof(data),0x10);tracker.bound(1,2,0);tracker.allocatedCoherent(2);
+ tracker.mapped(2,0,sizeof(data),data.data());
+ tracker.pipelineCreated(5,6,{});tracker.bindPipeline(cb,false,5);
+ tracker.descriptorLayout(3,{{0,0},{1,0}},{{0,1},{1,1}});
+ tracker.descriptorAllocated(set,7,3);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Constant,1,0,16});
+ tracker.descriptorWrite(set,1,0,{ResourceKind::Constant,1,0,64});
+ PublicIni::Fragment shader;
+ auto& mask=shader.evidence.mask.emplace();
+ mask.slot={ResourceKind::Constant,0,1};mask.aspect=12;mask.translationY=20;
+ auto& field=shader.evidence.fields.emplace_back();
+ field.byte=4;field.slot={ResourceKind::Constant,0,0};field.count="bars";
+ PublicResourceCall call;call.shader=&shader;
+ PublicSamples samples;
+ const auto queue=fake<VkQueue>(9);
+ const auto draw=[&](unsigned row,float ratio,float x,float y,unsigned frame=10){
+  uint32_t offsets[]={row*256,row*256+64};
+  auto* u=data.data()+row*64;
+  u[0]=u[3]=1;u[1]=ratio;
+  auto* m=u+16;
+  m[0]=.01f;m[5]=.12f;m[12]=x;m[13]=y;m[15]=1;
+  tracker.bindDescriptors(cb,false,6,0,&set,1,offsets,2);
+  call.maskTransform=std::make_unique<ObservedUniform>(tracker.observeUniform(cb,mask.slot,0));
+  call.fields={tracker.observeUniform(cb,field.slot,4)};
+  return observeMaskLayers(tracker,call,samples,queue,1,frame);
+ };
+ assert(!draw(0,.6f,2,20)&&!draw(0,.6f,0,15)&&!draw(0,1.1f,0,20));
+ assert(samples.layers.empty());
+ assert(draw(0,.75f,0,20)&&draw(1,.75f,0,20));
+ const auto& pair=samples.layers.at("bars");
+ assert(pair.consistent&&pair.count==2&&pair.ratio==.75f);
+ assert(draw(2,.75f,0,20)&&pair.count==3);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(1,.5f,0,20)&&!samples.layers.at("bars").consistent);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(1,.25f,0,20,11)&&!samples.layers.at("bars").consistent);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(0,.25f,0,20)&&!samples.layers.at("bars").consistent);
+ tracker.unmapped(2);tracker.mapped(2,0,sizeof(data),data.data());
+ assert(!observeMaskLayers(tracker,call,samples,queue,1,10));
+ std::cout<<"Public mask PASS: ordered layers, scope, divergent ratios, repeated input, new frame and remap\n";
+}
 static void publicUniformTrial(){
  using namespace ms::vkcap;
  Tracker t;t.hotReload=true;t.observeUniforms=true;
@@ -5630,7 +5678,7 @@ int main(){
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();
- publicUniformTrial();publicResourcesTrial();
+ publicUniformTrial();publicMaskTrial();publicResourcesTrial();
  publicRegionTrial();
 #endif
 }

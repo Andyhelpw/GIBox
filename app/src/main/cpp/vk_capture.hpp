@@ -1568,6 +1568,20 @@ public:
  bool uniformCurrent(const ObservedUniform& id){
   std::lock_guard<std::mutex> lock(m);return uniformCurrentLocked(id);
  }
+ // Submit-time scope checks need several adjacent components from the same
+ // mapped UBO. Never extend a scalar copy or an unverified mapping to a span.
+ template<size_t N> bool uniformSpan(const ObservedUniform& id,uint32_t start,std::array<float,N>& out){
+  std::lock_guard<std::mutex> lock(m);
+  if(!id.hostSource.generation||id.writer||!uniformCurrentLocked(id)||start%4||
+     start>id.bound.size||sizeof(out)>id.bound.size-start)return false;
+  const auto& buffer=buffers.at(id.bound.handle);
+  if(buffer.writer||(buffer.usage&transferDst)||!coherentAllocations.count(buffer.memory)||
+     !isolatedWord(id.bound,id.bound.offset+start,sizeof(out)))return false;
+  uint64_t version=0;
+  const auto* bytes=host(buffer,id.bound.offset+start,sizeof(out),&version);
+  if(!bytes||version!=id.mapping)return false;
+  std::memcpy(out.data(),bytes,sizeof(out));return true;
+ }
  std::optional<float> uniformValue(const ObservedUniform& id){
   std::lock_guard<std::mutex> lock(m);
   if(!uniformCurrentLocked(id))return {};
