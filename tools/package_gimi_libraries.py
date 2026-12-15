@@ -47,6 +47,24 @@ def public_texture_aliases():
     return entries
 
 
+def check_atlas(item, whole):
+    vs = item["vertex"]
+    for field, digits in ((item["android"], 8), (item["sha256"], 64),
+                          (vs["android"], 8), (vs["crc32"], 8)):
+        if not re.fullmatch("[0-9a-f]{%d}" % digits, field):
+            raise ValueError("Invalid public atlas identity")
+    if (not item["evidence"] or item["android"] in whole or not vs["entry"]
+            or not 20 <= vs["bytes"] <= 4 << 20 or vs["bytes"] % 4
+            or not 0 <= vs["location"] < 32 or not 1 <= len(item["rects"]) <= 64
+            or item["mips"] != 1 or not 0 < item["format"] <= 0x7fffffff):
+        raise ValueError("Invalid or ambiguous public atlas")
+    for x, y, w, h in item["rects"]:
+        if (not all(type(v) is int for v in (x, y, w, h))
+                or not 0 <= x < x+w <= item["width"] <= 65536
+                or not 0 <= y < y+h <= item["height"] <= 65536):
+            raise ValueError("Invalid public atlas rectangle")
+
+
 def public_shader_aliases():
     # Only reviewed captures enter the default pack. One PC shader may have
     # multiple device variants, but an Android module cannot pick two rules.
@@ -88,6 +106,12 @@ def public_shader_aliases():
                 hashes.add(row["hash"])
             if item["pc"] not in {row["shader"] for row in routes}:
                 raise ValueError("Missing primary shader texture selector")
+            if any("atlas" in row for row in routes):
+                whole = hashes | {t["android"] for t in public_texture_aliases()}
+                for row in routes:
+                    if "atlas" in row:
+                        check_atlas(row["atlas"], whole)
+                        whole.add(row["atlas"]["android"])
         fields = set()
         for field in item.get("fields", []):
             key = (field["slot"], field["element"])

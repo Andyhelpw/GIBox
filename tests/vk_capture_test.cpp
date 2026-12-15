@@ -103,6 +103,32 @@ int main(){
   for(const auto& hit:hits)assert(hit.slot==tex&&hit.raw.value_or(hit.hash)==hash);
   track.submitted(11);track.beginCommands(10);bind(10);
   assert(track.boundResource(10,tex)==hash);
+  {
+   // Same atlas, different sprite, nonzero binding and attribute offsets.
+   const auto sprite=track.sampledObservation(10,tex,{},{});
+   assert(sprite);
+   const AtlasRegion region{{pc,37,4,4,1},{{0,0,2,2},{2,2,2,2}}};
+   float vb[]={0,0,0,0,0, .1f,.1f,0, .4f,.1f,0, .1f,.4f};
+   uint16_t ib[]={0,7,0,1,2};
+   track.created(91,sizeof vb,0x80);track.bound(91,92,0);track.allocatedCoherent(92);
+   track.mapped(92,0,sizeof vb,vb);track.bindVertex(10,2,91,4);
+   track.created(93,sizeof ib,0x40);track.bound(93,94,0);track.allocatedCoherent(94);
+   track.mapped(94,0,sizeof ib,ib);track.indexBound(93,2,10,0);
+   RenderDraw d{true,3,1,1,0,1};
+   const auto mesh=track.observeAtlas(10,d,{2,4,12});
+   assert(mesh);
+   const auto check=[&]{return !track.atlasMismatch(10,*sprite,*mesh,region);};
+   assert(check());
+   vb[5]=vb[6]=.8f;assert(!check()); // triangle straddles two valid sprites
+   vb[5]=.1f;vb[6]=NAN;assert(!check());
+   vb[6]=.4f;assert(!check());vb[6]=.1f;
+   ib[3]=3;assert(!check());ib[3]=1;assert(check());
+   track.unmapped(92);assert(!check());track.mapped(92,0,sizeof vb,vb);assert(check());
+   track.created(95,4,0x80);track.bound(95,92,24);assert(!check());
+   track.destroyed(95);assert(check());
+   track.destroyed(91);track.created(91,sizeof vb,0x80);track.bound(91,92,0);assert(!check());
+   track.destroyed(91);track.destroyed(93);track.unmapped(92);track.unmapped(94);
+  }
   track.copiedImage(10,1,3,left);assert(!track.boundResource(10,tex));
   track.copiedImage(10,1,3,right);assert(track.boundResource(10,tex)==hash);
   track.imageChanged(10,3,0,1,0,1);assert(!track.boundResource(10,tex));

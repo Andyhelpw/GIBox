@@ -221,6 +221,19 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
+// An atlas is not a texture alias. Its PC identity is valid only for a
+// verified shader pair and the triangles consumed by this particular draw.
+struct AtlasRegion {
+ TextureAlias shape{};
+ std::vector<std::array<uint32_t,4>> rects;
+};
+struct AtlasLayout {uint32_t binding,offset,stride;};
+struct AtlasDraw {
+ AtlasLayout layout;
+ ResourceBinding vertices,indices;
+ uint32_t width,count,first;
+ int32_t base;
+};
 // Frozen descriptor identity, including dynamic offset and the writer observed
 // at the draw. An allocation handle on its own cannot identify a UI field.
 struct ObservedUniform {
@@ -1072,6 +1085,7 @@ public:
  bool allSkins=false;
  bool renderTextures=false;
  std::atomic<bool> observeUniforms{false};
+ std::atomic<bool> observeAtlases{false};
  PublicAudit publicAudit;
  bool inspectShaders=false; // Full diagnostics, configured at game startup.
  bool hotReload=false;
@@ -1351,19 +1365,19 @@ private:
   }
   state.observedAt=graphicsEpoch;return &state;
  }
- bool isolatedWord(const ResourceBinding& ref,uint64_t byte)const{
+ bool isolatedWord(const ResourceBinding& ref,uint64_t byte,uint64_t bytes=4)const{
   const auto it=buffers.find(ref.handle);
   if(it==buffers.end()||!ref.generation||ref.generation!=it->second.generation)return false;
   const auto& buffer=it->second;
-  if(!buffer.bound||!buffer.ordinary||(buffer.usage&~readOnlyBufferUses)||byte>buffer.size||buffer.size-byte<4||
+  if(!buffer.bound||!buffer.ordinary||(buffer.usage&~readOnlyBufferUses)||byte>buffer.size||buffer.size-byte<bytes||
      buffer.memoryOffset>UINT64_MAX-buffer.size)return false;
   const auto alias=bindingsByMemory.find(buffer.memory);
   if(alias==bindingsByMemory.end())return false;
   const auto first=buffer.memoryOffset+byte;
   const auto& offsets=alias->second.offsets;
   const auto widest=alias->second.widest;
-  for(auto at=offsets.lower_bound(first>widest?first-widest:0);at!=offsets.end()&&at->first<first+4;++at){
-   if(at->second!=ref.handle&&overlaps(first,4,at->first,buffers.at(at->second).size))return false;
+  for(auto at=offsets.lower_bound(first>widest?first-widest:0);at!=offsets.end()&&at->first<first+bytes;++at){
+   if(at->second!=ref.handle&&overlaps(first,bytes,at->first,buffers.at(at->second).size))return false;
   }
   return true;
  }
@@ -1416,6 +1430,72 @@ private:
   return writer?writtenWord(*writer,offset):std::nullopt;
  }
 public:
+ std::optional<AtlasDraw> observeAtlas(uintptr_t cmd,const RenderDraw& draw,const AtlasLayout& layout){
+  if(draw.opaque()||!draw.hasWork()||draw.count%3||draw.count>384||draw.first>UINT32_MAX-(draw.count-1)||layout.stride<8||
+     layout.stride>4096||layout.offset>layout.stride-8)return {};
+  std::lock_guard<std::mutex> lock(m);
+  const auto it=commands.find(cmd);
+  if(it==commands.end()||pendingOverflow.count(cmd)||layout.binding>=it->second.vertices.size())return {};
+  AtlasDraw input{layout,it->second.vertices[layout.binding],{},0,draw.count,draw.first,0};
+  if(!input.vertices.generation)return {};
+  if(draw.indexed){
+   const auto at=drawBindings.find(cmd);if(at==drawBindings.end())return {};
+   const auto& ib=at->second;
+   input.indices={ResourceKind::Index,ib.buffer,ib.offset,~0ull,ib.generation};
+   input.width=ib.width;input.base=draw.baseVertex;
+  }
+  return input;
+ }
+ // Read the submitted range anew even for a reused command buffer. Do not
+ // infer sprite identity from an old snapshot, a draw count or a UV centre.
+ const char* atlasMismatch(uintptr_t cmd,const ObservationIdentity& id,const AtlasDraw& input,const AtlasRegion& region){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=images.find(id.handle);
+  const auto& shape=region.shape;
+  if(at==images.end()||at->second.generation!=id.generation||at->second.width!=shape.width||
+     at->second.height!=shape.height||at->second.format!=shape.format||at->second.mips!=shape.mips)return "image";
+  if(pendingOverflow.count(cmd))return "lost writes";
+  const char* reason=nullptr;
+  auto read=[&](const ResourceBinding& ref,uint64_t offset,uint64_t bytes,uint32_t usage)->const uint8_t*{
+   reason="range or alias";
+   if(offset>ref.size||bytes>ref.size-offset||ref.offset>UINT64_MAX-offset||!isolatedWord(ref,ref.offset+offset,bytes))return nullptr;
+   const auto& b=buffers.at(ref.handle);
+   if(!(b.usage&usage))return nullptr;
+   reason="GPU writer";
+   if(b.writer||latestBufferWrite(cmd,ref.handle,[](const auto&){return true;}))return nullptr;
+   reason="unverified coherent memory";
+   if(!coherentAllocations.count(b.memory))return nullptr;
+   reason=usage==indexUsage?"unmapped IB":"unmapped VB";
+   return host(b,ref.offset+offset,bytes);
+  };
+  const auto& layout=input.layout;
+  const uint8_t* indices=nullptr;
+  if(input.width){
+   indices=read(input.indices,uint64_t(input.first)*input.width,uint64_t(input.count)*input.width,indexUsage);
+   if(!indices)return reason;
+  }
+  float u[3],v[3];
+  for(unsigned i=0;i<input.count;++i){
+   uint32_t idx=0;
+   if(indices)std::memcpy(&idx,indices+i*input.width,input.width);
+   else idx=input.first+i;
+   const int64_t vertex=int64_t(idx)+input.base;
+   if(vertex<0||vertex>UINT32_MAX)return "vertex range";
+   const auto* uv=read(input.vertices,uint64_t(vertex)*layout.stride+layout.offset,8,0x80);
+   if(!uv)return reason;
+   const unsigned k=i%3;
+   std::memcpy(&u[k],uv,4);std::memcpy(&v[k],uv+4,4);
+   u[k]*=shape.width;v[k]*=shape.height;
+   if(k!=2)continue;
+   if((u[1]-u[0])*(v[2]-v[0])==(u[2]-u[0])*(v[1]-v[0]))return "degenerate UV";
+   if(std::none_of(region.rects.begin(),region.rects.end(),[&](const auto& r){
+    for(unsigned j=0;j<3;++j)
+     if(!(u[j]>=r[0]&&v[j]>=r[1]&&u[j]<=r[0]+r[2]&&v[j]<=r[1]+r[3]))return false;
+    return true;
+   }))return "other sprite";
+  }
+  return nullptr;
+ }
  ObservedUniform observeUniform(uintptr_t command,const ResourceSlot& slot,uint32_t relative){
   std::lock_guard<std::mutex> lock(m);
   const auto at=commands.find(command);

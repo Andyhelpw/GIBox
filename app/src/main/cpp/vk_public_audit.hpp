@@ -55,6 +55,18 @@ public:
   if(seen.size()>=capacity||!seen.emplace(kind,detail.substr(0,384)).second)return;
   append(std::move(kind),std::move(detail));
  }
+ // The upstream command list clears the inputs on Present. Log only the
+ // transitions, separately from the six derived, user-visible states.
+ void trackingInputs(const std::array<bool,7>& flags){
+  if(!enabled)return;
+  std::lock_guard<std::mutex> lock(mutex);
+  if(haveInputs&&lastInputs==flags)return;
+  haveInputs=true;lastInputs=flags;
+  char text[128];
+  std::snprintf(text,sizeof text,"swim=%d underwater=%d droplets=%d statusIcon=%d rain=%d jump=%d down=%d",
+   flags[0],flags[1],flags[2],flags[3],flags[4],flags[5],flags[6]);
+  append("tracking-inputs",text);
+ }
  void offset(float dy,float face,std::string_view role,std::string_view missing,uint32_t hash){
   if(!enabled)return;
   std::lock_guard<std::mutex> lock(mutex);
@@ -82,7 +94,7 @@ public:
   if(!s.active){
    if(display!="Public libraries inactive"){
     display="Public libraries inactive";append("state",display);
-    lastState.clear();lastSample.clear();ready.clear();blocked.clear();seen.clear();
+    lastState.clear();lastSample.clear();ready.clear();blocked.clear();seen.clear();haveInputs=false;
     lastOffsetUs=0;lastRole.clear();latestRejected=false;
    }
    return;
@@ -139,6 +151,8 @@ private:
  uint64_t serial=0,dropped=0,lastOffsetUs=0,lastAccepted=0,lastRejected=0;
  float lastY=0,lastFace=0;
  bool latestRejected=false;
+ bool haveInputs=false;
+ std::array<bool,7> lastInputs{};
  std::string display,lastState,lastSample,lastRole;
  void append(std::string kind,std::string detail){
   if(events.size()==capacity){events.pop_front();++dropped;}

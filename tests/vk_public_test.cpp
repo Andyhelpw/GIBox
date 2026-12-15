@@ -110,7 +110,7 @@ struct Trial {
                                      reinterpret_cast<const uint32_t*>(bytes.data())};
   VkShaderModule result{};check(tintOnCreateShaderModule(device,&ci,nullptr,&result));return result;
  }
- VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert",bool geometry=false){
+ VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert",bool geometry=false,bool atlas=false){
   auto vert=module(vertex),frag=module(name);
   VkPipelineShaderStageCreateInfo stages[]={
    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vert,"main",nullptr},
@@ -118,7 +118,8 @@ struct Trial {
   VkPipelineVertexInputStateCreateInfo vi{};vi.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
   VkVertexInputBindingDescription vb{0,12,VK_VERTEX_INPUT_RATE_VERTEX};
   VkVertexInputAttributeDescription attr{0,0,VK_FORMAT_R32G32B32_SFLOAT,0};
-  if(geometry){vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&vb;
+  if(atlas)attr={2,0,VK_FORMAT_R32G32_SFLOAT,4};
+  if(geometry||atlas){vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&vb;
    vi.vertexAttributeDescriptionCount=1;vi.pVertexAttributeDescriptions=&attr;}
   VkPipelineDepthStencilStateCreateInfo ds{};ds.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
   ds.depthTestEnable=ds.depthWriteEnable=geometry;ds.depthCompareOp=VK_COMPARE_OP_LESS;
@@ -278,6 +279,7 @@ struct Trial {
   for(unsigned k=0;k<images.size();++k){
    auto& i=images[k];i=image(VK_FORMAT_R8G8B8A8_UNORM,4,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
    std::fill_n(static_cast<uint32_t*>(staging.map)+16*k,16,0xff33ff01u+k);
+   if(k==9)for(unsigned i=0;i<16;++i)if(i%4>=2)static_cast<uint32_t*>(staging.map)[16*k+i]=0xff33ff50;
    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,
     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,i.value,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
@@ -485,6 +487,35 @@ void tracking(Trial& gpu){
  frame({{0,2}},0);frame({{0,3},{1,5},{4,8}},glide|swim|underwater|wet|rain);
  frame({},0);frame({{0,0},{0,0}},swim|wet);frame({},0);
  assert(T().publicAudit.panelText().find("seen:6")!=std::string::npos);
+ // A shared image must not trigger the elemental status rule when the
+ // submitted triangle actually samples the unrelated right-hand sprite.
+ {
+  const auto shader=gpu.pipeline("atlas.frag","atlas.vert",false,true);
+  auto uv=gpu.buffer(36,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+  T().allocatedCoherent(gpuHandle(uv.memory));
+  auto sprite=[&](float x,bool status){
+   const float data[]={0,x,.1f,0,x+.2f,.1f,0,x,.4f};
+   std::memcpy(uv.map,data,sizeof data);
+   gpu.start();gpu.draw(shaders[2],6);
+   const VkDeviceSize offset=0;
+   vkCmdBindVertexBuffers(gpu.cb,0,1,&uv.value,&offset);
+   T().bindVertex(gpuHandle(gpu.cb),0,gpuHandle(uv.value),0);
+   gpu.draw(shader,9);
+   const auto* pixels=gpu.finish();
+   assert(std::abs(pixels[0].r-(status?10:80)/255.f)<1e-5f);
+   assert(bool(read("statuscheck"))==status);
+   gpu.present();expect(status?wet:0);
+  };
+  sprite(.1f,true);sprite(.6f,false);sprite(.1f,true);
+  const auto events=T().publicAudit.snapshot(0).entries;
+  for(const char* conditions:{"droplets=1 statusIcon=0","droplets=1 statusIcon=1","jump=1 down=1","jump=0 down=1"}){
+   assert(std::any_of(events.begin(),events.end(),[&](const auto& e){
+    return e.kind=="tracking-inputs"&&e.detail.find(conditions)!=std::string::npos;
+   }));
+  }
+  gpu.drop(uv);T().freedMemory(gpuHandle(uv.memory));
+  frame({},0);
+ }
  // Lose the generation between the command recording and submission. Keep
  // the device object alive for the GPU, but discard its tracker identity.
  gpu.start();gpu.draw(shaders[0],0);
@@ -492,7 +523,7 @@ void tracking(Trial& gpu){
  T().viewDestroyed(gpuHandle(firstImage.view));
  T().imageView(gpuHandle(firstImage.view),gpuHandle(firstImage.value),0,0);
  assert(gpu.finish()[0].a==1);gpu.present();expect(0);
- std::cout<<"Tracking offscreen PASS: 9 textures, 6 rules, 7 variants, "<<draws
+ std::cout<<"Tracking offscreen PASS: 9 rules + mixed atlas, 6 shaders, 8 variants, "<<draws+6
           <<" draws with sampled color and submitted Present state"<<std::endl;
 }
 void health(Trial& gpu){

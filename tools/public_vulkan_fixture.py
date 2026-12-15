@@ -151,6 +151,26 @@ $step = 1
             stages.append(dict(**info, pc=shader, textures=[dict(slot=0, set=0, binding=5, element=1, region="full")]))
     # One mobile shader can serve distinct PC rules, selected by the sampled texture.
     stages[2]["byTexture"] = [dict(hash=tracking["Texture"][i+4], shader=tracking["Shader"][i]) for i in (2, 3)]
+    uv = compile_stage("atlas.vert", """
+        layout(location=2) in vec2 coord;
+        layout(location=1) out vec2 uv;
+        void main(){
+          vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+          gl_Position = vec4(2*p-1,0,1);
+          uv=coord;
+        }
+    """)
+    atlas_ps = compile_stage("atlas.frag", """
+        layout(location=1) in vec2 uv;
+        layout(set=0,binding=5) uniform sampler2D pictures[2];
+        layout(location=0) out vec4 color;
+        void main(){color=texture(pictures[1],uv);}
+    """)
+    data = bytes([10,255,51,255]*2 + [80,255,51,255]*2)*4
+    atlas = dict(android=crc32c(data), format=37, width=4, height=4, mips=1, vertex=dict(**uv, location=2),
+                 evidence="synthetic left half only", rects=[[0,0,2,4]])
+    stages.append(dict(**atlas_ps, pc=tracking["Shader"][0], textures=stages[0]["textures"],
+                       byTexture=[dict(hash=tracking["Texture"][4], shader=tracking["Shader"][0], atlas=atlas)]))
     health = overrides(root, meta, "HealthBar")
     assert (len(health["Texture"]), len(health["Shader"])) == (1, 1)
     field = dict(slot=0, element=33, set=0, binding=7, byte=36, predicate="normalized-threshold",

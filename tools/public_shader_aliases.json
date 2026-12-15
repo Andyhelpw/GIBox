@@ -36,7 +36,15 @@
         },
         {
           "hash": "e7cd02f4",
-          "shader": "04911d8f38cd5d4b"
+          "shader": "04911d8f38cd5d4b",
+          "atlas": {
+            "android": "a5f47cdf", "width": 512, "height": 256, "format": 165, "mips": 1,
+            "sha256": "644c2138adbbdc1353d9f4a2410a17f4b6dd6be4ba1c79079ba9b883d1079cf9",
+            "vertex": {"android": "11ad67e5", "crc32": "a4ff43df", "bytes": 4032, "entry": "main", "location": 2},
+            "evidence": "CN submitted HUD. VS location 2 passes UV directly to varying 1 and PS samples it unchanged. Eight UI_Buff_Element sprite textureRects on this atlas exclude all seven UI_Gcg_DiceS sprites.",
+            "rects": [[0,0,64,64], [66,0,64,64], [132,0,64,64], [322,0,53,53],
+                      [0,66,64,64], [66,66,64,64], [0,132,64,64], [66,132,63,64]]
+          }
         }
       ]
     },

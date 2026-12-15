@@ -984,6 +984,12 @@ struct PublicIni {
   // A single sampled descriptor may distinguish several PC shader variants.
   // Resolve the original lists once per registry generation.
   std::unordered_map<uint32_t,std::vector<Observer>> byTexture;
+  struct Atlas {
+   customShader::evidence::Identity vertex;
+   unsigned location=0;
+   ms::vkcap::AtlasRegion region;
+  };
+  std::unordered_map<uint32_t,Atlas> atlases;
  };
  std::unordered_map<uint32_t,Fragment> fragments;
  struct Vertex {
@@ -1026,6 +1032,8 @@ struct PublicResourceCall {
  const PublicIni::Fragment* shader=nullptr; // owned by PublicRecording::program
  const std::vector<PublicIni::Observer>* selected=nullptr;
  std::vector<ms::vkcap::ObservationIdentity> samples;
+ struct AtlasCheck {const ms::vkcap::AtlasRegion* region;ms::vkcap::AtlasDraw input;};
+ std::unique_ptr<AtlasCheck> atlas;
  std::vector<ms::vkcap::ObservedUniform> fields;
  uintptr_t origin=0;
  migoto::DrawArguments args;
@@ -1748,6 +1756,7 @@ struct ShaderPipelines {
  struct EvidenceStage {customShader::StagePtr module;std::string entry;};
  std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
  std::unordered_map<VkPipeline,const PublicIni::Fragment*> verifiedFragments;
+ std::map<std::pair<VkPipeline,uint32_t>,ms::vkcap::AtlasLayout> atlasLayouts;
  std::unordered_map<VkPipeline,const PublicIni::Vertex*> verifiedVertices;
  using OffsetMembers=std::map<VkPipeline,customShader::ShaderPtr>;
  std::map<const customShader::offset::Family*,OffsetMembers> offsetMembers;
@@ -1755,6 +1764,8 @@ struct ShaderPipelines {
  void forgetPublic(VkPipeline pipeline){
   auditedPipelines.erase(pipeline);
   verifiedFragments.erase(pipeline);
+  auto layout=atlasLayouts.lower_bound({pipeline,0});
+  while(layout!=atlasLayouts.end()&&layout->first.first==pipeline)layout=atlasLayouts.erase(layout);
   if(auto it=verifiedVertices.find(pipeline);it!=verifiedVertices.end()){
    offsetMembers[it->second->family.get()].erase(pipeline);
    verifiedVertices.erase(it);
@@ -1944,6 +1955,21 @@ void indexPublicPipeline(ShaderPipelines& shaders,VkPipeline pipeline,const cust
  if(it==program.fragments.end())return;
  if(customShader::evidence::verified(it->second.evidence,stage.module->code,stage.entry,id)){
   shaders.verifiedFragments[pipeline]=&it->second;
+  // A reviewed VS passes this attribute unchanged to the sampled UV.
+  // A matching fragment shader alone cannot establish that contract.
+  for(const auto& [raw,atlas]:it->second.atlases){
+   if(!vertex.module||!vertex.module->capturedHash||!vertex.entries.empty()||!vertex.specialization.empty()||
+      !atlas.vertex.matches(vertex.module->code,vertex.entry,*vertex.module->capturedHash)||
+      recipe.assembly.topology!=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||recipe.assembly.primitiveRestartEnable||
+      std::any_of(recipe.dynamicStates.begin(),recipe.dynamicStates.end(),[](auto s){
+       return s==VK_DYNAMIC_STATE_VERTEX_INPUT_EXT||s==VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE||
+              s==VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY||s==VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+      }))continue;
+   for(const auto& attr:recipe.attributes)if(attr.location==atlas.location&&attr.format==VK_FORMAT_R32G32_SFLOAT){
+    for(const auto& binding:recipe.bindings)if(binding.binding==attr.binding&&binding.inputRate==VK_VERTEX_INPUT_RATE_VERTEX)
+     shaders.atlasLayouts[{pipeline,raw}]={binding.binding,attr.offset,binding.stride};
+   }
+  }
   if(T().publicAudit.enabled){
    char code[9];std::snprintf(code,sizeof code,"%08x",id);
    T().publicAudit.once("shader","pc="+it->second.evidence.pc+" crc32c="+code);
@@ -1962,11 +1988,14 @@ void publishPublicFragments(TintState& state,const std::shared_ptr<const PublicI
  if(next==state.fragmentProgram.get())return;
  for(auto& device:state.devices){
   auto& shaders=device.second.shaders;
-  shaders.verifiedFragments.clear();shaders.verifiedVertices.clear();shaders.offsetMembers.clear();
+  shaders.verifiedFragments.clear();shaders.atlasLayouts.clear();shaders.verifiedVertices.clear();shaders.offsetMembers.clear();
  }
  state.fragmentProgram=next?program:nullptr;
  T().observeUniforms=next&&std::any_of(next->fragments.begin(),next->fragments.end(),[](const auto& it){
   return !it.second.evidence.fields.empty();
+ });
+ T().observeAtlases=next&&std::any_of(next->fragments.begin(),next->fragments.end(),[](const auto& it){
+  return !it.second.atlases.empty();
  });
  if(!next)return;
  for(auto& device:state.devices){
@@ -4104,7 +4133,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
  const auto result=upAllocateMemory.load()(device,info,allocator,memory);
  if(result!=VK_SUCCESS||!info||!memory)return result;
  const auto* next=static_cast<const VkBaseInStructure*>(info->pNext);
- if(T().observeUniforms.load(std::memory_order_relaxed)&&(!next||
+ if((T().observeUniforms.load(std::memory_order_relaxed)||T().observeAtlases.load(std::memory_order_relaxed))&&(!next||
     (next->sType==VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO&&!next->pNext))){
   tintObserve([&](auto& state){
    const auto found=state.devices.find(device);
@@ -6514,7 +6543,9 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
    if(call->extent)draw.renderTargetSize=[size=call->extent]{return size;};
    std::vector<const PublicResourceCall::Hit*> valid;
    std::vector<PublicResourceCall::Hit> shaderRules;
-   if(call->shader&&std::all_of(call->samples.begin(),call->samples.end(),[](const auto& id){return T().observationCurrent(id);})){
+   const auto* mismatch=call->atlas?T().atlasMismatch(call->origin,call->samples.front(),call->atlas->input,*call->atlas->region):nullptr;
+   if(mismatch&&T().publicAudit.enabled)T().publicAudit.once("atlas-rejected",mismatch);
+   if(call->shader&&!mismatch&&std::all_of(call->samples.begin(),call->samples.end(),[](const auto& id){return T().observationCurrent(id);})){
     const auto& shader=*call->shader;
     for(size_t i=0;i<call->samples.size();++i)
      draw.bindings.emplace(shader.evidence.textures.at(i).pc,migoto::Ref::game(call->samples[i].resource.hash));
@@ -6727,14 +6758,15 @@ struct PublicPass {
       if(state.fragmentProgram!=publicObservers)return;
       const auto at=state.commands.find(command);
       if(at==state.commands.end())return;
-      auto& projections=state.devices.at(at->second.first).shaders.verifiedFragments;
+      auto& shaderState=state.devices.at(at->second.first).shaders;
+      auto& projections=shaderState.verifiedFragments;
       const auto it=projections.find(at->second.second.pipeline);
       if(it==projections.end()||it->second->evidence.module.crc32c!=*fragment)return;
       const auto& shader=*it->second;
       // A common UI shader is also used by unrelated sprites. Skip those
       // before allocating a sample list or recording any public command.
       if(!shader.byTexture.empty()&&std::none_of(resources.begin(),resources.end(),[&](const auto& r){
-       return r.slot==shader.evidence.textures.front().slot&&shader.byTexture.count(r.hash);
+       return r.slot==shader.evidence.textures.front().slot&&(shader.byTexture.count(r.hash)||shader.atlases.count(r.hash));
       }))return;
       std::vector<ms::vkcap::ObservationIdentity> samples;
       for(const auto& sample:shader.evidence.textures){
@@ -6743,13 +6775,32 @@ struct PublicPass {
        samples.push_back(*id);
       }
       const std::vector<PublicIni::Observer>* selected=nullptr;
+      std::unique_ptr<PublicResourceCall::AtlasCheck> check;
       if(!shader.byTexture.empty()){
-       const auto chosen=shader.byTexture.find(samples.front().resource.hash);
+       auto& resource=samples.front().resource;
+       if(auto atlas=shader.atlases.find(resource.hash);atlas!=shader.atlases.end()){
+        if(resource.raw!=resource.hash)return;
+        const auto layout=shaderState.atlasLayouts.find({at->second.second.pipeline,resource.hash});
+        if(layout==shaderState.atlasLayouts.end()){
+         if(T().publicAudit.enabled)T().publicAudit.once("atlas-rejected","unverified UV pipeline");
+         return;
+        }
+        const auto input=T().observeAtlas(gpuHandle(command),draw,layout->second);
+        if(!input){
+         if(T().publicAudit.enabled)T().publicAudit.once("atlas-rejected","geometry bindings");
+         return;
+        }
+        const auto& region=atlas->second.region;
+        check=std::make_unique<PublicResourceCall::AtlasCheck>(PublicResourceCall::AtlasCheck{&region,*input});
+        resource.hash=region.shape.pc;
+       }
+       const auto chosen=shader.byTexture.find(resource.hash);
        if(chosen==shader.byTexture.end())return;
        selected=&chosen->second;
       }
       if(!resourceCall)resourceCall=std::make_shared<PublicResourceCall>();
       resourceCall->selected=selected;
+      resourceCall->atlas=std::move(check);
       resourceCall->shader=&shader;
       resourceCall->samples=std::move(samples);
       resourceCall->origin=gpuHandle(command);
@@ -7340,6 +7391,18 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin()),state.available,state.choices});
  }
 }
+// Both the graphics planner and the CPU-only fallback run Present pre.
+// Read the original command-list inputs before that step consumes them.
+void auditTrackingInputs(migoto::Engine& shared){
+ std::array<bool,7> flags{};
+ unsigned i=0;
+ for(const auto* key:{"$swimmingcheck","$underwatercheck","$wetcheck","$statuscheck","$raincheck","$jumpupiconcheck","$dropdowniconcheck"}){
+  const auto* var=shared.privateGlobal(key,"global\\tracking");
+  if(!var)return;
+  flags[i++]=var->value!=0;
+ }
+ T().publicAudit.trackingInputs(flags);
+}
 // Snapshot after public Present pre and before its post resets HPActive.
 // Use the exact shared engine. A library default is not device evidence.
 void auditPublicFrame(TintDevice& dev,migoto::Engine* shared){
@@ -7407,7 +7470,10 @@ void auditPublicFrame(TintDevice& dev,migoto::Engine* shared){
   if(!render->empty()||!active->empty()){reportPresent(device,pre,menuDrawn);}
   const auto physical=ms::uiInput().frame(device.uiInputSeen);
   const auto shared=publicLogic(device,presentPublicProgram(*render,*active));
-  if(shared&&(!prepared||!pre.ran(*shared))){physical.pointer.apply(*shared,0,0);shared->beginFrame(seconds);}
+  if(shared&&(!prepared||!pre.ran(*shared))){
+   if(T().publicAudit.enabled)auditTrackingInputs(*shared);
+   physical.pointer.apply(*shared,0,0);shared->beginFrame(seconds);
+  }
   auto keys=T().takeSkinKeys();
   const bool report=seconds>=device.nextLogicStatus||!keys.empty();
   std::map<std::string,ms::vkcap::ModelLogicStatus> status;
@@ -11226,6 +11292,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    return entry==program.images.end()||entry->second.empty()?std::nullopt:std::optional<unsigned>(entry->second.front()[0]);
   };
   if(shared){
+   if(T().publicAudit.enabled)auditTrackingInputs(*shared);
    plan(*shared,{&sharedProgram->graphicsAssets,[&](const auto& name){
     const auto at=sharedProgram->modelStates.find(name);
     return at==sharedProgram->modelStates.end()?nullptr:at->second;
@@ -15214,15 +15281,42 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
      const auto candidate=shaderCandidates.find(pc);
      require(hash&&program->resourceObservers.count(*hash)&&candidate!=shaderCandidates.end()&&
        route.byTexture.emplace(*hash,candidate->second).second,"公共着色器分支冲突或未登记");
+     const auto& source=item.at("atlas");
+     if(source.type!=Json::Null){
+      const auto& vertex=source.at("vertex");
+      const auto raw=vkcap::drawHash(jstr(source,"android",8)),vs=vkcap::drawHash(jstr(vertex,"android",8)),
+                 crc=vkcap::drawHash(jstr(vertex,"crc32",8));
+      require(raw&&vs&&crc&&!program->textureAliases.count(*raw)&&
+              !jstr(source,"evidence",256).empty(),"图集证据缺失或与整张资源匹配冲突");
+      PublicIni::Fragment::Atlas atlas;
+      atlas.vertex={*vs,*crc,uint32_t(juint(vertex,"bytes",20,customShader::maxModuleBytes)),jstr(vertex,"entry",128)};
+      atlas.location=juint(vertex,"location",0,31);
+      auto& shape=atlas.region.shape;
+      shape={*hash,uint32_t(juint(source,"format",1,INT32_MAX)),uint32_t(juint(source,"width",1,65536)),
+             uint32_t(juint(source,"height",1,65536)),uint32_t(juint(source,"mips",1,1))};
+      for(const auto& rect:jarr(source,"rects",1,64)){
+       require(rect.type==Json::Array&&rect.array.size()==4,"图集矩形无效");
+       std::array<uint32_t,4> r{};
+       for(unsigned k=0;k<4;++k)r[k]=jnum(rect.array[k],k<2?0:1,65536,"图集像素");
+       require(r[0]+r[2]<=shape.width&&r[1]+r[3]<=shape.height,"图集区域越界");
+       atlas.region.rects.push_back(r);
+      }
+      require(route.atlases.emplace(*raw,std::move(atlas)).second,"图集分支冲突");
+     }
      if(pc==mapping.pc)primary=true;
      if(registered.insert(pc).second)
       route.observers.insert(route.observers.end(),candidate->second.begin(),candidate->second.end());
     }
+    for(const auto& atlas:route.atlases)require(!route.byTexture.count(atlas.first),"图集与整张纹理分支冲突");
     require(primary,"公共着色器缺少主分支");
    }
    require((!mapping.textures.empty()||!mapping.fields.empty())&&verified.emplace(*android,std::move(route)).second,"公共着色器映射冲突或为空");
   }
   program->fragments=std::move(verified);
+  // Index the raw atlas for candidate lookup only. Never publish it as a
+  // whole-image PC alias or run any command before the UV check at submit.
+  for(const auto& fragment:program->fragments)
+   for(const auto& atlas:fragment.second.atlases)program->resourceObservers.try_emplace(atlas.first);
   for(const auto& fragment:program->fragments)for(const auto& tex:fragment.second.evidence.textures){
    program->sampledOnly.insert(tex.observedHashes.begin(),tex.observedHashes.end());
   }
