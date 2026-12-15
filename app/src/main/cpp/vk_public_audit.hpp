@@ -39,6 +39,11 @@ public:
  static uint64_t nowUs(){
   return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
  }
+ // Keep over two minutes of consecutive nonempty windows, plus sparse
+ // evidence across the same 576-window horizon, within 160 files.
+ static unsigned windowSlot(uint64_t n){
+  return n%18==17?128+(n/18)%32:(n-n/18)%128;
+ }
  void event(std::string kind,std::string detail){
   if(!enabled)return;
   std::lock_guard<std::mutex> lock(mutex);

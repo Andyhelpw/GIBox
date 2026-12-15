@@ -360,7 +360,7 @@ struct PublicAuditWriter {
  ValidationLease lease;
  std::string dir;
  uint64_t at=0,epoch=0,lastEvent=0;
- unsigned recent=0,history=0;
+ uint64_t savedWindows=0;
  void poll(vkcap::Tracker& capture,const std::string& shared,uint64_t now){
   if(!capture.publicAudit.enabled||now<at)return;
   at=now+1000;
@@ -384,9 +384,7 @@ struct PublicAuditWriter {
   if(!samples.empty()){
    // Retain the first Offset/module observations even in a busy HUD window.
    std::stable_partition(samples.begin(),samples.end(),[](const auto& sample){return !sample.evidence;});
-   // Preserve both the most recent minute and spaced windows across a
-   // swim / climb / HP / Offset run. Module bytes have a separate cap.
-   const unsigned slot=epoch%6?recent++%64:64+(history++%96);
+   const unsigned slot=vkcap::PublicAudit::windowSlot(savedWindows++);
    writeShaderSamples(dir,0,samples,"draws-"+std::to_string(slot)+".jsonl");
   }
   const auto snapshot=capture.publicAudit.snapshot(lastEvent);

@@ -6,6 +6,12 @@
 #include <iostream>
 using namespace ms::vkcap;
 int main(){
+ {
+  std::array<unsigned,160> saved{};
+  for(unsigned i=0;i<1152;++i)saved.at(PublicAudit::windowSlot(i))=i;
+  for(unsigned i=1152-135;i<1152;++i)assert(saved.at(PublicAudit::windowSlot(i))==i);
+  for(unsigned i=576+17;i<1152;i+=18)assert(saved.at(PublicAudit::windowSlot(i))==i);
+ }
  {Tracker capture;capture.enabled=true;capture.hotReload=true;capture.allSkins=true;capture.skinnedModel=true;
   std::array<uint8_t,64> bytes{};
   capture.created(1,128,33);capture.bound(1,11,128);
