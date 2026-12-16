@@ -7,6 +7,45 @@
 using namespace ms::vkcap;
 int main(){
  {
+  Tracker t;t.enabled=t.hotReload=t.observeVertexInputs=true;
+  for(unsigned i=1;i<=4;i++){t.created(i,512,0xa3);t.bound(i,i+10,0);}
+  const auto pos=*t.skinBufferView(1,16,120,32),blend=*t.skinBufferView(2,32,96,32);
+  const auto out=*t.skinBufferView(3,64,120,32),other=*t.skinBufferView(3,256,120,32);
+  std::array<uint8_t,120> positions{1};
+  std::array<uint8_t,96> weights{2};
+  const auto record=[&](unsigned cb,unsigned buffer,unsigned offset,unsigned size=120){
+   t.bindVertex(cb,0,buffer,offset,size);
+   VertexObservation check{};check.draw={false,3,1,0,0,0};
+   t.recordVertexCheck(cb,check,true);
+  };
+  const auto submit=[&](unsigned cb,unsigned q=5){
+   std::vector<VertexObservation> result;t.submitted(cb,q,&result);return result;
+  };
+  record(20,3,64);
+  t.updated(10,1,16,120,positions.data());t.updated(10,2,32,96,weights.data());
+  t.skinOutput(10,pos,blend,out);t.skinOutput(10,pos,blend,other);
+  assert(submit(20).empty()); // Recorded producer alone is not enough.
+  submit(10);assert(submit(20,6).empty());
+  auto observed=submit(20);assert(observed.size()==1&&observed.front().origin);
+  const auto hashes=observed.front().origin->raw;
+  assert(hashes[0]==crc32c(0,positions.data(),120)&&hashes[1]==crc32c(0,weights.data(),96));
+  record(21,3,64,119);record(21,3,68);assert(submit(21).empty());
+  const Copy full{64,32,120},part{64,256,116};
+  t.copied(3,4,&full,1,22);t.copied(3,4,&part,1,22);
+  record(22,4,32);record(22,4,256);t.executeCommands(23,22);
+  observed=submit(23);assert(observed.size()==1&&observed[0].origin->raw==hashes);
+  record(24,3,64);t.updated(24,3,100,4,nullptr);record(24,3,64);record(24,3,256);
+  observed=submit(24);assert(observed.size()==2&&observed.back().origin->offset==256);
+  assert(submit(20).empty());
+  t.created(5,512,0x22);t.bound(5,13,0);t.updated(25,5,256,4,nullptr);
+  record(25,3,256);assert(submit(25).empty());
+  t.skinOutput(26,pos,blend,out);record(26,3,64);t.beginCommands(26);
+  assert(submit(26).empty()&&submit(20).empty());
+  t.destroyed(3);t.created(3,512,0xa3);t.bound(3,13,0);
+  t.skinOutput(27,pos,blend,*t.skinBufferView(3,64,120,32));
+  record(27,3,64);assert(submit(27).size()==1&&submit(20).empty());
+ }
+ {
   std::array<unsigned,160> saved{};
   for(unsigned i=0;i<1152;++i)saved.at(PublicAudit::windowSlot(i))=i;
   for(unsigned i=1152-135;i<1152;++i)assert(saved.at(PublicAudit::windowSlot(i))==i);

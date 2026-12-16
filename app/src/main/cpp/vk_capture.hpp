@@ -174,6 +174,7 @@ struct ObservationIdentity {
  ResourceMatch resource;
  uint64_t handle=0,generation=0,offset=0,view=0,viewGeneration=0,set=0,setGeneration=0,upload=0;
  unsigned mip=0,layer=0;
+ uint64_t size=~0ull;
 };
 struct IndexIdentity {uint32_t hash,first,total;bool observable=true;uint64_t upload=0;std::optional<uint32_t> raw{};};
 struct NativeIndirectDraw {
@@ -221,6 +222,20 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
+// Identity of the input streams, never the hash of a changing skinned output.
+struct VertexOrigin {
+ uint64_t offset=0,size=0,queue=0,epoch=0,session=0;
+ std::array<std::optional<uint32_t>,2> raw{};
+};
+struct VertexObservation {
+ uint64_t version=0;
+ RenderDraw draw;
+ ResourceBinding vertex{},index{},auxiliary{};
+ bool usesPosition=true;unsigned auxiliaryStride=0;
+ std::vector<ObservationIdentity> direct;
+ uint64_t selection=0;
+ std::optional<VertexOrigin> origin;
+};
 // An atlas is not a texture alias. Its PC identity is valid only for a
 // verified shader pair and the triangles consumed by this particular draw.
 struct AtlasRegion {
@@ -507,7 +522,7 @@ private:
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0,writer=0,skinWriteEpoch=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
-  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;bool shadowEligible=false,ordinary=false;};
+  std::vector<Upload> matches;std::vector<ResourceSpan> signatures;std::vector<VertexOrigin> origins{};bool shadowEligible=false,ordinary=false;};
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Tile {uint32_t start,length,crc;};
@@ -575,6 +590,11 @@ private:
   std::vector<Dependency> dependencies;
  };
  static constexpr uint32_t noWrite=~0u;
+ struct StreamSource {
+  // A copy has only first. A native skin has both Position and Blend.
+  ResourceBinding first{},second{};
+  uint64_t session=0;
+ };
  struct PendingWrite {
   uint64_t handle,generation,offset,size;unsigned mip=0,layer=0;bool image=false;std::optional<uint32_t> hash;
   uint32_t previous=noWrite;
@@ -586,6 +606,7 @@ private:
   uint32_t total=0,prefix=0;
   UploadMiss cause=GpuWrite;
   std::shared_ptr<const ResourceBinding> uniformSource{};
+  std::shared_ptr<const StreamSource> streams{};
  };
  // Image copies carry their source digest at recording time. Independent
  // destinations therefore need only their final subresource writes, not
@@ -611,6 +632,7 @@ private:
  };
  struct PendingWrites {
   std::vector<PendingWrite> ordered;
+  std::vector<std::pair<size_t,VertexObservation>> checks;
   std::unordered_map<uint64_t,uint32_t> buffers;
   std::unordered_map<uint64_t,ImageJournal> images;
   size_t shadowBytes=0,tileCount=0,imageOps=0;
@@ -852,8 +874,41 @@ private:
   if(!op.tiles&&!op.hash&&!inspectResources)image.hashes.erase(key);
   else op.apply(image.hashes[key]);
  }
- void remember(const PendingWrite& w){
+ bool currentStream(const ResourceBinding& ref)const{
+  const auto at=buffers.find(ref.handle);
+  return at!=buffers.end()&&at->second.generation==ref.generation&&at->second.bound&&
+         ref.offset<at->second.size&&(ref.size==~0ull||ref.size<=at->second.size-ref.offset);
+ }
+ void remember(const PendingWrite& w,uint64_t queue=0){
   auto it=buffers.find(w.handle);if(it==buffers.end()||it->second.generation!=w.generation)return;
+  auto& origins=it->second.origins;
+  if(!origins.empty())origins.erase(std::remove_if(origins.begin(),origins.end(),[&](const auto& v){
+   return v.epoch!=skinWriteEpoch||overlaps(v.offset,v.size,w.offset,w.size);
+  }),origins.end());
+  if(queue&&w.streams&&w.streams->session==streamSession.load(std::memory_order_relaxed)&&currentStream(w.streams->first)){
+   const auto& from=w.streams->first;
+   const auto& blend=w.streams->second;
+   if(blend.generation&&currentStream(blend)&&origins.size()<64){
+    VertexOrigin identity{w.offset,w.size,queue,skinWriteEpoch,w.streams->session};
+    unsigned i=0;
+    for(auto ref:{from,blend}){
+     if(buffers.at(ref.handle).skinWriteEpoch==skinWriteEpoch)
+      identity.raw[i]=bufferResource(0,ref,true,false);
+     ++i;
+    }
+    origins.push_back(identity);
+   }else if(!blend.generation){
+    // Transfer only completely copied sources. No inference from a slice.
+    const auto& source=buffers.at(from.handle).origins;
+    const auto count=source.size();
+    for(size_t i=0;i<count&&origins.size()<64;i++){
+     auto v=source[i];
+     if(v.epoch!=skinWriteEpoch||v.session!=w.streams->session||v.queue!=queue||v.offset<from.offset||v.size>w.size||
+        v.offset-from.offset>w.size-v.size)continue;
+     v.offset=w.offset+(v.offset-from.offset);origins.push_back(v);
+    }
+   }
+  }
   if(it->second.skinWriteEpoch!=skinWriteEpoch){it->second.signatures.clear();}
   auto& a=it->second.signatures;a.erase(std::remove_if(a.begin(),a.end(),[&](const auto& r){return overlaps(w.offset,w.size,r.offset,r.size);}),a.end());
   if(w.hash){if(a.size()>=16)a.erase(a.begin());a.push_back({w.offset,w.size,*w.hash});}
@@ -1097,6 +1152,10 @@ public:
  std::atomic<bool> probeOnly{false};
  bool tintHooks=false; // startup only; hooks are never installed by a live setting change
  std::string paimonTextureMod; // optional startup preset, chosen before installing any wrappers
+ Profiles controlProfiles;
+ std::atomic<bool> observeVertexInputs{false};
+ uint64_t renderSelection=0;
+ std::atomic<uint64_t> streamSession{0};
  bool skinnedModel=false; // this preset uses the captured Vulkan skinning pipeline instead of Unity mesh APIs
  bool allSkins=false;
  bool renderTextures=false;
@@ -1248,6 +1307,16 @@ public:
   std::lock_guard<std::mutex> lock(m);
   const auto* state=drawResourcesLocked(command);
   if(state)result=state->observed;else result.clear();
+ }
+ // Reuse the draw cache without mutating the separate public observer index.
+ template<class Index>
+ void boundVertexControls(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits){
+  std::lock_guard<std::mutex> lock(m);
+  const auto* state=drawResourcesLocked(command);if(!state)return;
+  for(const auto* list:{&state->observed,&state->vertexDescriptors})for(const auto& hit:*list){
+   if((hit.slot.kind==ResourceKind::Vertex||(hit.slot.kind==ResourceKind::Texture&&!hit.raw&&!hit.slot.element))&&
+      index.count(hit.hash))hits.push_back(hit);
+  }
  }
  // The caller holds registryMutex. Cache misses as well as hits against this
  // registry, without putting pointers to library objects into command state.
@@ -2191,6 +2260,10 @@ public:
     if(std::find(selected.begin(),selected.end(),renderMods[i])!=selected.end()){profiles->insert(unsigned(i));}
    }
   }
+  if(*std::atomic_load(&activeRenderMods)!=*profiles)++renderSelection;
+  const bool needed=std::any_of(profiles->begin(),profiles->end(),[&](unsigned i){return controlProfiles.count(i);});
+  if(!needed&&observeVertexInputs.load(std::memory_order_relaxed))++streamSession;
+  observeVertexInputs.store(needed,std::memory_order_release);
   std::atomic_store(&activeRenderMods,std::shared_ptr<const Profiles>(std::move(profiles)));
   renderLoadingFit.store(fit=="cover"?1:fit=="stretch"?2:0,std::memory_order_relaxed);
  }
@@ -2302,7 +2375,7 @@ public:
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
-  if(b->second.bound){b->second.matches.clear();b->second.captured=false;}
+  if(b->second.bound){b->second.matches.clear();b->second.origins.clear();b->second.captured=false;}
   b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;b->second.writer=0;
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
@@ -2323,6 +2396,11 @@ public:
    std::optional<uint32_t> hash;
    if(r.size<=maxBlob)hash=bufferResource(command,{ResourceKind::Vertex,src,r.srcOffset,r.size},true);
    PendingWrite write{dst,d->second.generation,r.dstOffset,r.size,0,0,false,hash};
+   if(command&&observeVertexInputs.load(std::memory_order_relaxed)&&s!=buffers.end()&&
+      (s->second.usage&(0x20|0x80|transferDst))&&(d->second.usage&(0x80|0x1))){
+    const ResourceBinding source{ResourceKind::Vertex,src,r.srcOffset,r.size,s->second.generation};
+    write.streams=std::make_shared<const StreamSource>(StreamSource{source,{},streamSession.load(std::memory_order_relaxed)});
+   }
    if(command&&(d->second.usage&0x10)&&observeUniforms.load(std::memory_order_relaxed)&&s!=buffers.end()&&
       r.srcOffset<s->second.size&&r.size<=s->second.size-r.srcOffset){
     write.uniformSource=std::make_shared<const ResourceBinding>(
@@ -2406,7 +2484,7 @@ public:
    const auto cmd=commands.find(command);if(cmd==commands.end())return {};
    if(slot.kind==ResourceKind::Vertex){
     const auto& vb=cmd->second.vertices.at(slot.binding);
-    result.handle=vb.handle;result.generation=vb.generation;result.offset=vb.offset;
+    result.handle=vb.handle;result.generation=vb.generation;result.offset=vb.offset;result.size=vb.size;
    }else if(slot.kind==ResourceKind::Texture){
     const auto& graphics=cmd->second.graphics;
     const auto ref=descriptorResource(graphics,slot);if(!ref)return {};
@@ -2432,7 +2510,7 @@ public:
   const auto b=buffers.find(id.handle);
   if(b==buffers.end()||b->second.generation!=id.generation)return false;
   if(hit.slot.kind==ResourceKind::Vertex)
-   return bufferResource(0,{ResourceKind::Vertex,id.handle,id.offset},false,false)==hit.raw.value_or(hit.hash);
+   return bufferResource(0,{ResourceKind::Vertex,id.handle,id.offset,id.size,id.generation},false,false)==hit.raw.value_or(hit.hash);
   for(const auto& upload:b->second.matches)if(upload.observable&&(!id.upload||id.upload==upload.seq)){
    for(size_t i=0;i<upload.count;i++)if(upload.hashes[i].value==hit.hash)return true;
   }
@@ -2461,13 +2539,49 @@ public:
   if(p==pending.end())return;
   // Inserting the primary can rehash pending. References remain valid.
   const auto& child=p->second;
+  if(!child.checks.empty()){
+   auto& dst=pending[primary];
+   const auto base=dst.ordered.size();
+   for(const auto& check:child.checks){
+    if(dst.checks.size()>=maxResourceWrites)break;
+    dst.checks.emplace_back(base+check.first,check.second);
+   }
+  }
   for(const auto& w:child.ordered)saveWrite(primary,w);
   for(const auto& [handle,img]:child.images){
    if(img.lost)recordImage(primary,handle,img.generation,nullptr);
    else for(const auto& op:img.ops)recordImage(primary,handle,img.generation,&op);
   }
  }
- void submitted(uintptr_t command,uint64_t queue=0){std::lock_guard<std::mutex> l(m);
+ // Called solely after validation of the native kernel, count, strides,
+ // matrix range and non-overlapping descriptors. No model replacement needed.
+ void skinOutput(uintptr_t command,const ResourceBinding& position,const ResourceBinding& blend,const ResourceBinding& output){
+  std::lock_guard<std::mutex> lock(m);
+  if(!currentStream(output))return;
+  PendingWrite write{output.handle,output.generation,output.offset,output.size,0,0,false,{}};
+  if(currentStream(position)&&currentStream(blend)&&position.size==output.size&&
+     position.size%40==0&&blend.size==position.size/40*32&&observeVertexInputs.load(std::memory_order_relaxed))
+   write.streams=std::make_shared<const StreamSource>(StreamSource{position,blend,streamSession.load(std::memory_order_relaxed)});
+  saveBufferWrite(command,write,buffers.at(output.handle));
+ }
+ // Draw recording snapshots bindings only. Producer selection must wait for
+ // actual queue order, including primary/secondary command buffer composition.
+ void recordVertexCheck(uintptr_t command,VertexObservation check,bool unknown=false){
+  std::lock_guard<std::mutex> lock(m);
+  auto found=commands.find(command);
+  if(found==commands.end()||pendingOverflow.count(command))return;
+  auto& vertices=found->second.vertices;
+  if(check.usesPosition)check.vertex=vertices[0];
+  if(check.auxiliaryStride)check.auxiliary=vertices[1];
+  if(auto i=drawBindings.find(command);check.draw.indexed&&i!=drawBindings.end())
+   check.index={ResourceKind::Index,i->second.buffer,i->second.offset,~0ull,i->second.generation};
+  if(check.direct.empty()&&check.draw.indices.empty()){
+   if(!unknown||!currentStream(check.vertex)||!(buffers.at(check.vertex.handle).usage&(0x20|transferDst)))return;
+  }
+  auto& journal=pending[command];
+  if(journal.checks.size()<maxResourceWrites)journal.checks.emplace_back(journal.ordered.size(),std::move(check));
+ }
+ void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
   if(publicAudit.enabled){
    const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
@@ -2492,14 +2606,46 @@ public:
   }
   if(pendingOverflow.count(command)){
    ++graphicsEpoch;
-   for(auto& b:buffers){b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
+   for(auto& b:buffers){b.second.origins.clear();b.second.signatures.clear();b.second.writer=0;++b.second.skinRevision;}
    return;
   }
   const auto opaque=opaqueSkinWrites.find(command);
   if(opaque!=opaqueSkinWrites.end()){++skinWriteEpoch;}
   if(journal==pending.end())return;
   const auto& writes=journal->second.ordered;
-  for(size_t i=opaque==opaqueSkinWrites.end()?0:opaque->second;i<writes.size();++i)remember(writes[i]);
+  const auto& checks=journal->second.checks;
+  size_t cursor=0;
+  for(size_t i=opaque==opaqueSkinWrites.end()?0:opaque->second;i<=writes.size();++i){
+   if(accepted&&queue)while(cursor<checks.size()&&checks[cursor].first<=i){
+    const auto& entry=checks[cursor++];
+    if(entry.first!=i)continue;
+    auto observation=entry.second;
+    const auto& vb=observation.vertex;
+    if(currentStream(vb)){
+     for(const auto& v:buffers.at(vb.handle).origins){
+      if(v.epoch==skinWriteEpoch&&v.session==streamSession.load(std::memory_order_relaxed)&&v.queue==queue&&v.offset==vb.offset&&v.size<=vb.size){
+       observation.origin=v;break;
+      }
+     }
+    }
+    auto& aux=observation.auxiliary;
+    if(!currentStream(aux)||!observation.origin||uint64_t(observation.auxiliaryStride)*(observation.origin->size/40)>
+       std::min(aux.size,buffers.at(aux.handle).size-aux.offset))aux={};
+    if(!currentStream(observation.index))observation.draw.indices.clear();
+    else{
+     auto& ids=observation.draw.indices;
+     const auto& matches=buffers.at(observation.index.handle).matches;
+     ids.erase(std::remove_if(ids.begin(),ids.end(),[&](const auto& id){
+      return !id.observable||!id.upload||std::none_of(matches.begin(),matches.end(),[&](const auto& upload){
+       return upload.observable&&upload.seq==id.upload&&upload.dataHash==id.raw;
+      });
+     }),ids.end());
+    }
+    if(!observation.direct.empty()||!observation.draw.indices.empty()||
+       (observation.origin&&(observation.origin->raw[0]||observation.origin->raw[1])))accepted->push_back(std::move(observation));
+   }
+   if(i<writes.size())remember(writes[i],queue);
+  }
  }
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
               std::optional<uint32_t> fill={}){
