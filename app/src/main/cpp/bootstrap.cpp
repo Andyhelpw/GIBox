@@ -76,7 +76,9 @@ uint32_t codeMask(uint32_t w){
  if((w&0x3B000000)==0x39000000&&((w>>5)&31)!=31)return 0xFFC003FF;
  if((w&0x7F800000)==0x11000000&&((w>>5)&31)!=31)return 0xFFC003FF;
  return 0xFFFFFFFF;}
-bool codeMatches(uintptr_t base,const ms::abi::CodeCheck& c){auto* p=reinterpret_cast<const unsigned char*>(base+ms::abi::at(c.rva));auto digit=[](char x){return x<='9'?x-'0':x-'a'+10;};
+bool codeMatches(uintptr_t base,const ms::abi::CodeCheck& c){
+ auto rva=ms::abi::at(c.rva);if(!c.hex||!ms::abi::found(rva))return false;
+ auto* p=reinterpret_cast<const unsigned char*>(base+rva);auto digit=[](char x){return x<='9'?x-'0':x-'a'+10;};
  for(size_t i=0;i<16;i+=4){uint32_t want=0,got=0;for(size_t b=0;b<4;b++){want|=uint32_t(digit(c.hex[2*(i+b)])*16+digit(c.hex[2*(i+b)+1]))<<(8*b);got|=uint32_t(p[i+b])<<(8*b);}
   uint32_t m=codeMask(want);if((want&m)!=(got&m))return false;}
  return true;}
