@@ -12,7 +12,8 @@ run(['g++',*flags,'tests/core_test.cpp','app/src/main/cpp/runtime.cpp','app/src/
 run([out/'core_test'])
 run(['g++',*flags,'-pthread','tests/portable_synthesis_test.cpp','-o',out/'portable_synthesis_test'])
 run([out/'portable_synthesis_test'])
-run([out/'portable_synthesis_test','--global'])
+for client in ('--global','--cn74','--global74'):
+    run([out/'portable_synthesis_test',client])
 run(['g++',*flags,'tests/camera_fade_test.cpp','-o',out/'camera_fade_test'])
 run([out/'camera_fade_test'])
 run(['g++',*flags,'tests/texture_diag_test.cpp','-o',out/'texture_diag_test'])

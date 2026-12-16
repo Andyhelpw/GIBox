@@ -59,8 +59,9 @@ struct Fake {
  // A model GameObject as the game hands it over: inactive, renderers already set up.
  Ptr gameObjectOf(std::vector<Ptr> renderers){Ptr g=object("gameobject","Avatar_Girl_Catalyst_Citlali_Manekin");for(Ptr r:renderers)goOfRenderer[r]=g;goChildren[g]=renderers;return g;}
  void world(Ptr r){store<Ptr>(owner+0x68,r?array(8,1,&r):array(8,0));}
- Fake(){void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(abi::managerSlot+0x10);manager=alloc(0x300);store<Ptr>(base+abi::manager,root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+kCurrent,7);
-  Ptr entity=alloc(0x500),list=alloc(0x20);store<Ptr>(manager+kList,list);store<Ptr>(list+0x10,array(8,1,&entity));store<uint32_t>(list+0x18,1);store<uint32_t>(entity+kRuntime,7);store<uint32_t>(entity+kConfig,10000107);owner=alloc(0x70);store<Ptr>(entity+abi::entityVisual,owner);
+ Fake(unsigned listOffset=kList,unsigned currentOffset=kCurrent,unsigned runtimeOffset=kRuntime,unsigned configOffset=kConfig){
+  void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(abi::managerSlot+0x10);manager=alloc(0x300);store<Ptr>(base+abi::at(abi::manager),root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+currentOffset,7);
+  Ptr entity=alloc(0x520),list=alloc(0x20);store<Ptr>(manager+listOffset,list);store<Ptr>(list+0x10,array(8,1,&entity));store<uint32_t>(list+0x18,1);store<uint32_t>(entity+runtimeOffset,7);store<uint32_t>(entity+configOffset,10000107);owner=alloc(0x70);store<Ptr>(entity+abi::entityVisual,owner);
   klass=kindClass("renderer");Ptr scenes=object("transform","Scene");skeletonRoot=object("transform","Avatar_Girl_Catalyst_Citlali");obj[skeletonRoot].parent=scenes;kavehRoot=object("transform","Avatar_Boy_Sword_Kaveh");obj[kavehRoot].parent=scenes;}
  ~Fake(){for(void* p:allocated)std::free(p);munmap(reinterpret_cast<void*>(base),0x16000000);}
 }*f=nullptr;
@@ -148,10 +149,35 @@ Ptr resolve(abi::Offset o){switch(o){
  default:throw std::runtime_error("Unexpected fake engine call: "+std::to_string(o));}}
 }
 int main(){
- Fake fake;f=&fake;
  std::string temp=(std::filesystem::temp_directory_path()/"gibox-observe-XXXXXX").string();
  assert(mkdtemp(temp.data()));
  const std::string root=temp,pkg="com.miHoYo.Yuanshen";
+ // One possible ID assignment per 7.4 client. Exercise calibration, the renderer
+ // chain and a real skeleton export with the former Mesh data slot left empty.
+ for(bool global:{false,true}){
+  const char* id=global?"fb64838841d8e283d2746dda269ef9269838a17f":"4747e8f0e2caf1134bc77e435e18a0580ca09b51";
+  assert(abi::select(id));
+  Fake client(global?0x210:0x208,global?0x2d8:0x2dc,global?0x514:0x518,global?0x3a0:0x364);
+  f=&client;
+  Ptr mesh=f->mesh("Body",123);
+  auto native=f->obj.at(mesh).native;
+  store<Ptr>(native+0x48,0);
+  store<Ptr>(native+0x70,f->obj.at(mesh).shared);
+  f->world(f->renderer(mesh));
+  Engine engine(f->base);
+  engine.resolver=[](abi::Offset o){assert(abi::found(abi::at(o)));return resolve(o);};
+  std::string media=root+(global?"/global74":"/cn74"),package=global?"com.miHoYo.GenshinImpact":pkg;
+  auto shared=media+"/"+package+"/GIBox";
+  std::filesystem::create_directories(shared);
+  write(shared+"/control.json",R"({"enabled":false,"selected":[]})");
+  Runtime runtime(engine,package,media+"/private",media,false);
+  runtime.tick(1000);runtime.tick(1600);runtime.tick(2200);
+  auto skeleton=text(shared+"/skeletons/10000107/skeleton.json");
+  assert(skeleton.find(id)!=std::string::npos&&skeleton.find("\"vertices\":123")!=std::string::npos);
+  runtime.shutdown();assert(f->handles.empty());
+ }
+ assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
+ Fake fake;f=&fake;
  // Vulkan configuration, live keys and persistence can run without any Unity Engine.
  {
   const auto shared=root+"/unknown-build";

@@ -5,7 +5,7 @@ internal val features = listOf(
     Feature("模组管理","Mod Management MOD 导入 启用 款式 角色 场景 风之翼 其他 加载图片 头像 名片 天空门 浪船 重新转换",Screen.Mods,Glyph.Parcel),
     Feature("辅助功能","Accessibility 隐藏用户UID 随身合成台 取消角色渐隐 加载图片比例",Screen.Accessibility,Glyph.Accessibility),
     Feature("设置","Settings 打开目录 文件夹 hash 模式 匹配 采集 完整诊断 3DMigoto 骨骼 手动转换",Screen.Settings,Glyph.Wrench),
-    Feature("关于","About Version 版本 开源 许可证 查看源代码 View Source Code GitHub",Screen.About,Glyph.Info),
+    Feature("关于","About Version 版本 开源 许可证 查看源代码 View Source Code GitHub 加入 Telegram 频道",Screen.About,Glyph.Info),
     Feature("调试","调试设置 Debug",Screen.Debug,Glyph.Wrench),
     Feature("关于界面设置","贴纸 角色 轮播 方向 字体 模糊 预览",Screen.AboutSettings,Glyph.Info),
     Feature("隐藏用户UID","UID 账号 隐藏",Screen.Accessibility,Glyph.Grid),

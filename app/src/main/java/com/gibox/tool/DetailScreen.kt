@@ -85,8 +85,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             Group(title = "分类") {
                 ActionRow("编辑分类", state.targetLabels(mod).joinToString("、").ifBlank { "未分类" },
                     showNext = true) { state.chooseCharacter(mod) }
-                Divider()
-                ActionRow("重新识别") { state.identifyAgain(mod) }
                 if (mod.targets.manual != null) {
                     Divider()
                     ActionRow("恢复自动分类") { state.clearManualCategory(mod) }
