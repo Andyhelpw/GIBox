@@ -210,6 +210,7 @@ struct DrawArguments {
 // One draw as the adapter sees it: what the game bound, the draw arguments it knows, and the order in which the
 // host configuration (d3dx.ini ShaderOverride / ShaderRegex lists) runs checktextureoverride for it. That order is
 // configuration, not 3DMigoto code, so the adapter states it.
+struct ListSection;
 struct DrawInfo {
  std::map<std::string,Ref> bindings;
  std::vector<std::string> checks;
@@ -222,6 +223,8 @@ struct DrawInfo {
  bool shaderRegex=false;
  bool shaderRegexOutline=false;
  bool offsetRegex=false;
+ // Device-proven equivalents of public API lists. Author lists retain their original identity.
+ const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
  bool packedMaterials=false;
  bool packedSkinInputs=false;
  std::string vulkanMatch{};
@@ -416,7 +419,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported};
+enum class Kind {Other,Check,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
@@ -1168,8 +1171,13 @@ struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;Co
   CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);s.e.runList(l,s,false);}};
 struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection* target=nullptr;bool together=false;std::string where;
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
-  if(together){bool saved=s.post;s.post=false;s.e.runList(target->pre,s);s.post=true;s.e.runList(target->post,s);s.post=saved;}
-  else s.e.runList(s.post?target->post:target->pre,s);}};
+  auto* list=target;
+  if(s.draw&&s.draw->nativeLists){
+   const auto at=s.draw->nativeLists->find(target);
+   if(at!=s.draw->nativeLists->end())list=at->second;
+  }
+  if(together){bool saved=s.post;s.post=false;s.e.runList(list->pre,s);s.post=true;s.e.runList(list->post,s);s.post=saved;}
+  else s.e.runList(s.post?list->post:list->pre,s);}};
 inline void resourceUnsupported(RunState& s,const std::string& line,const char* why){
  const auto reason=line+"："+why;
  if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(reason);}
@@ -1224,7 +1232,7 @@ struct MaterialCall:Command {
 };
 struct Skip:Command {Kind kind()const override{return Kind::Skip;}std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
-struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
+struct CheckOverride:Command {Kind kind()const override{return Kind::Check;}std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
 inline bool customShaderSection(const std::string& name){
  return istarts(name,"CustomShader")||istarts(name,"BuiltInCustomShader");
 }
@@ -1957,7 +1965,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
 // Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
-inline bool observationCommands(const ListSection& section,bool nativeCompute=false){
+inline bool observationCommands(const ListSection& section,bool nativeCompute=false,bool allowChecks=false){
  std::set<const CommandList*> visiting;
  std::set<const CommandList*> accepted;
  const auto allowed=[&](const auto& self,const CommandList& list)->bool{
@@ -1969,6 +1977,9 @@ inline bool observationCommands(const ListSection& section,bool nativeCompute=fa
     break;
    case Kind::Store:
    case Kind::Preset:
+    break;
+   case Kind::Check:
+    if(!allowChecks)return false;
     break;
    case Kind::Skip:
     if(!nativeCompute)return false;

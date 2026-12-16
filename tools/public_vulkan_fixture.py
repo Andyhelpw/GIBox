@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import zlib
 
@@ -85,6 +86,81 @@ $step = 1
         data = Path(binary).read_bytes()
         return dict(entry='main', android=crc32c(data), crc32="%08x" % zlib.crc32(data), bytes=len(data),
                     evidence="synthetic regression fixture only")
+
+    compile_stage("stream.comp", """
+        layout(local_size_x=64) in;
+        layout(set=0,binding=0,std430) readonly buffer Positions { float p[]; };
+        layout(set=0,binding=1,std430) readonly buffer Weights { float w[]; };
+        layout(set=0,binding=2,std430) readonly buffer Bones { mat4 m[]; };
+        layout(set=0,binding=3,std430) writeonly buffer Output { float v[]; };
+        layout(set=1,binding=0) uniform Count { uint n; };
+        void main(){
+          uint i=gl_GlobalInvocationID.x, j=i*10;
+          if(i>=n)return;
+          vec4 t=m[0]*vec4(p[j],p[j+1],p[j+2],1)*w[i*8];
+          v[j]=t.x;v[j+1]=t.y;v[j+2]=t.z;
+          for(uint k=3;k<10;k++)v[j+k]=p[j+k];
+        }
+    """)
+    compile_stage("stream.vert", """
+        layout(location=0) in vec3 p;
+        void main(){gl_Position=vec4(p,1);}
+    """)
+    compile_stage("stream.frag", """
+        layout(location=0) out vec4 color;
+        void main(){color=vec4(1);}
+    """)
+    positions = b"".join(struct.pack("<10f", x, y, 0, 0, 0, 1, 1, 0, 0, 1)
+                         for x, y in ((-1, -1), (3, -1), (-1, 3)))
+    weights = struct.pack("<8f", 1, 0, 0, 0, 0, 0, 0, 0) * 3
+    blend = crc32c(weights + struct.pack("<6I", len(weights), 0, 1, 0, 0, 0))
+    stream = crc32c(positions + struct.pack("<6I", len(positions), 0, 1, 0, 0, 0))
+    model = output / "models" / "Stream"
+    model.mkdir()
+    (model / "source.ini").write_text(f"""[Constants]
+global persist $colour = 0
+global $active = 0
+global $done = 0
+global $verified = 0
+[KeyChoose]
+condition = $active == 1
+key = 0
+type = cycle
+$colour = 0,1
+[Present]
+post $active = 0
+[TextureOverrideInput]
+hash = {stream}
+match_priority = 1
+run = CommandListMark
+post $done = $active
+[TextureOverrideWeight]
+hash = {blend}
+filter_index = 77
+$verified = 1
+[CommandListMark]
+$verified = 0
+pre checktextureoverride = vb1
+if index_count == 3 && vb1 == 77 && $verified == 1
+    $active = 1
+endif
+""", encoding="utf-8")
+    (model / "texture.json").write_text(json.dumps({
+        "format": "gibox-texture-mod", "version": 3, "name": "Stream", "generation": "stream",
+        "character": {"id": 0}, "gpuIni": "source.ini", "textures": [],
+        "variants": {"vars": [{"name": "$colour", "values": [0, 1]}], "default": {"$colour": 0}},
+        "diag": {"format": "gibox-texture-diag", "version": 1, "name": "Stream", "rules": [
+            {"section": "TextureOverrideInput", "hash": stream, "first": -1, "kind": "control"},
+            {"section": "TextureOverrideWeight", "hash": blend, "first": -1, "kind": "control"}]},
+    }), encoding="utf-8")
+
+    # Same key, different position data. A hit in Stream must not unlock this engine.
+    sibling = model.with_name("Unrelated")
+    sibling.mkdir()
+    different = crc32c(bytes(len(positions)) + struct.pack("<6I", len(positions), 0, 1, 0, 0, 0))
+    for file in ("source.ini", "texture.json"):
+        text = (model / file).read_text(encoding="utf-8")
+        (sibling / file).write_text(text.replace(stream, different).replace('"Stream"', '"Unrelated"'), encoding="utf-8")
 
     compile_stage("quad.vert", """
         void main(){

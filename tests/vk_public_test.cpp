@@ -110,13 +110,13 @@ struct Trial {
                                      reinterpret_cast<const uint32_t*>(bytes.data())};
   VkShaderModule result{};check(tintOnCreateShaderModule(device,&ci,nullptr,&result));return result;
  }
- VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert",bool geometry=false,bool atlas=false){
+ VkPipeline pipeline(const std::string& name,const std::string& vertex="quad.vert",bool geometry=false,bool atlas=false,unsigned vertexStride=12){
   auto vert=module(vertex),frag=module(name);
   VkPipelineShaderStageCreateInfo stages[]={
    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vert,"main",nullptr},
    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,frag,"main",nullptr}};
   VkPipelineVertexInputStateCreateInfo vi{};vi.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-  VkVertexInputBindingDescription vb{0,12,VK_VERTEX_INPUT_RATE_VERTEX};
+  VkVertexInputBindingDescription vb{0,vertexStride,VK_VERTEX_INPUT_RATE_VERTEX};
   VkVertexInputAttributeDescription attr{0,0,VK_FORMAT_R32G32B32_SFLOAT,0};
   if(atlas)attr={2,0,VK_FORMAT_R32G32_SFLOAT,4};
   if(geometry||atlas){vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&vb;
@@ -1082,6 +1082,154 @@ drawindexed = 3, 3, 0
           <<" covered pixels + D32 depth, position, history, reflection, face & clean; indirect="<<indirects
           <<" multi="<<batches<<" depthMax="<<depthError<<" historyMax="<<historyError<<std::endl;
 }
+// No model, no texture asset, no manually supplied match. Execute the same
+// dispatch, binding, DrawIndexed and successful-submit hooks as the game.
+void streamControls(Trial& gpu){
+ const std::vector<std::string> selected{"Stream","Unrelated"};
+ ms::vkhook::stageVulkanRegistry(gpu.root,selected,{});
+ ms::vkhook::publishVulkanRegistry(true,selected,{},"original");
+ auto& dev=gpu.live();dev.catalogVersion=T().registryVersion;
+ assert(texturePrograms.size()==2&&T().observeVertexInputs&&sharedSkins.empty());
+ auto& logic=dev.textureLogic[{textureKey(0),true}];
+ syncTextureLogic(dev,logic,texturePrograms.front(),0,true);
+ auto& engine=logic.engine();
+ auto& other=dev.textureLogic[{textureKey(1),true}];
+ syncTextureLogic(dev,other,texturePrograms.at(1),1,true);
+ auto value=[&](const char* name){return engine.global(name,"")->value;};
+ const auto keys=engine.keyStates();
+ auto key=std::find_if(keys.begin(),keys.end(),[](const auto& k){return k.choices==2;});
+ assert(key!=keys.end());
+ unsigned seq=0;
+ auto press=[&](int choice,bool accepted,int colour){
+  const auto section=engine.keys.at(key-keys.begin()).section();
+  ++seq;
+  T().queueSkinKeys({{selected.front(),section,0,choice,0,false,seq,0},
+                     {selected.back(),section,0,choice,0,false,seq,0}});
+  gpu.present();
+  using Result=migoto::Engine::KeyResult;
+  assert(other.engine().appResult==Result::Blocked&&other.engine().global("$colour","")->value==0);
+  assert(engine.appSeq==seq&&engine.appResult==(accepted?Result::Applied:Result::Blocked));
+  assert(value("$active")==0&&value("$colour")==colour);
+ };
+ T().skinnedModel=true;T().allSkins=true;
+ upCreateComputePipelines=vkCreateComputePipelines;upCmdDispatch=vkCmdDispatch;
+ auto d=gpu.device;auto c=gpu.cb;
+ VkDescriptorSetLayout layouts[2]{};
+ VkDescriptorSetLayoutBinding slots[4]{};
+ for(unsigned i=0;i<4;i++)slots[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+ VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,4,slots};
+ check(tintOnCreateDescriptorSetLayout(d,&li,nullptr,&layouts[0]));
+ slots[0].descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;li.bindingCount=1;
+ check(tintOnCreateDescriptorSetLayout(d,&li,nullptr,&layouts[1]));
+ VkPipelineLayout layout{};
+ const VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,2,layouts,0,nullptr};
+ check(tintOnCreatePipelineLayout(d,&lc,nullptr,&layout));
+ auto kernel=gpu.module("stream.comp");
+ // Synthetic kernel is local to this fixture. Production requires the native shader family.
+ dev.skin.kernels.insert(kernel);
+ VkPipeline compute{};
+ const VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,nullptr,0,
+  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,kernel,"main",nullptr},layout,{},-1};
+ check(skinOnCreateComputePipelines(d,{},1,&ci,nullptr,&compute));
+ assert(dev.skin.compute.count(compute));
+ gpu.pipelines.push_back(compute);
+ tintOnDestroyShaderModule(d,kernel,nullptr);
+ VkDescriptorPool pool{};VkDescriptorSet sets[2]{};
+ VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1}};
+ const VkDescriptorPoolCreateInfo pc{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,2,2,sizes};
+ check(vkCreateDescriptorPool(d,&pc,nullptr,&pool));
+ const VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,pool,2,layouts};
+ check(tintOnAllocateDescriptorSets(d,&sa,sets));
+ const uint32_t n=3;
+ const std::vector<uint16_t> indices{0,1,2};
+ const size_t bytes=indices.size()*2;
+ auto ib=gpu.buffer(bytes,VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+ std::vector<float> position(n*10),blend(n*8);
+ for(unsigned i=0;i<n;i++){
+  position[10*i]=i%3==1?3:-1;position[10*i+1]=i%3==2?3:-1;
+  position[10*i+5]=position[10*i+6]=position[10*i+9]=blend[8*i]=1;
+ }
+ VkDescriptorBufferInfo views[5]{};
+ VkWriteDescriptorSet writes[5]{};
+ Buffer streams[5]{};
+ const VkDeviceSize lengths[]={40*n,32*n,64,40*n,4};
+ for(unsigned i=0;i<5;i++){
+  streams[i]=gpu.buffer(lengths[i],(i==4?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)|
+   VK_BUFFER_USAGE_TRANSFER_DST_BIT|(i==3?VK_BUFFER_USAGE_VERTEX_BUFFER_BIT:0));
+  views[i]={streams[i].value,0,lengths[i]};
+  writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,sets[i==4],i%4,0,1,
+             i==4?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&views[i],nullptr};
+ }
+ tintOnUpdateDescriptorSets(d,5,writes,0,nullptr);
+ float matrix[16]{};for(unsigned i=0;i<4;i++)matrix[i*5]=1;
+ gpu.begin();
+ auto update=[&](VkBuffer buffer,const void* data,size_t size){
+  for(size_t offset=0;offset<size;offset+=65536){
+   auto count=std::min(size-offset,size_t(65536));
+   auto p=static_cast<const char*>(data)+offset;
+   vkCmdUpdateBuffer(c,buffer,offset,count,p);T().updated(gpuHandle(c),gpuHandle(buffer),offset,count,p);
+  }
+ };
+ update(streams[0].value,position.data(),lengths[0]);update(streams[1].value,blend.data(),lengths[1]);
+ update(streams[2].value,matrix,64);update(streams[4].value,&n,4);
+ std::memcpy(ib.map,indices.data(),bytes);
+ auto barrier=[&](VkPipelineStageFlags from,VkPipelineStageFlags to,VkAccessFlags src,VkAccessFlags dst){
+  VkMemoryBarrier dependency{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,src,dst};
+  vkCmdPipelineBarrier(c,from,to,0,1,&dependency,0,nullptr,0,nullptr);
+ };
+ barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_UNIFORM_READ_BIT);
+ tintOnCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,compute);
+ tintOnCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,2,sets,0,nullptr);
+ skinOnCmdDispatch(c,(n+63)/64,1,1);
+ barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+ gpu.send();
+ assert(value("$active")==0);
+ const VkCommandBufferAllocateInfo next{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,gpu.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+ check(vkAllocateCommandBuffers(d,&next,&gpu.cb));
+ c=gpu.cb;
+ tintState().commands.emplace(c,std::make_pair(d,TintCmd{gpu.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY}));
+ press(1,false,0);
+ auto graphics=gpu.pipeline("stream.frag","stream.vert",true,false,40);
+ cmdDrawIndexed=+[](void* cb,uint32_t count,uint32_t instances,uint32_t first,int32_t base,uint32_t start){
+  vkCmdDrawIndexed(static_cast<VkCommandBuffer>(cb),count,instances,first,base,start);
+ };
+ const auto draw=[&]{
+  gpu.start();
+  tintOnCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_GRAPHICS,graphics);
+  const VkDeviceSize zero=0;
+  vkCmdBindVertexBuffers(c,0,1,&streams[3].value,&zero);
+  T().bindVertex(gpuHandle(c),0,gpuHandle(streams[3].value),0);
+  vkCmdBindIndexBuffer(c,ib.value,0,VK_INDEX_TYPE_UINT16);
+  T().indexBound(gpuHandle(ib.value),0,gpuHandle(c),VK_INDEX_TYPE_UINT16);
+  onCmdDrawIndexed(c,indices.size(),1,0,0,0);
+  assert(value("$active")==0);
+ };
+ draw();vkCmdEndRenderPass(c);check(tintOnEndCommandBuffer(c)); // discarded
+ press(-1,false,0);
+ draw();assert(gpu.finish()[0].r==1);
+ assert(value("$active")==1&&value("$done")==1);
+ press(1,true,1);
+ const auto saved=T().savedLogic(texturePrograms.front().persistFile,"");
+ assert(saved&&saved->at("$colour")==1&&!saved->count("$active"));
+ const auto file=gpu.root+"/restart.json";
+ std::ofstream(file)<<ms::logicPersistText("",*saved);
+ migoto::Engine restarted;restarted.load(texturePrograms.front().original->files,true);
+ restarted.start(ms::readLogicPersist(file,""));
+ assert(restarted.global("$colour","")->value==1&&restarted.global("$active","")->value==0);
+ press(-1,false,1);
+ draw();gpu.finish();assert(value("$active")==1);press(-1,true,0);
+ position[2]=.25f; // A different stream; identical bytes would legitimately match directly.
+ gpu.begin();update(streams[3].value,position.data(),lengths[3]);
+ barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+ gpu.send();draw();gpu.finish();press(1,false,0);
+ for(auto& b:streams)gpu.drop(b);
+ gpu.drop(ib);
+ vkDestroyDescriptorPool(d,pool,nullptr);
+ tintOnDestroyPipelineLayout(d,layout,nullptr);
+ for(auto l:layouts)tintOnDestroyDescriptorSetLayout(d,l,nullptr);
+ std::cout<<"Stream controls PASS: cross-recording Compute -> VB -> DrawIndexed -> key -> Present, discard and overwrite"<<std::endl;
+}
 }
 int main(int argc,char** argv){
  assert(argc==2||argc==3);Trial gpu;
@@ -1109,5 +1257,6 @@ int main(int argc,char** argv){
  componentSnapshots(gpu);
  offsets(gpu);
  publicProbe(gpu);
+ streamControls(gpu);
  gpu.destroy();
 }
