@@ -21,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import java.io.File
 import java.io.Serializable
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.drop
@@ -121,6 +122,11 @@ class AppState private constructor(private val context: Context) {
     /** This APK's versionName (app/build.gradle.kts), read from the package rather than written in the source. */
     val appVersion: String = packageInfo(context.packageName)?.versionName ?: "?"
     var busy by mutableStateOf<String?>(null)
+        private set
+    internal class BonePrompt(val name: String, val links: Long) {
+        val answer = CompletableDeferred<Boolean>()
+    }
+    internal var bonePrompt by mutableStateOf<BonePrompt?>(null)
         private set
     var prompt by mutableStateOf<Prompt?>(null)
     var notice by mutableStateOf<String?>(null)
@@ -270,22 +276,43 @@ class AppState private constructor(private val context: Context) {
         }.onFailure { AppLog.warning(target, LOGGER, "bundled-libraries-error ${it.message}") }
     }
 
-    private fun convertShared(job: () -> Importer.Result): Pair<Importer.Result, List<String>> {
+    private suspend fun convertShared(
+        job: (ModelConverter.BoneReview) -> Importer.Result,
+    ): Pair<Importer.Result, List<String>>? {
         val pkg = game
         installDefaultLibraries(pkg)
         val shared = sharedModels ?: configureShared()
-        return shared.convert {
-            val result = job()
-            if (result.component != null) return@convert Pair(result, result.notes)
+        fun publish(result: Importer.Result): Pair<Importer.Result, List<String>> {
+            if (result.component != null) return result to result.notes
             val notes = shared.publish(result.model)
             runCatching { NativeBridge.missingLibraries(Control.shared(pkg), result.model) }
                 .onSuccess { missing ->
                     if (!missing.isNullOrBlank()) result.summary += "\n缺少公共库，请在「第三方公共库」中安装对应组件。\n$missing"
                 }
                 .onFailure { AppLog.warning(pkg, LOGGER, "library-dependency-check ${it.message}") }
-            Pair(result, notes)
+            return result to notes
+        }
+        return ModelConverter.BoneReview().use { review ->
+            // Normal conversions publish under the same lock. Only a staged repair needs a UI round trip.
+            val (result, published) = shared.convert {
+                val built = job(review)
+                built to if (review.needsConfirmation()) null else publish(built)
+            }
+            if (published != null) return@use published
+            val confirmed = withContext(Dispatchers.Main) {
+                val question = BonePrompt(label(result.model.name), review.ignoredLinks())
+                bonePrompt = question
+                try { question.answer.await() } finally { bonePrompt = null }
+            }
+            if (!confirmed) return@use null
+            shared.convert {
+                review.accept()
+                AppLog.info(pkg, "converter", "bone-fallback ${result.model.name} 忽略 ${review.ignoredLinks()} 条越界关联")
+                publish(result)
+            }
         }
     }
+
 
     // ---------------------------------------------------------------- navigation
     fun open(screen: Screen) { host.get()?.openPage(screen) }
@@ -374,11 +401,7 @@ class AppState private constructor(private val context: Context) {
 
     private fun gameRenderingRecently(): Boolean {
         val time = System.currentTimeMillis()
-        if (Control.GAMES.any { pkg ->
-                val modified = maxOf(File(Control.shared(pkg), "status.json").lastModified(),
-                    File(Control.shared(pkg), "vulkan-status.json").lastModified())
-                modified > 0L && time - modified < 15_000L
-            }) return true
+        if (Control.GAMES.any { Control.hasRecentHeartbeat(Control.shared(it), time) }) return true
         return runCatching {
             context.getSystemService(ActivityManager::class.java)?.runningAppProcesses.orEmpty().any { process ->
                 Control.GAMES.any { pkg -> process.processName == pkg || process.processName.startsWith("$pkg:") }
@@ -839,7 +862,7 @@ class AppState private constructor(private val context: Context) {
         if (busy != null) return
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
-        convertJob(activate = true) { log, use3dm ->
+        convertJob(activate = true) { log, use3dm, review ->
             val pending = Importer.prepare(source, modsRoot, log)
             try {
                 val name = Importer.freeName(modsRoot, modelsRoot, Importer.suggestName(source.name()))
@@ -855,7 +878,7 @@ class AppState private constructor(private val context: Context) {
                     ModLibrary.setOverride(pending, "name", name)
                     ModLibrary.setOverride(pending, "id", null)
                     val installed = Importer.commit(pending, modsRoot, name)
-                    Importer.convertAuto(installed, modelsRoot, boneRoot, decoder, log, use3dm)
+                    Importer.convertAuto(installed, modelsRoot, boneRoot, decoder, log, use3dm, review)
                 }
             } finally { Importer.discard(pending) }
         }
@@ -905,19 +928,25 @@ class AppState private constructor(private val context: Context) {
 
     fun reconvert(mod: Importer.Mod) {
         if (mod.source == null) return
-        convertJob { log, use3dm ->
-            Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm)
+        convertJob { log, use3dm, review ->
+            Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm, review)
         }
     }
 
-    private fun convertJob(activate: Boolean = false, job: (StringBuilder, Boolean) -> Importer.Result) {
+    private fun convertJob(activate: Boolean = false, job: (StringBuilder, Boolean, ModelConverter.BoneReview) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
         work("转换", "正在转换...", { log ->
-            convertShared {
-                try { job(log, use3dm).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
+            convertShared { review ->
+                try { job(log, use3dm, review).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
                 catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
             }
-        }) { (r, others) ->
+        }) { converted ->
+            if (converted == null) {
+                refresh()
+                notifyUser("已取消使用转换结果，原文件已保留")
+                return@work
+            }
+            val (r, others) = converted
             if (r.component != null) {
                 librariesChanged(others)
                 if (others.isEmpty()) notifyUser("已安装公共库 ${r.component}")
@@ -953,20 +982,24 @@ class AppState private constructor(private val context: Context) {
                 AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
                 work("重新转换", "正在转换...", { _ ->
                     val failed = ArrayList<String>()
+                    var skipped = 0
                     list.forEach { mod ->
                         val name = label(mod.name)
                         val log = StringBuilder()
                         try {
-                            val (_, notes) = convertShared { Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm) }
+                            val (_, notes) = convertShared { review ->
+                                Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm, review)
+                            } ?: run { skipped++; return@forEach }
                             AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
                             for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
                         } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
                     }
-                    failed
-                }) { failed ->
+                    failed to skipped
+                }) { (failed, skipped) ->
                     refresh()
-                    AppLog.info(game, LOGGER, "reconvert-done 成功 ${list.size - failed.size}，失败 ${failed.size}")
-                    prompt = Prompt("重新转换完成", "成功 ${list.size - failed.size} 个" + if (failed.isEmpty()) "。" else "，失败 ${failed.size} 个：\n" + failed.joinToString("\n"))
+                    val summary = "成功 ${list.size - failed.size - skipped} 个" + if (skipped > 0) "，已跳过 $skipped 个" else ""
+                    AppLog.info(game, LOGGER, "reconvert-done $summary，失败 ${failed.size}")
+                    prompt = Prompt("重新转换完成", summary + if (failed.isEmpty()) "。" else "，失败 ${failed.size} 个：\n" + failed.joinToString("\n"))
                 }
             },
         )
@@ -1005,14 +1038,18 @@ class AppState private constructor(private val context: Context) {
         val dest = File(modelsRoot, name)
         if (dest.exists()) { prompt = Prompt("错误", "输出目录已经存在，请换一个模型名：$dest"); return }
         work("手动转换", "正在转换...", { log ->
-            val shared = sharedModels ?: configureShared()
-            shared.convert {
-                val options = ModelConverter.Options().mapping(mapping).variants(variants).replace(true)
+            convertShared { review ->
+                val options = ModelConverter.Options().mapping(mapping).variants(variants)
                 options.indexedVulkan = true
-                val out = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
-                Pair(out, shared.publish(out))
+                options.review = review
+                Importer.Result().apply {
+                    model = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
+                }
             }
-        }) { (out, failures) ->
+        }) { converted ->
+            if (converted == null) return@work
+            val (result, failures) = converted
+            val out = result.model
             AppLog.info(game, "converter", "manual-convert-done $out")
             refresh()
             prompt = Prompt("转换结束", (listOf(out.toString()) + failures).joinToString("\n"))
@@ -1150,7 +1187,7 @@ class AppState private constructor(private val context: Context) {
             }
         }
     }
-    private fun <T> work(title: String, text: String, job: (StringBuilder) -> T, done: (T) -> Unit) {
+    private fun <T> work(title: String, text: String, job: suspend (StringBuilder) -> T, done: (T) -> Unit) {
         busy = text
         scope.launch {
             val log = StringBuilder()

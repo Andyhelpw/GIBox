@@ -177,6 +177,32 @@ public final class DirectImportTest {
                 require(Json.arr(logic.get("files"),"files",2,2).size()==2,"original INI scope was split");
             }
 
+            File palettes=new File(root,"recorded-palettes");
+            write(palettes,"device-hashes.json",Json.write(Json.of("meshes",Arrays.asList(
+                Json.of("ib","44444444","bones",2),Json.of("ib","b4444444","bones",2)))));
+            File paletteRoot=new File(palettes,"skeletons");
+            try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+                Importer.convertAuto(combined,models,paletteRoot,decoder,new StringBuilder(),false,review);
+                require(!review.needsConfirmation(),"ordinary bundle should publish without a warning");
+            }
+            File manifestFile=new File(combinedOutput,ModelManifest.BUNDLE);
+            byte[] previous=Files.readAllBytes(manifestFile.toPath());
+            for(String folder:Arrays.asList("base","another")){
+                File blendFile=new File(combined,folder+"/CitlaliBlend.buf");
+                java.nio.ByteBuffer blend=java.nio.ByteBuffer.wrap(Files.readAllBytes(blendFile.toPath()))
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                blend.putFloat(4,.25f).putInt(20,12);
+                Files.write(blendFile.toPath(),blend.array());
+            }
+            try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+                Importer.convertAuto(combined,models,paletteRoot,decoder,new StringBuilder(),false,review);
+                require(review.needsConfirmation()&&review.ignoredLinks()==2,"bundle needs one combined review");
+                require(Arrays.equals(previous,Files.readAllBytes(manifestFile.toPath())),"bundle changed before approval");
+                review.accept();
+                require(!Arrays.equals(previous,Files.readAllBytes(manifestFile.toPath())),"accepted bundle not installed");
+                require(ModelManifest.bundleParts(combinedOutput).size()==2,"lost a bundle member");
+            }
+
             File malformed=new File(root,"Section boundary");
             write(malformed,"mixed.ini","[TextureOverrideMesh]\nhash = 12121212\n[Broken\nhash = 32323232\n");
             ModelConverter.Ini parsed=new ModelConverter.Ini(malformed,new File(malformed,"mixed.ini"));

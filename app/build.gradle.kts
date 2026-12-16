@@ -10,6 +10,7 @@ plugins {
 abstract class PackageGimiLibraries @Inject constructor(private val processes: ExecOperations) : DefaultTask() {
     @get:InputFile abstract val script: RegularFileProperty
     @get:InputFile abstract val textBackend: RegularFileProperty
+    @get:InputFile abstract val publicShaderAliases: RegularFileProperty
     @get:InputFile abstract val publicTextureAliases: RegularFileProperty
     @get:InputDirectory abstract val upstream: DirectoryProperty
     @get:Input abstract val glslang: Property<String>
@@ -28,6 +29,7 @@ abstract class PackageGimiLibraries @Inject constructor(private val processes: E
 val packageGimiLibraries = tasks.register<PackageGimiLibraries>("packageGimiLibraries") {
     script.set(rootProject.layout.projectDirectory.file("tools/package_gimi_libraries.py"))
     textBackend.set(rootProject.layout.projectDirectory.file("tools/shaders/gimi_text.hlsl"))
+    publicShaderAliases.set(rootProject.layout.projectDirectory.file("tools/public_shader_aliases.json"))
     publicTextureAliases.set(rootProject.layout.projectDirectory.file("tools/public_texture_aliases.json"))
     upstream.set(rootProject.layout.projectDirectory.dir("third_party/gimi-libraries"))
     glslang.set(providers.environmentVariable("GIBOX_GLSLANG").orElse(""))

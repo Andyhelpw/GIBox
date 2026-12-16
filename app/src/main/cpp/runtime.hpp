@@ -1,9 +1,16 @@
 #pragma once
 #include "core.hpp"
 #include "offsets.hpp"
+#include <chrono>
 #include <functional>
 #include <memory>
 namespace ms {
+// Add this after change detection, before any asynchronous file write.
+inline std::string withStatusHeartbeat(const std::string& json){
+ const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+ return json.substr(0,json.size()-1)+",\"writtenAtMs\":"+std::to_string(ms)+"}";
+}
 using Ptr=uintptr_t;
 template<class T>T load(Ptr p){require(p!=0,"原生指针为空");T v;std::memcpy(&v,reinterpret_cast<void*>(p),sizeof(v));return v;}
 template<class T>void store(Ptr p,T v){require(p!=0,"原生指针为空");std::memcpy(reinterpret_cast<void*>(p),&v,sizeof(v));}

@@ -16,6 +16,86 @@ static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFF
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void publicShaderProofTrial(){
+ using namespace ms::vkshader::evidence;
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string shader=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %tex DescriptorSet 2
+OpDecorate %tex Binding 9
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 0
+%uv = OpTypeVector %float 2
+%vec = OpTypeVector %float 4
+%img = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampler = OpTypeSampledImage %img
+%two = OpConstant %int 2
+%one = OpConstant %int 1
+%arr = OpTypeArray %sampler %two
+%ptr = OpTypePointer UniformConstant %arr
+%elem = OpTypePointer UniformConstant %sampler
+%result = OpTypePointer Output %vec
+%fn = OpTypeFunction %void
+%zero = OpConstant %float 0
+%null = OpConstantNull %vec
+%coord = OpConstantComposite %uv %zero %zero
+%tex = OpVariable %ptr UniformConstant
+%out = OpVariable %result Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%address = OpAccessChain %elem %tex %one
+%t = OpLoad %sampler %address
+%read = OpImageSampleImplicitLod %vec %t %coord
+OpStore %out %read
+OpReturn
+OpFunctionEnd
+)spv";
+ std::vector<uint32_t> code;
+ auto verify=[&](const std::string& text){
+  assert(tools.Assemble(text,&code)&&tools.Validate(code));
+  const auto bytes=uint32_t(code.size()*4);
+  const auto id=ms::vkcap::crc32c(0,code.data(),bytes);
+  Fragment route;
+  route.module={id,ms::crc32(reinterpret_cast<const uint8_t*>(code.data()),bytes),bytes,"main"};
+  route.textures.push_back({"ps-t0",{ResourceKind::Texture,2,9,1}});
+  assert(!verified(route,code,"other",id));
+  assert(!verified(route,code,"main",id+1));
+  route.textures[0].slot.element=0;
+  assert(!verified(route,code,"main",id));
+  route.textures[0].slot.element=1;
+  ++route.module.crc32;
+  assert(!verified(route,code,"main",id));
+  --route.module.crc32;
+  return verified(route,code,"main",id);
+ };
+ assert(verify(shader));
+ auto spilled=shader;
+ spilled.insert(spilled.find("%main = OpFunction"),"%tmptr = OpTypePointer Private %vec\n%tmp = OpVariable %tmptr Private\n");
+ spilled.replace(spilled.find("OpStore %out %read"),strlen("OpStore %out %read"),
+  "OpStore %tmp %read\n%reload = OpLoad %vec %tmp\nOpStore %out %reload");
+ assert(verify(spilled));
+ auto overwritten=spilled;
+ overwritten.insert(overwritten.find("%reload ="),"OpStore %tmp %null\n");
+ assert(!verify(overwritten));
+ auto split=spilled;
+ split.insert(split.find("%main = OpFunction"),"%bool = OpTypeBool\n");
+ split.insert(split.find("%reload ="),
+  "%lane = OpCompositeExtract %float %read 0\n%cmp = OpFOrdGreaterThan %bool %lane %zero\n"
+  "OpSelectionMerge %merge None\nOpBranchConditional %cmp %yes %merge\n"
+  "%yes = OpLabel\nOpStore %tmp %read\nOpBranch %merge\n%merge = OpLabel\n");
+ assert(verify(split));
+ split.replace(split.find("%read",split.find("%yes = OpLabel")),5,"%null");
+ assert(!verify(split));
+ auto unused=shader;
+ unused.replace(unused.rfind("%read"),5,"%null");
+ assert(!verify(unused));
+ std::cout<<"Public shader evidence: PASS (entry, digest, descriptor array element, sampled color dataflow)\n";
+}
 static void vertexRegexModuleTrial(){
  using namespace ms::vkshader::regex;
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
@@ -514,6 +594,19 @@ static void texFxTransparencySpanTrial(){
  std::cout<<"Vulkan TexFx range: PASS (ordered layer requests, multiple paired ranges, independent fallback)\n";
 }
 static void shaderCaptureTrial(){
+ {
+  constexpr char name[]="_SmoothMaskFillParams";
+  constexpr unsigned words=3+(sizeof(name)+3)/4;
+  std::vector<uint32_t> code(5+words);
+  code[5]=(words<<16)|SpvOpMemberName;
+  std::memcpy(code.data()+8,name,sizeof(name));
+  assert(hasEvidenceMember(code,name));
+  code[5]=(words<<16)|SpvOpName;
+  assert(!hasEvidenceMember(code,name));
+  code[5]=(words<<16)|SpvOpMemberName;
+  code.pop_back();
+  assert(!hasEvidenceMember(code,name));
+ }
  auto& tracker=ms::vkcap::tracker();
  tracker.skinMods.push_back("regex-capture-test");
  ShaderPipelines shaders;
@@ -2331,6 +2424,19 @@ static void defaultLibraryPackTrial(){
    PresentAssets assets;
    assets.image=[](const auto&)->std::optional<unsigned>{return 0;};
    PresentTextSurface surface{{2376,1080,2376,1080,420,{}}};
+   {
+    auto panelSurface=surface;
+    const auto notification=publicPanelText(screen,"Tracking ?\nhealth:? HPActive:1 unmapped\nOffset: idle",panelSurface);
+    const auto lookup=[&](const auto& ref){return publicPanelBuffer(screen,ref);};
+    std::string failure;
+    const auto panel=presentText(screen,assets,notification,lookup,panelSurface,failure);
+    assert(panel&&panel->geometry&&panel->controls.empty()&&failure.empty()&&screen.textPagers.empty());
+    auto firstText=screen.auditMessage,firstParams=screen.auditStyle;
+    publicPanelText(screen,"Tracking ?\nhealth:? HPActive:1 unmapped\nOffset: idle",panelSurface);
+    assert(screen.auditMessage==firstText&&screen.auditStyle==firstParams);
+    publicPanelText(screen,"Tracking wet:1",panelSurface);
+    assert(screen.auditMessage!=firstText&&screen.auditStyle==firstParams);
+   }
    auto help=migoto::Ref::mod(R"(resource\test\help)");
    help.owner=12;help.bindingVersion=1;
    surface.legacyHelp=help;
@@ -2522,6 +2628,97 @@ template<size_t N=9>static std::array<uint16_t,N> observerFixture(uint32_t targe
  assert(digest(mask)==target);
  return words;
 }
+static void publicMaskTrial(){
+ using namespace ms::vkcap;
+ Tracker tracker;tracker.hotReload=true;tracker.observeUniforms=true;
+ constexpr uintptr_t cb=90;
+ constexpr uint64_t set=4;
+ std::array<float,192> data{};
+ tracker.created(1,sizeof(data),0x10);tracker.bound(1,2,0);tracker.allocatedCoherent(2);
+ tracker.mapped(2,0,sizeof(data),data.data());
+ tracker.pipelineCreated(5,6,{});tracker.bindPipeline(cb,false,5);
+ tracker.descriptorLayout(3,{{0,0},{1,0}},{{0,1},{1,1}});
+ tracker.descriptorAllocated(set,7,3);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Constant,1,0,16});
+ tracker.descriptorWrite(set,1,0,{ResourceKind::Constant,1,0,64});
+ PublicIni::Fragment shader;
+ auto& mask=shader.evidence.mask.emplace();
+ mask.slot={ResourceKind::Constant,0,1};mask.aspect=12;mask.translationY=20;
+ auto& field=shader.evidence.fields.emplace_back();
+ field.byte=4;field.slot={ResourceKind::Constant,0,0};field.count="bars";
+ PublicResourceCall call;call.shader=&shader;
+ PublicSamples samples;
+ const auto queue=fake<VkQueue>(9);
+ const auto draw=[&](unsigned row,float ratio,float x,float y,unsigned frame=10){
+  uint32_t offsets[]={row*256,row*256+64};
+  auto* u=data.data()+row*64;
+  u[0]=u[3]=1;u[1]=ratio;
+  auto* m=u+16;
+  m[0]=.01f;m[5]=.12f;m[12]=x;m[13]=y;m[15]=1;
+  tracker.bindDescriptors(cb,false,6,0,&set,1,offsets,2);
+  call.maskTransform=std::make_unique<ObservedUniform>(tracker.observeUniform(cb,mask.slot,0));
+  call.fields={tracker.observeUniform(cb,field.slot,4)};
+  return observeMaskLayers(tracker,call,samples,queue,1,frame);
+ };
+ assert(!draw(0,.6f,2,20)&&!draw(0,.6f,0,15)&&!draw(0,1.1f,0,20));
+ assert(samples.layers.empty());
+ assert(draw(0,.75f,0,20)&&draw(1,.75f,0,20));
+ const auto& pair=samples.layers.at("bars");
+ assert(pair.consistent&&pair.count==2&&pair.ratio==.75f);
+ assert(draw(2,.75f,0,20)&&pair.count==3);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(1,.5f,0,20)&&!samples.layers.at("bars").consistent);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(1,.25f,0,20,11)&&!samples.layers.at("bars").consistent);
+ samples.layers.clear();
+ assert(draw(0,.25f,0,20)&&draw(0,.25f,0,20)&&!samples.layers.at("bars").consistent);
+ tracker.unmapped(2);tracker.mapped(2,0,sizeof(data),data.data());
+ assert(!observeMaskLayers(tracker,call,samples,queue,1,10));
+ std::cout<<"Public mask PASS: ordered layers, scope, divergent ratios, repeated input, new frame and remap\n";
+}
+static void publicUniformTrial(){
+ using namespace ms::vkcap;
+ Tracker t;t.hotReload=true;t.observeUniforms=true;
+ constexpr uintptr_t cb=100;
+ constexpr uint64_t set=20;
+ const ResourceSlot slot{ResourceKind::Constant,0,7};
+ t.created(1,1024,0x11);t.bound(1,10,128);t.allocatedCoherent(10);
+ std::array<float,320> values{};values[88]=.25f;values[152]=.75f;
+ t.mapped(10,0,sizeof(values),values.data());
+ t.pipelineCreated(2,3,{});t.bindPipeline(cb,false,2);
+ t.descriptorLayout(4,{{7,0}},{{7,1}});t.descriptorAllocated(set,5,4);
+ const auto bind=[&](uint64_t buffer,uint32_t dyn){
+  t.descriptorWrite(set,7,0,{ResourceKind::Constant,buffer,128,128});
+  t.bindDescriptors(cb,false,3,0,&set,1,&dyn,1);
+ };
+ bind(1,0);
+ const auto first=t.observeUniform(cb,slot,96);
+ assert(first&&t.uniformValue(first)==.25f&&!t.observeUniform(cb,slot,128));
+ bind(1,256);
+ const auto second=t.observeUniform(cb,slot,96);
+ assert(t.uniformValue(first)==.25f&&t.uniformValue(second)==.75f);
+ values[152]=.875f;assert(t.uniformValue(second)==.875f);
+ t.unmapped(10);t.mapped(10,0,sizeof(values),values.data());
+ assert(!t.uniformValue(second));
+ const auto current=t.observeUniform(cb,slot,96);
+ t.created(6,4,0x11);t.bound(6,10,152*4);
+ assert(!t.uniformCurrent(current)&&!t.observeUniform(cb,slot,96));
+ t.destroyed(6);
+ t.destroyed(1);t.created(1,1024,0x11);t.bound(1,10,128);
+ assert(!t.uniformCurrent(current)&&!t.observeUniform(cb,slot,96));
+ t.created(7,1024,0x13);t.bound(7,11,0);
+ bind(7,256);
+ const auto gpu=t.observeUniform(cb,slot,96);
+ assert(t.canReadback(cb,gpu)&&!t.uniformValue(gpu));
+ const float updated=.5f;
+ t.updated(cb,7,480,4,&updated);
+ assert(!t.canReadback(cb,gpu));
+ auto cmd=t.observeUniform(cb,slot,96);
+ assert(!t.canReadback(cb,cmd)&&t.uniformValue(cmd)==updated);
+ t.descriptorReleased(set);t.descriptorAllocated(set,5,4);bind(7,256);
+ assert(!t.uniformCurrent(cmd));
+ std::cout<<"Public uniform PASS: offsets, changes, remap, alias, update, overwritten source, recycled handle and descriptor\n";
+}
 static void publicResourcesTrial(){
  using namespace ms::vkcap;
  assert((imageBlock(VK_FORMAT_R4G4B4A4_UNORM_PACK16)==std::array<unsigned,3>{1,1,2}));
@@ -2678,7 +2875,7 @@ static void publicRegionTrial(){
  assert(program->observationScopes.count("global\\region"));
  assert(program->observationScopes.count("global\\healthbar"));
  assert(program->resourceObservers.count(0x7ac8df2d));
- assert(!program->observationScopes.count("global\\tracking")); // filter_index is not a state transition
+ assert(bool(program->observationScopes.count("global\\tracking"))==bool(program->trackingRules));
  assert(program->filterSections.size()>=12);
  assert(program->resourceObservers.count(0x46d6aa04)&&program->resourceObservers.count(0x8b5fc47d));
  assert(!program->resourceObservers.count(0x4ec15721)); // also mutates a binding, not a CPU observer
@@ -3223,6 +3420,12 @@ static void tintTrial(){
  T().allSkins=true;T().skinMods={"Alpha","Beta"};T().setSkinReplacement(true,true,{"Alpha","Beta"});
  skin.drawLayouts[p]={7,{20,{}}};
  sharedSkins.resize(2);skin.profiles.resize(2);
+ TextureExecution position;
+ assert(position.passive());
+ position.originalIni=true;position.originalPipeline=p;position.pipeline=fake<VkPipeline>(9001);
+ position.callerOffset.emplace().params[0]=.125f;
+ position.bindings.push_back({1,{},fake<VkDescriptorSet>(9002),{},{},{},fake<VkPipelineLayout>(9003)});
+ assert(position.offsetOnly()&&!position.passive());
  for(unsigned i=0;i<2;i++){
   auto& profile=sharedSkins[i];profile.originalVertices=123+i;profile.bones=10+i;profile.mesh->slots[0]={6+i,120+i*3};
   profile.images={~0u,~0u};auto& gpu=skin.profiles[i];gpu.ready=true;
@@ -3233,6 +3436,9 @@ static void tintTrial(){
   assert(!tintDraw(c,0,{i,0}).replacement&&skin.sourceProfiles.at({rest,weights})==Profiles{i});
   skin.sharedOutput[{state.vertex[0],i}]={{fake<VkBuffer>((i+1)*100+4),{},120},true};
   auto plan=tintDraw(c,0,{i,0});assert(plan.replacement==original&&plan.slot.count==120+i*3&&plan.newIndex==gpu.input[Indices].buffer);
+  const auto shifted=tintDraw(c,0,{i,0},0,nullptr,1,{},true,&position);
+  assert(shifted.callerShader.pipeline==position.pipeline&&shifted.slot.count==plan.slot.count);
+  assert(!tintDraw(c,0,{i,0}).callerShader.pipeline);
  }
  auto& profile=sharedSkins[1];profile.originalVertices=0;profile.bones=0;profile.mesh->requiredBones=21;
  profile.iniDraws={{{{8,6},{},{}},{{14,9},{},{}}}};
@@ -3245,6 +3451,14 @@ static void tintTrial(){
  assert(!tintDraw(c,0,{1,0}).replacement); // Default keeps the game's draw.
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
  auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
+ {
+  auto shifted=[&]{return tintDraw(c,0,{1,0},0,nullptr,1,{},true,&position);};
+  auto rows=shifted();assert(rows.draws.size()==2);
+  for(const auto& row:rows.draws)assert(row.shader.pipeline==position.pipeline);
+  profile.offsetRegex=true;assert(!shifted().draws.at(0).shader.pipeline);profile.offsetRegex=false;
+  position.writesStorage=true;assert(!shifted().draws.at(0).shader.pipeline);position.writesStorage=false;
+  position.originalPipeline={};assert(!shifted().draws.at(0).shader.pipeline);position.originalPipeline=p;
+ }
  {
   auto spec=std::make_shared<ms::LogicSpec>();
   const uint32_t ibHash=0x12345678;
@@ -3273,7 +3487,13 @@ drawindexedinstanced = auto
   assert(active.draws[0].instances.callerGeometry&&active.draws[0].instances.first==5&&active.draws[0].instances.count==3);
   assert(active.draws[1].range.start==8&&active.draws[1].instances.count==2&&active.draws[1].instances.first==6);
   assert(active.draws[2].range.start==14&&active.draws[2].instances.count==3&&active.draws[2].instances.first==5);
+  const auto shifted=tintDraw(c,0,hit,5,nullptr,3,{},true,&position);
+  assert(shifted.draws.size()==active.draws.size());
+  for(const auto& draw:shifted.draws)assert(draw.shader.pipeline==position.pipeline);
+  const auto gate=skinGateArguments(shifted,{true,15,3,0,5},true,true);
+  assert(gate&&gate->size()==4);
   assert(!tintDraw(c,0,hit,5,nullptr,2).replacement);
+  std::cout<<"Vulkan Offset overlay: PASS (live, static, per-call isolation, gate slots and authored priority)\n";
   dev.logic.erase(profile.logic.get());
   profile.logic.reset();profile.logicPasses.clear();
  }
@@ -5411,7 +5631,7 @@ int main(){
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- vertexRegexModuleTrial();
+ publicShaderProofTrial();vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();
@@ -5458,7 +5678,7 @@ int main(){
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();
- publicResourcesTrial();
+ publicUniformTrial();publicMaskTrial();publicResourcesTrial();
  publicRegionTrial();
 #endif
 }

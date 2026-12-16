@@ -50,9 +50,20 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val modEnabled = mod?.converted == true && state.selected(name)
     val steps = remember(revision) { state.experiment("keySteps") }
     val showKeyPanel = modEnabled && keys.isNotEmpty()
-    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
+    val request = state.keyRequest?.takeIf { it.game == pkg && it.model == name }
+    val sequence = request?.sequence ?: 0L
+    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name, request, sequence) {
         while (isActive) {
-            state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
+            val readAt = android.os.SystemClock.elapsedRealtime()
+            val status = withContext(Dispatchers.IO) { Control.status(Control.shared(pkg), name, sequence) }
+            state.acceptStatus(pkg, status)
+            // A paused detail page does not poll. Check the first snapshot
+            // after resuming before timing out a press made before the pause.
+            if (request != null && sequence > 0 && state.keyRequest === request &&
+                readAt - request.created >= 16_000L && status.keySequences[name] != sequence) {
+                state.notice = "未收到游戏回执，请确认游戏正在运行"
+                state.clearRequest(request)
+            }
             delay(500)
         }
     }

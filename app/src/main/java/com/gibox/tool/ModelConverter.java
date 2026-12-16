@@ -73,6 +73,8 @@ public final class ModelConverter {
         int geometryValue;
         Boolean ordinarySkinCommands;
         Map<String,Integer> pcMatrixViews=Collections.emptyMap();
+        Map<String,Integer> deviceBones=Collections.emptyMap();
+        BoneReview review;
         Map<String,Resource> peerResources;
         String mainNamespace;
         Map<String,String[]> pcSkin = Collections.emptyMap();
@@ -761,6 +763,64 @@ public final class ModelConverter {
     }
     private static Bones target(String part,List<Bones> bones,Map<String,String> map){String manual=map.get(lower(part));if(manual!=null){for(Bones b:bones)if(b.name.equalsIgnoreCase(manual))return b;throw new IllegalArgumentException("映射目标不存在："+manual);}String a=lower(part).replaceFirst("[a-z]$","");Bones best=null;int score=0;boolean tie=false;for(Bones b:bones){String n=lower(b.name).replaceFirst("_lod[0-9]+$","");int k=lower(part).endsWith(n)||a.endsWith(n)?n.length():0;if(k>score){score=k;best=b;tie=false;}else if(k>0&&k==score)tie=true;}check(!tie,"渲染器映射有歧义："+part);if(best!=null)return best;if(bones.size()==1)return bones.get(0);throw new IllegalArgumentException("请手工映射部件："+part);}
     static final class IntList {int[] data;int size;IntList(){this(1024);}IntList(int capacity){data=new int[capacity];}int size(){return size;}void add(int n){check(size<15000000,"索引数超限");if(size==data.length)data=Arrays.copyOf(data,Math.min(15000000,Math.max(size+1,size+size/2)));data[size++]=n;}}
+    /** Per import, including all members of a bundle. A lossy result stays outside the live model
+     * until confirmed. Do not hold the shared library lock while the user is deciding. */
+    public static final class BoneReview implements AutoCloseable {
+        private long links;
+        private File pending, destination;
+        private boolean replace;
+        public long ignoredLinks(){return links;}
+        public boolean needsConfirmation(){return pending!=null;}
+        File output(File installed){return pending!=null?pending:installed;}
+
+        void finish(File source,File dest,boolean allowReplace)throws Exception{
+            if(links==0){commit(source,dest,allowReplace);return;}
+            check(pending==null,"已有待确认的骨骼转换");
+            File holder=Files.createTempDirectory(dest.getParentFile().toPath(),".bone-review-").toFile();
+            File staged=new File(holder,dest.getName());
+            try{Files.move(source.toPath(),staged.toPath(),StandardCopyOption.ATOMIC_MOVE);}
+            catch(Exception ex){Files.deleteIfExists(holder.toPath());throw ex;}
+            destination=dest;pending=staged;replace=allowReplace;
+        }
+        public void accept()throws Exception{
+            check(pending!=null,"没有待确认的骨骼转换");
+            commit(pending,destination,replace);
+            close();
+        }
+        @Override public void close()throws IOException{
+            if(pending!=null){remove(pending.getParentFile());pending=null;}
+        }
+        // Only modify vertices that have both a real out-of-range influence and a usable local one.
+        // Do not normalize valid authored weights, or infer an attachment for a completely unbound vertex.
+        void repair(float[] w,int[] ids,int count,String file,int vertex){
+            validateIndexedWeights(w);
+            float total=w[0]+w[1]+w[2]+w[3],kept=0;
+            int bad=0;
+            for(int k=0;k<4;k++)if(w[k]>0){
+                if(Integer.compareUnsigned(ids[k],count)>=0)bad++;
+                else kept+=w[k];
+            }
+            if(bad==0)return;
+            check(kept>total*WEIGHT_EPSILON,"骨骼索引越界："+file+" 顶点 "+vertex+" 没有可保留的有效权重，无法忽略");
+            for(int k=0;k<4;k++){
+                if(Integer.compareUnsigned(ids[k],count)>=0){w[k]=0;ids[k]=0;}
+                else w[k]/=kept;
+            }
+            links+=bad;
+        }
+    }
+    private static int reviewLimit(Ini ini,Group group,Draw draw,File src)throws Exception{
+        if(ini.review==null||rigid(group.bones)||ini.pcMatrixViews.containsKey(draw.hash))return 0;
+        int recorded=ini.deviceBones.getOrDefault(draw.hash,0);
+        int count=group.bones.synthetic?recorded:group.bones.count;
+        if(count<=0||count>512||(ini.deviceBones.containsKey(draw.hash)&&recorded!=count))return 0;
+        return ordinarySkinCommands(ini,src)?count:0;
+    }
+    private static void finishConversion(Options o,File tmp,File dest,StringBuilder log)throws Exception{
+        if(o.review!=null&&!o.sharedIni)o.review.finish(tmp,dest,o.replace);
+        else commit(tmp,dest,o.replace);
+        log.append(o.review!=null&&o.review.needsConfirmation()?"等待确认骨骼兼容：":"完成：").append(dest).append('\n');
+    }
     static final class Vertex {byte[] pos,norm,uv,tangent,color,weights;List<byte[]> extra=new ArrayList<>();boolean unweighted;int trimmedWeights;}
     /** Packed records keep retained vertex data out of thousands of Java objects and tiny arrays. */
     static final class PackedVertices {
@@ -839,7 +899,7 @@ public final class ModelConverter {
         for(int channel=0;channel<2;channel++){float u=half(in.getShort(at+16+channel*4)),w=half(in.getShort(at+18+channel*4));byte[] uv=uv(u,w,true);if(channel==0)v.uv=uv;else v.extra.add(uv);}
         return v;
     }
-    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,boolean flipV,boolean exactWeights){
+    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,boolean flipV,boolean exactWeights,BoneReview review,int limit){
         if(position.stride==28)return packed28(p,i);
         check(position.stride>=40&&blend.stride==32&&texcoordStride(tex.stride),"顶点流 stride 不兼容");check(i>=0&&(long)(i+1)*position.stride<=p.length&&(long)(i+1)*32<=b.length&&(long)(i+1)*tex.stride<=t.length,"顶点索引越界");int po=i*position.stride,bo=i*32,to=i*tex.stride;Vertex v=new Vertex();v.pos=Arrays.copyOfRange(p,po,po+12);v.norm=Arrays.copyOfRange(p,po+12,po+24);v.tangent=Arrays.copyOfRange(p,po+24,po+40);
         int colorSize=tex.stride==8?0:4;v.color=colorSize==0?new byte[]{-1,-1,-1,-1}:Arrays.copyOfRange(t,to,to+4);
@@ -847,8 +907,9 @@ public final class ModelConverter {
         for(int k=12;k+8<=tex.stride;k+=8)v.extra.add(uv(uvData.getFloat(to+k),uvData.getFloat(to+k+4),flipV));
         v.weights=new byte[32];ByteBuffer bi=buf(b),wo=buf(v.weights);float[] w=new float[4];int[] ids=new int[4];for(int k=0;k<4;k++){w[k]=bi.getFloat(bo+4*k);ids[k]=bi.getInt(bo+16+4*k);}
         try{
-            if(exactWeights)validateIndexedWeights(w);
-            else v.trimmedWeights=cleanWeights(w,ids,boneCount);
+            if(limit>0)review.repair(w,ids,limit,blend.file.getName(),i);
+            else if(exactWeights)validateIndexedWeights(w);
+            if(!exactWeights)v.trimmedWeights=cleanWeights(w,ids,boneCount);
         }catch(IllegalArgumentException ex){float[] originalWeights=new float[4];int[] originalIndices=new int[4];for(int k=0;k<4;k++){originalWeights[k]=bi.getFloat(bo+4*k);originalIndices[k]=bi.getInt(bo+16+4*k);}
             String whole=ex.getMessage()!=null&&ex.getMessage().startsWith("骨骼索引越界")?"；"+outOfRange(b,boneCount):"";
             throw new IllegalArgumentException(ex.getMessage()+" ["+blend.file.getName()+" vertex="+i+" rawWeights="+Arrays.toString(originalWeights)+" rawIndices="+Arrays.toString(originalIndices)+"]"+whole,ex);}
@@ -1157,7 +1218,7 @@ public final class ModelConverter {
             if(combo==0)log.append(d.part).append(": Position=").append(pos.file.getName()).append(", Blend=").append(blend.file.getName()).append(", Texcoord=").append(tex.file.getName()).append('\n');
             Resource[] tx=textures(d,rs);
             boolean flipV=rigid||tx[0]!=null;
-            int[] range=packRange(g,b,d,pos,blend,tex,indices,boneLimit,flipV);
+            int[] range=packRange(g,b,d,pos,blend,tex,indices,boneLimit,flipV,ini.review,reviewLimit(ini,g,d,src));
             if(g.pcMatrixView!=null&&g.pcMatrixView>0&&g.vertices.requiredBones>g.pcMatrixView&&
                 (sourceSlot<0||g.ambiguousSkin||!ordinarySkinCommands(ini,src)))
                 throw new IllegalArgumentException("蒙皮索引超过 PC 原版矩阵视图，存在未确认的额外绑定或绘制命令");
@@ -1171,7 +1232,7 @@ public final class ModelConverter {
         }
     }
     private static int[] packRange(Group g,Build b,Draw d,Resource pos,Resource blend,Resource tex,
-                                   Resource indices,int boneLimit,boolean flipV)throws Exception {
+                                   Resource indices,int boneLimit,boolean flipV,BoneReview review,int limit)throws Exception {
         boolean rigid=rigid(g.bones);
         byte[] p=b.cache.get(pos.file),bl=rigid?null:b.cache.get(blend.file),t=b.cache.get(tex.file),ix=b.cache.get(indices.file);if(p==null){p=read(pos.file);b.cache.put(pos.file,p);}if(rigid){check(pos.stride>=40||pos.stride==28,"静态武器 Position 顶点布局尚不支持：stride="+pos.stride);bl=new byte[p.length/pos.stride*32];ByteBuffer weights=buf(bl);for(int v=0;v<bl.length;v+=32)weights.putFloat(v,1f);}else if(bl==null){bl=read(blend.file);b.cache.put(blend.file,bl);}if(t==null){t=read(tex.file);b.cache.put(tex.file,t);}if(ix==null){ix=read(indices.file);b.cache.put(indices.file,ix);}
         int stride=indexStride(indices),count=indexCount(d,ix.length,stride);
@@ -1190,7 +1251,7 @@ public final class ModelConverter {
                 int compact=remap[old]-1;
                 if(compact<0){
                     compact=g.vertices.size();check(compact<500000,"顶点数超限");remap[old]=compact+1;
-                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,flipV,b.resourceOnly));
+                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,flipV,b.resourceOnly,review,limit));
                 }
                 g.indices.add(compact);
             }
@@ -1874,7 +1935,7 @@ public final class ModelConverter {
                                          CoreDraws core,StringBuilder log)throws Exception{
         if(!b.indexedVulkan)return;
         LayerReplay replay=replayTransparency(ini,src,kept,variation,mapping,core,log);
-        if(replay!=null)packTransparency(ini,b,bones,mapping,fallback,replay,replay.frames,replay.resources,log);
+        if(replay!=null)packTransparency(ini,src,b,bones,mapping,fallback,replay,replay.frames,replay.resources,log);
     }
     private static final class LayerReplay {
         LogicLayout layout;
@@ -1931,7 +1992,7 @@ public final class ModelConverter {
         return replay;
     }
 
-    private static void packTransparency(Ini ini,Build b,List<Bones> bones,Map<String,String> mapping,String fallback,
+    private static void packTransparency(Ini ini,File src,Build b,List<Bones> bones,Map<String,String> mapping,String fallback,
                                          LayerReplay replay,List<List<Draw>> samples,Map<String,Resource> rs,StringBuilder log)throws Exception{
         LogicLayout layout=replay.layout;
         Set<String> diagnostics=new LinkedHashSet<>();
@@ -1985,6 +2046,7 @@ public final class ModelConverter {
             Build materialRegistry=new Build();materialRegistry.materials.putAll(b.materials);
             List<Object> packed=new ArrayList<>();
             boolean onlyLayers=owner.vertices.size()==0;
+            long before=ini.review==null?0:ini.review.links;
             try{
                 check(item.getValue().size()<=1024,"透明绘制范围超过部件预算");
                 for(Map.Entry<List<String>,Draw> entry:item.getValue().entrySet()){
@@ -2001,7 +2063,7 @@ public final class ModelConverter {
                     int stride=indexStride(ib),count=indexCount(layer,ib.file.length(),stride);
                     int[] range=owner.ranges.get(indexRange(layer,vertexStreams(pos,blend,tex,rigid,flip),ib,stride,count));
                     boolean ownGeometry=range==null;
-                    if(ownGeometry)range=packRange(extra,b,layer,pos,blend,tex,ib,rigid?owner.bones.count:512,flip);
+                    if(ownGeometry)range=packRange(extra,b,layer,pos,blend,tex,ib,rigid?owner.bones.count:512,flip,ini.review,reviewLimit(ini,extra,layer,src));
                     check(extra.vertices.requiredBones<=512,"透明绘制的独立蒙皮输入超出矩阵范围");
                     MaterialDef mat=packedMaterial(materialRegistry,tx,flip);
                     packed.add(Json.of("key",entry.getKey().get(1),"start",range[0],"count",range[1],"material",mat.name,
@@ -2023,7 +2085,9 @@ public final class ModelConverter {
                     ini.transparencyMaterialFields.put(layer.part,replay.fields.get(layer.part));
                     if(layer.layerFields!=null)ini.transparencyPasses.putIfAbsent(layer.part,layer);
                 }
-            }catch(IllegalArgumentException|IOException ex){log.append("TexFx ").append(owner.bones.name).append(" 透明资源未打包：").append(ex.getMessage()).append('\n');}
+            }catch(IllegalArgumentException|IOException ex){
+                if(ini.review!=null)ini.review.links=before;
+                log.append("TexFx ").append(owner.bones.name).append(" 透明资源未打包：").append(ex.getMessage()).append('\n');}
         }
         for(String message:diagnostics)log.append("TexFx 透明资源：").append(message).append('\n');
         if(rows>0)log.append("TexFx 独立透明资源：").append(rows).append(" 个索引和材质快照\n");
@@ -2324,9 +2388,11 @@ public final class ModelConverter {
     }
     private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,
                                          Options o,TextureDecoder decoder,StringBuilder log,Animation animation)throws Exception {
+        long before=o.review==null?0:o.review.links;
         try{
             return convertAnimation(ini,src,bones,mapping,dest,id,o,decoder,log,animation,o.indexedVulkan);
         }catch(IncompleteAnimationEffects ex){
+            if(o.review!=null)o.review.links=before;
             ini.transparencyMaterialFields.clear();
             ini.transparencyPasses.clear();
             ini.coreDraws=null;
@@ -2358,7 +2424,7 @@ public final class ModelConverter {
                     Build b=new Build();b.materials.putAll(registry.materials);
                     b.resourceOnly=o.resourceOnly;b.indexedVulkan=o.resourceOnly&&o.indexedVulkan;
                     collect(ini,src,bones,mapping,vars,0,b,log,o.fallback);
-                    if(liveEffects)packTransparency(ini,b,bones,mapping,o.fallback,replay,Collections.singletonList(replay.frames.get(fi)),resources(ini,src,vars),log);
+                    if(liveEffects)packTransparency(ini,src,b,bones,mapping,o.fallback,replay,Collections.singletonList(replay.frames.get(fi)),resources(ini,src,vars),log);
                     check(!b.groups.isEmpty(),"动画帧没有有效模型绘制："+frame);
                     Variation one=new Variation(ini,new ArrayList<>(),new ArrayList<>());for(Group g:b.groups.values()){
                         fixUnweighted(g);
@@ -2407,7 +2473,7 @@ public final class ModelConverter {
                 if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
                 write(tmp,"conversion.log",text(log.toString()));write(tmp,"model.json",text(Json.write(manifest)));
             }
-            commit(tmp,dest,o.replace);log.append("完成：").append(dest).append('\n');return dest;
+            finishConversion(o,tmp,dest,log);return dest;
         }finally{if(tmp.exists())remove(tmp);}
     }
     public static final class Options {
@@ -2446,6 +2512,8 @@ public final class ModelConverter {
         public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false,resourceOnly=false,allTextureInis=false,sharedIni=false;
         Map<String,String[]> pcSkin=Collections.emptyMap();
         Map<String,Integer> pcMatrixViews=Collections.emptyMap();
+        Map<String,Integer> deviceBones=Collections.emptyMap();
+        BoneReview review;
         List<Object> lodTargets=Collections.emptyList();
         Set<String> packedHashes=new TreeSet<>(),packedInputs=new TreeSet<>();
         final Set<File> bundleMeshes=new HashSet<>();
@@ -2640,7 +2708,7 @@ public final class ModelConverter {
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
         File chosen=o.ini==null?null:new File(src,checkedRelative(src,o.ini.getCanonicalFile(),o.ini.getPath()));
-        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.review=o.review;ini.deviceBones=o.deviceBones;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
@@ -2663,8 +2731,11 @@ public final class ModelConverter {
         if(o.indexedVulkan&&o.variants&&!o.gpuScene)try{projected=runtimeGeometrySections(ini,src);}
         catch(IllegalArgumentException ex){log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         if(projected!=null){
+            long before=o.review==null?0:o.review.links;
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
-            catch(IllegalArgumentException ex){ini.runtimeDraws.clear();ini.coreDraws=null;
+            catch(IllegalArgumentException ex){
+                if(o.review!=null)o.review.links=before;
+                ini.runtimeDraws.clear();ini.coreDraws=null;
                 log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         }
         return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);
@@ -2796,7 +2867,7 @@ public final class ModelConverter {
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.
             write(tmp,"model.json",text(Json.write(manifest)));
-            commit(tmp,dest,o.replace);log.append("完成：").append(dest).append('\n');return dest;
+            finishConversion(o,tmp,dest,log);return dest;
         }finally{if(tmp.exists())remove(tmp);}
     }
     /** Old entry point kept for callers that still pass the mapping and variant flag. */

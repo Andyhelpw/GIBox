@@ -7,6 +7,8 @@
 #include "model_fixture.hpp"
 #include <array>
 #include <cassert>
+#include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <iostream>
 #include <sys/mman.h>
@@ -173,10 +175,21 @@ int main(){
   assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
   assert(routed.front().seq==2&&routed.front().expires==1900000000000ULL);
   capture.publishLogicStatus({{"gpu",{{{"KeyCycle",1,false,false,0,1,3}},{},2,"applied"}}});
+  const auto wall=[](){return std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();};
+  const auto before=wall();
   control.poll(1160);
-  const auto feedback=JsonParser(text(shared+"/vulkan-status.json")).parse();
+  const auto path=shared+"/vulkan-status.json";
+  const auto original=text(path);
+  const auto feedback=JsonParser(original).parse();
+  const auto written=feedback.at("writtenAtMs").number;
+  assert(written>=before&&written<=wall());
+  assert(feedback.at("keyResults").at("gpu").at("seq").number==2);
   assert(feedback.at("keyResults").at("gpu").at("result").string=="applied");
   assert(feedback.at("keys").at("gpu").array.front().at("choices").number==3);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  control.poll(1170);
+  assert(text(path)==original); // A clock change alone must not publish every poll.
   write(file,"{");control.poll(1200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   const auto persist=logicPersistFile(shared,"gpu");
@@ -186,7 +199,9 @@ int main(){
   write(file,state(false,3));control.poll(2100);
   write(file,state(true,3));control.poll(2200);
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
-  assert(JsonParser(text(shared+"/vulkan-status.json")).parse().at("active").boolean);
+  assert(JsonParser(text(path)).parse().at("active").boolean);
+  const auto idle=JsonParser(text(path)).parse().at("writtenAtMs").number;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
   // Loading screens can suspend Runtime ticks while the Vulkan queue keeps
   // presenting. Only the independent control loop polls during this interval.
   capture.inspectResources=true;
@@ -196,12 +211,71 @@ int main(){
    control.poll(3000+i*1000);
    assert(capture.takeImageSamples().empty());
   }
+  assert(JsonParser(text(path)).parse().at("writtenAtMs").number>idle);
   const auto samples=text(shared+"/GIBox Log.txt");
   size_t windows=0;
   for(auto pos=samples.find("vulkan-image-resource uploads=1 ");pos!=std::string::npos;
       pos=samples.find("vulkan-image-resource uploads=1 ",pos+1))++windows;
   assert(windows==27&&samples.find("no_source=1")!=std::string::npos);
   capture.imageDestroyed(400);capture.inspectResources=false;
+  const auto auditRoot=shared+"/public-validation/";
+  assert(!exists(auditRoot+"latest.txt"));
+  namespace fs=std::filesystem;
+  const auto old=auditRoot+"98765432-";
+  for(int i=0;i<6;++i){
+   const auto name=old+std::to_string(i);
+   fs::create_directories(name);
+   write(name+"/events.json","{}");
+   write(name+"/native-vs-1234abcd.spv","test");
+   write(name+"/draws-157.jsonl.tmp","test");
+   if(i==5)continue;
+   const auto marker=name+"/.gibox-public-cache";
+   write(marker,i==4?"different":fs::path(name).filename().string());
+   fs::last_write_time(marker,fs::file_time_type::clock::now()-std::chrono::hours(6-i));
+  }
+  write(old+"0/sentinel.txt","keep");
+  capture.inspectShaders=true;capture.publicAudit.enabled=true;
+  control.poll(31000);
+  assert(text(old+"0/sentinel.txt")=="keep"&&!exists(old+"0/events.json"));
+  assert(!exists(old+"0/native-vs-1234abcd.spv")&&!exists(old+"0/draws-157.jsonl.tmp"));
+  assert(!exists(old+"1")&&exists(old+"2/events.json")&&exists(old+"3/events.json"));
+  assert(exists(old+"4/events.json")&&exists(old+"5/events.json"));
+  const auto session=auditRoot+text(auditRoot+"latest.txt")+"/";
+  assert(JsonParser(text(session+"session.json")).parse().at("origin").string=="vulkan");
+  vkcap::ShaderDrawSample sample{};
+  sample.entry="main";sample.fragment=std::make_shared<const std::vector<uint32_t>>(std::initializer_list<uint32_t>{0x07230203,0,0,0,0});
+  capture.hotReload=true;
+  capture.pipelineCreated(502,502,{});
+  capture.bindPipeline(601,false,502);
+  float hudValues[]={0,0,0,1};
+  capture.created(602,sizeof hudValues,0x10);
+  capture.bound(602,603,0);capture.allocatedCoherent(603);capture.mapped(603,0,sizeof hudValues,hudValues);
+  capture.descriptorLayout(604,{{0,0}},{{0,1}});
+  capture.descriptorAllocated(605,606,604);
+  capture.descriptorWrite(605,0,0,{vkcap::ResourceKind::Constant,602,4,8});
+  const uint64_t hudSet=605;const uint32_t hudOffset=4;
+  capture.bindDescriptors(601,false,502,0,&hudSet,1,&hudOffset,1);
+  vkcap::EvidenceCall ev{};ev.command=601;ev.pipeline=502;
+  assert(capture.captureEvidence(ev,false)&&ev.bindings.size()==1&&ev.bindings[0].uniform);sample.evidence=std::move(ev);
+  capture.noteEvidence(sample);
+  hudValues[2]=.5f;
+  capture.submitted(601,500);
+  hudValues[2]=.25f;
+  capture.submitted(601,500);
+  capture.unmapped(603);capture.destroyed(602);capture.freedMemory(603);
+  capture.pipelineDestroyed(502);capture.hotReload=false;
+  capture.publicAudit.once("test","submitted draw");
+  control.poll(32000);
+  const auto draw=JsonParser(text(session+"draws-0.jsonl")).parse();
+  assert(draw.at("submittedUs").number>0&&draw.at("label").string=="public-0");
+  assert(draw.at("windowCall").number==1&&draw.at("firstSubmitOrder").number>0&&
+         draw.at("executionsAtExport").number==2&&!draw.at("firstQueue").string.empty());
+  const auto& field=draw.at("bindings").array.at(0);
+  assert(field.at("wordSource").string=="coherent-submit"&&field.at("dynamicOffset").number==4);
+  assert(field.at("words").array.size()==2&&field.at("words").array.at(0).string=="3f000000");
+  assert(draw.at("file").string.find("native-")==0&&exists(session+draw.at("file").string));
+  assert(text(session+"events.json").find("submitted draw")!=std::string::npos);
+  capture.publicAudit.enabled=false;capture.inspectShaders=false;capture.beginCommands(601);
   capture.setSkinReplacement(false,true,{});
   capture.setRenderReplacement(false,{},"original");
   capture.routesReady.store(true);capture.renderMods.clear();capture.skinMods.clear();
@@ -233,6 +307,7 @@ int main(){
   f->assets={previewBody,previewFace};f->scene={body,face,wrong};auto assetCalls=f->findAllCalls;
   Runtime capture(e,pkg,root+"/privateFullCapture",mediaFull,false);auto st=[&]{return JsonParser(text(sharedFull+"/status.json")).parse();};
   capture.tick(810000);capture.tick(810500);capture.tick(811000);assert(text(file)==old&&st().at("boneRefreshState").string=="waiting-full-mesh");
+  assert(st().at("writtenAtMs").number>0);
   assert(st().at("boneRefreshDetail").string.find("Body_LOD1")!=std::string::npos&&st().at("boneRefreshDetail").string.find("详情")!=std::string::npos);
   auto log=text(sharedFull+"/GIBox Log.txt");assert(log.find("bone-library-wait")==log.rfind("bone-library-wait"));
   f->scene={body,face,wrong,previewBody,splitFace};capture.tick(812000);assert(text(file)==old); // no joining roots

@@ -101,7 +101,7 @@ std::string sharedDir(const std::string& pkg){return "/storage/emulated/0/Androi
 // Start-up lines go to the same "GIBox Log.txt" as the runtime (logger "bootstrap", XXMI line format).
 void bootLog(const std::string& pkg,const std::string& state,const std::string& detail=""){try{auto dir=sharedDir(pkg);auto level=ms::levelOf(state);if(int(level)<ms::logThresholdOf(dir))return;
  std::filesystem::create_directories(dir);ms::appendLog(dir,ms::logLine("bootstrap",level,detail.empty()?state:state+' '+detail));}catch(const std::exception&){}}
-void bootStatus(const std::string& pkg,const std::string& state,const std::string& detail){auto dir=sharedDir(pkg);try{std::filesystem::create_directories(dir);auto s="{\"state\":"+ms::quote(state)+",\"detail\":"+ms::quote(detail)+",\"characterId\":0,\"model\":\"\"}";ms::write(dir+"/status.json.tmp",s);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");}catch(const std::exception&){}bootLog(pkg,state,detail);}
+void bootStatus(const std::string& pkg,const std::string& state,const std::string& detail){auto dir=sharedDir(pkg);try{std::filesystem::create_directories(dir);auto s="{\"state\":"+ms::quote(state)+",\"detail\":"+ms::quote(detail)+",\"characterId\":0,\"model\":\"\"}";ms::write(dir+"/status.json.tmp",ms::withStatusHeartbeat(s));std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");}catch(const std::exception&){}bootLog(pkg,state,detail);}
 }
 extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLibrarySymbols(JNIEnv* env,jclass,jstring shared,jstring converted){
  try{
@@ -136,7 +136,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
     });
     tracker.allForms=mode==ms::vkcap::Mode::Full;tracker.probeOnly=mode==ms::vkcap::Mode::Off;
     tracker.inspectResources=mode>=ms::vkcap::Mode::Collect;
-    tracker.inspectShaders=mode==ms::vkcap::Mode::Full;
+    const auto& audit=c.at("experiments");
+    tracker.publicAudit.enabled=ms::jbool(audit,"publicValidation",false);
+    tracker.publicAudit.panel=tracker.publicAudit.enabled&&ms::jbool(audit,"publicValidationPanel",false);
+    tracker.inspectShaders=mode==ms::vkcap::Mode::Full||tracker.publicAudit.enabled;
     for(const auto& m:t.at("vulkanSkinCompatibility").array){if(m.type==ms::Json::String){compatibility.push_back(m.string);}}
     ms::vkcap::SkinChoices choices;
     for(const auto& model:c.at("variables").object)for(const auto& var:model.second.object)

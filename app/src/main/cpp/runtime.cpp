@@ -11,12 +11,16 @@
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
 #include <chrono>
+#include <sstream>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <elf.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <string_view>
 #include <mutex>
 #include <optional>
 #include <sys/stat.h>
@@ -194,6 +198,232 @@ std::string logicStatusJson(std::string json,const ControlState& ctl){
  json.pop_back();
  return json+",\"keys\":{"+ks+"},\"keyResults\":{"+results+"},\"liveVariables\":{"+vars+"}}";
 }
+void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vkcap::ShaderDrawSample>& samples,
+                        const std::string& chunk={}){
+ std::filesystem::create_directories(dir);
+ std::string complete;
+ for(size_t i=0;i<samples.size();i++){
+  const auto& sample=samples[i];
+  std::ostringstream report;
+  std::string formats;
+  for(auto format:sample.colorFormats){
+   if(!formats.empty()){formats+=',';}
+   formats+=std::to_string(format);
+  }
+  const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
+   if(!module)return {};
+   const auto* data=reinterpret_cast<const uint8_t*>(module->data());
+   const auto bytes=module->size()*sizeof(uint32_t);
+   const auto hash=hex8(vkcap::crc32c(0,data,bytes));
+   const auto file=((sample.evidence||!chunk.empty())?"native":std::to_string(first+i))+stage+hash+".spv";
+   const auto path=dir+"/"+file;
+   if(!std::filesystem::exists(path)){
+    if(chunk.empty()){write(path,data,bytes);}
+    else{writeAtomic(path,std::string(reinterpret_cast<const char*>(data),bytes));}
+   }
+   return {file,hash};
+  };
+  const auto [file,hash]=emit(sample.fragment,"-");
+  const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
+  const auto& draw=sample.draw;
+  report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
+        <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
+        <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
+        <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
+        <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+  if(const auto& evidence=sample.evidence){
+   const auto submitted=evidence->recording?evidence->recording->submitUs.load(std::memory_order_acquire):0;
+   if(evidence->recording){
+    report<<",\"recording\":"<<evidence->recording->id<<",\"windowCall\":"<<evidence->windowCall
+          <<",\"submittedUs\":"<<submitted;
+    if(submitted){
+     report<<",\"firstQueue\":"<<quote(hex(evidence->recording->queue))
+           <<",\"firstSubmitOrder\":"<<evidence->recording->submittedOrder
+           <<",\"executionsAtExport\":"<<evidence->recording->submittedCount.load(std::memory_order_relaxed);
+    }
+   }
+   const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
+   constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
+                                 "drawmulti","drawmultiindexed"};
+   report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
+         <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
+         <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
+         <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
+         <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
+   for(size_t j=0;j<evidence->arguments.size();++j){
+    if(j)report<<',';
+    if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
+    else{report<<evidence->arguments[j];}
+   }
+   report<<"],\"bindings\":[";
+   bool comma=false;
+   for(const auto& item:evidence->bindings){
+    if(std::exchange(comma,true))report<<',';
+    report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
+          <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
+    if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
+    report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+    if(evidence->textureProbe&&evidence->textureProbe->slot==item.slot&&item.hash==evidence->textureProbe->hash)
+     report<<",\"validationTexture\":true";
+    if(item.set)report<<",\"set\":"<<quote(hex(item.set))<<",\"setGeneration\":"<<item.setGeneration<<",\"dynamicOffset\":"<<item.dynamic;
+    if(item.width)report<<",\"width\":"<<item.width<<",\"height\":"<<item.height<<",\"format\":"<<item.format
+                       <<",\"mips\":"<<item.mips<<",\"layers\":"<<item.layers<<",\"baseMip\":"<<item.mip<<",\"baseLayer\":"<<item.layer;
+    if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
+    if(item.slot.kind==vkcap::ResourceKind::Constant){
+     const auto* snapshot=submitted?item.uniform.get():nullptr;
+     if(evidence->waterMode&&evidence->waterMode->slot==item.slot){
+      const auto offset=evidence->waterMode->byte;
+      const auto i=offset/4;
+      std::optional<uint32_t> bits;
+      if(snapshot&&std::string_view(snapshot->source)=="coherent-submit"){
+       const auto start=snapshot->id.relative/4;
+       if(i>=start&&i-start<snapshot->words.size())bits=snapshot->words[i-start];
+      }
+      else if(submitted&&i<item.words.size())bits=item.words[i];
+      report<<",\"waterModeByte\":"<<offset<<",\"waterModeBits\":"<<(bits?quote(hex8(*bits)):"null");
+     }
+     if(item.uniform)report<<",\"wordSource\":"<<quote(snapshot?snapshot->source:"unsubmitted");
+     report<<",\"words\":";
+     if(snapshot&&snapshot->words.size()*4==snapshot->id.bound.size&&std::string_view(snapshot->source)=="coherent-submit"){
+      report<<'[';
+      for(size_t j=0;j<snapshot->words.size();++j){
+       if(j)report<<',';
+       report<<quote(hex8(snapshot->words[j]));
+      }
+      report<<']';
+     }else if(item.words.empty()){report<<"null";}
+     else{
+      report<<'[';
+      for(size_t j=0;j<item.words.size();++j){
+       if(j)report<<',';
+       if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
+      }
+      report<<']';
+     }
+    }
+    report<<'}';
+   }
+   report<<']';
+  }
+  if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
+  report<<"}\n";
+  if(!chunk.empty()&&complete.size()+size_t(report.tellp())>192*1024)break;
+  complete+=report.str();
+ }
+ if(!chunk.empty()){writeAtomic(dir+"/"+chunk,complete);return;}
+ std::ofstream file(dir+"/draws.jsonl",std::ios::app);
+ file<<complete;file.flush();
+ require(bool(file),"无法写入 ShaderRegex 抓取清单");
+}
+
+// Advisory record locks work on Android shared storage even where flock
+// isn't available. If a session cannot be claimed, never prune its files.
+struct ValidationLease {
+ static constexpr const char* marker=".gibox-public-cache";
+ int fd=-1;
+ ValidationLease()=default;
+ ValidationLease(const ValidationLease&)=delete;
+ ValidationLease& operator=(const ValidationLease&)=delete;
+ ~ValidationLease(){if(fd>=0)::close(fd);}
+ bool take(const std::filesystem::path& dir,bool create){
+  const auto name=dir.filename().string();
+  fd=::open((dir/marker).c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|(create?O_CREAT|O_EXCL:0),0600);
+  struct stat st{};
+  struct flock lock{};
+  lock.l_type=F_WRLCK;lock.l_whence=SEEK_SET;
+  if(fd<0||::fstat(fd,&st)||!S_ISREG(st.st_mode)||::fcntl(fd,F_SETLK,&lock)<0)return false;
+  if(create)return ::write(fd,name.data(),name.size())==ssize_t(name.size());
+  char id[64]{};
+  return ::pread(fd,id,sizeof(id),0)==ssize_t(name.size())&&std::string_view(id,name.size())==name;
+ }
+};
+bool validationPayload(std::string_view name){
+ auto ends=[&](std::string_view suffix){return name.size()>=suffix.size()&&name.substr(name.size()-suffix.size())==suffix;};
+ if(ends(".tmp"))name.remove_suffix(4);
+ if(name=="session.json"||name=="events.json")return true;
+ if(name.substr(0,6)=="draws-"&&ends(".jsonl")&&name.size()>=13&&name.size()<=15)
+  return name.substr(6,name.size()-12).find_first_not_of("0123456789")==std::string_view::npos;
+ if(name.substr(0,7)!="native-"||!ends(".spv"))return false;
+ name.remove_prefix(7);
+ if(name.substr(0,3)=="vs-"||name.substr(0,3)=="cs-")name.remove_prefix(3);
+ return name.size()==12&&name.substr(0,8).find_first_not_of("0123456789abcdefABCDEF")==std::string_view::npos;
+}
+void pruneValidation(const std::filesystem::path& base){
+ namespace fs=std::filesystem;
+ // Locks are per process. Never open another local writer's lease.
+ const auto self=std::to_string(::getpid())+"-";
+ std::vector<std::pair<fs::file_time_type,fs::path>> old;
+ for(const auto& entry:fs::directory_iterator(base)){
+  const auto name=entry.path().filename().string();
+  const auto dash=name.find('-');
+  if(!dash||dash==std::string::npos||dash+1>=name.size()||name.size()>41||name.rfind(self,0)==0||
+     name.find_first_not_of("0123456789-")!=std::string::npos||name.rfind('-')!=dash||
+     !fs::is_directory(entry.symlink_status()))continue;
+  const auto marker=entry.path()/ValidationLease::marker;
+  if(fs::is_regular_file(fs::symlink_status(marker)))old.emplace_back(fs::last_write_time(marker),entry.path());
+ }
+ std::sort(old.rbegin(),old.rend());
+ unsigned kept=0;
+ for(const auto& dir:old){
+  ValidationLease lease;
+  if(!lease.take(dir.second,false)||kept++<2)continue;
+  for(const auto& item:fs::directory_iterator(dir.second)){
+   if(fs::is_regular_file(item.symlink_status())&&validationPayload(item.path().filename().string()))fs::remove(item.path());
+  }
+  fs::remove(dir.second/ValidationLease::marker);
+  std::error_code ec;
+  fs::remove(dir.second,ec); // Unrelated or user-added files always survive.
+ }
+}
+
+// This worker continues across loading screens. No filesystem access in Draw,
+// dispatch, QueueSubmit or Present. The user exports one bounded session.
+struct PublicAuditWriter {
+ ValidationLease lease;
+ std::string dir;
+ uint64_t at=0,epoch=0,lastEvent=0;
+ uint64_t savedWindows=0;
+ void poll(vkcap::Tracker& capture,const std::string& shared,uint64_t now){
+  if(!capture.publicAudit.enabled||now<at)return;
+  at=now+1000;
+  const auto base=shared+"/public-validation";
+  if(dir.empty()){
+   const auto name=std::to_string(::getpid())+"-"+std::to_string(clockMs());
+   const auto next=base+"/"+name;
+   std::filesystem::create_directories(next);
+   writeAtomic(next+"/session.json","{\"version\":1,\"session\":"+quote(name)+
+    ",\"clock\":\"monotonic_us\",\"origin\":\"vulkan\",\"startUs\":"+std::to_string(vkcap::PublicAudit::nowUs())+
+    ",\"subject\":\"Tracking,HealthBar,Offset\",\"submittedUsZero\":\"unconfirmed\","
+    "\"order\":\"first successful host submission per recording, not GPU completion\","
+    "\"windowCall\":\"sampled recording order, gaps can include uncaptured operations\"}");
+   writeAtomic(base+"/latest.txt",name);
+   dir=next;
+   try{if(lease.take(dir,true))pruneValidation(base);}
+   catch(const std::filesystem::filesystem_error&){capture.publicAudit.once("storage","Session cache cleanup incomplete");}
+   capture.publicAudit.event("session","Public component verification started");
+  }
+  auto samples=capture.takeShaderDraws();
+  if(!samples.empty()){
+   // Retain the first Offset/module observations even in a busy HUD window.
+   std::stable_partition(samples.begin(),samples.end(),[](const auto& sample){return !sample.evidence;});
+   const unsigned slot=vkcap::PublicAudit::windowSlot(savedWindows++);
+   writeShaderSamples(dir,0,samples,"draws-"+std::to_string(slot)+".jsonl");
+  }
+  const auto snapshot=capture.publicAudit.snapshot(lastEvent);
+  if(snapshot.serial){
+   std::string events="{\"version\":1,\"serial\":"+std::to_string(snapshot.serial)+",\"dropped\":"+
+    std::to_string(snapshot.dropped)+",\"panel\":"+quote(snapshot.display)+",\"events\":[";
+   for(const auto& row:snapshot.entries){
+    if(events.back()!='[')events+=',';
+    events+="{\"n\":"+std::to_string(row.serial)+",\"timeUs\":"+std::to_string(row.us)+
+            ",\"kind\":"+quote(row.kind)+",\"detail\":"+quote(row.detail)+"}";
+   }
+   writeAtomic(dir+"/events.json",events+"]}");
+   lastEvent=snapshot.serial;
+  }
+  capture.publicWindow(epoch++);
+ }
+};
 struct VulkanControlState {
  ControlState ctl;
  std::map<std::string,long long> keys;
@@ -231,6 +461,7 @@ struct VulkanControl::Impl {
  explicit Impl(std::string path):shared(std::move(path)){}
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
+ PublicAuditWriter evidence;
  uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
@@ -265,9 +496,14 @@ struct VulkanControl::Impl {
    const auto status=logicStatusJson("{\"active\":true}",control.ctl);
    if(status!=lastStatus||now>=statusAt){
     std::filesystem::create_directories(shared);
-    writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
+    // Android's shared storage can expose the previous inode's mtime after a
+    // rename. Publish the heartbeat in the same snapshot as the key receipts.
+    // Keep it out of the change comparison so idle polls do not rewrite it.
+    writeAtomic(shared+"/vulkan-status.json",withStatusHeartbeat(status));
+    lastStatus=status;statusAt=now+5000;
    }
    auto& capture=vkcap::tracker();
+   evidence.poll(capture,shared,now);
    if(capture.inspectResources&&now>=resourceAt){
     resourceAt=now+1000;
     std::string lines;
@@ -603,78 +839,7 @@ struct Runtime::Impl {
   shaderCaptureCount+=samples.size();
   worker.post([dir=shaderCaptureDir,first,samples=std::move(samples)]{
    try{
-    std::filesystem::create_directories(dir);
-    std::ofstream report(dir+"/draws.jsonl",std::ios::app);
-    require(bool(report),"无法打开 ShaderRegex 抓取清单");
-    for(size_t i=0;i<samples.size();i++){
-     const auto& sample=samples[i];
-     std::string formats;
-     for(auto format:sample.colorFormats){
-      if(!formats.empty()){formats+=',';}
-      formats+=std::to_string(format);
-     }
-     const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
-      if(!module)return {};
-      const auto* data=reinterpret_cast<const uint8_t*>(module->data());
-      const auto bytes=module->size()*sizeof(uint32_t);
-      const auto hash=hex8(vkcap::crc32c(0,data,bytes));
-      const auto file=(sample.evidence?"native":std::to_string(first+i))+stage+hash+".spv";
-      const auto path=dir+"/"+file;
-      if(!std::filesystem::exists(path)){write(path,data,bytes);}
-      return {file,hash};
-     };
-     const auto [file,hash]=emit(sample.fragment,"-");
-     const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
-     const auto& draw=sample.draw;
-     report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
-           <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
-           <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
-           <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
-           <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
-     if(const auto& evidence=sample.evidence){
-      const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
-      constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
-                                    "drawmulti","drawmultiindexed"};
-      report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
-            <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
-            <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
-            <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
-            <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
-      for(size_t j=0;j<evidence->arguments.size();++j){
-       if(j)report<<',';
-       if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
-       else{report<<evidence->arguments[j];}
-      }
-      report<<"],\"bindings\":[";
-      bool comma=false;
-      for(const auto& item:evidence->bindings){
-       if(std::exchange(comma,true))report<<',';
-       report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
-             <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
-       if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
-       report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
-       if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
-       if(item.slot.kind==vkcap::ResourceKind::Constant){
-        report<<",\"words\":";
-        if(item.words.empty()){report<<"null";}
-        else{
-         report<<'[';
-         for(size_t j=0;j<item.words.size();++j){
-          if(j)report<<',';
-          if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
-         }
-         report<<']';
-        }
-       }
-       report<<'}';
-      }
-      report<<']';
-     }
-     if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
-     report<<"}\n";
-    }
-    report.flush();
-    require(bool(report),"无法写入 ShaderRegex 抓取清单");
+    writeShaderSamples(dir,first,samples);
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture",dir+"，新增 "+std::to_string(samples.size())+" 个绘制样本");
    }catch(const std::exception& ex){
     vkcap::tracker().noteTextureEvent("vulkan-shader-regex-capture-error",ex.what());
@@ -819,7 +984,7 @@ struct Runtime::Impl {
   return tied;}
  void texSay0(const std::string& key,const std::string& state,const std::string& line){if(ibSaid.insert(key).second)log(state,line);}
  void ibHashTick(uint64_t now){auto& T=vkcap::tracker();if(!T.enabled)return;if(!ibSince)ibSince=now;if(now<ibAt)return;ibAt=now+1000;
-  if(T.inspectShaders){shaderCaptureTick(T);}
+  if(T.inspectShaders&&!T.publicAudit.enabled){shaderCaptureTick(T);}
   if(T.probing())drawProbeTick(T,now);
   if(T.probeOnly.load(std::memory_order_relaxed))return;
   auto fresh=T.take();const bool full=ctl.tex.hash==vkcap::Mode::Full;
@@ -1497,7 +1662,7 @@ struct Runtime::Impl {
   if(full==lastStatus&&tickAt<statusHeartbeatAt)return;
   lastStatus=full;statusHeartbeatAt=tickAt+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
-  auto dir=shared;worker.post([dir,full]{write(dir+"/status.json.tmp",full);std::filesystem::rename(dir+"/status.json.tmp",dir+"/status.json");});}
+  auto dir=shared;worker.post([dir,snapshot=withStatusHeartbeat(full)]{writeAtomic(dir+"/status.json",snapshot);});}
 
  // ---------------------------------------------------------------- tick
  bool boneRefreshPending()const{return ctl.refreshBones&&(boneRefreshDone!=ctl.refreshBones||boneRefreshDoneId!=ctl.refreshBonesCharacter);}

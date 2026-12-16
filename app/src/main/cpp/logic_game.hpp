@@ -163,7 +163,8 @@ public:
    fallback.unsupported=std::move(result.unsupportedCommands);
    return fallback;
   }
-  auto effectSlot=[&](const std::string& slot){return d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70");};
+  auto effectSlot=[&](const std::string& slot){return (d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))||
+    (d.offsetRegex&&(slot=="vs-cb12"||slot=="vs-cb13"));};
   auto computeSlot=[](const std::string& slot){return migoto::startsWith(slot,"cs-");};
   auto sameBindings=[&](const Bindings& compared,const std::vector<std::string>& ignored=std::vector<std::string>{},bool ignoreGeometry=false){
    auto same=[&](const Bindings& a,const Bindings& b){
@@ -271,7 +272,7 @@ public:
    if(i<result.preDraws){plan.pre++;}
    plan.total++;
    if(!plan.shaderCalls.empty()){plan.shaderStacks.push_back(draw.shaderStack);}
-   if(d.shaderRegex){plan.effects.push_back(draw.shaderRegex);}
+   if(d.shaderRegex||d.offsetRegex){plan.effects.push_back(draw.shaderRegex);}
   }
   if(!precedingDraws.empty()){
    precedingDraws.back()=plan.total;
