@@ -207,6 +207,8 @@ internal fun AboutScreen(state: AppState) {
         }
         Group {
             ActionRow("查看源代码", click = state::viewSource)
+            Divider()
+            ActionRow("加入 Telegram 频道", click = state::joinTelegramChannel)
         }
     }
 }

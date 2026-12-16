@@ -599,6 +599,11 @@ class AppState private constructor(private val context: Context) {
         try { host.get()?.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Yuanqi314/GIBox"))) }
         catch (e: Throwable) { fail("打开源代码", e, null) }
     }
+    fun joinTelegramChannel() {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=gibox_channel"))
+        try { host.get()?.startActivity(Intent.createChooser(intent, null)) }
+        catch (e: Exception) { fail("打开 Telegram 频道", e, null) }
+    }
     fun chooseGame(pkg: String) {
         if (pkg !in games || pkg == game) return
         writePrivate("game.txt", pkg)
@@ -865,13 +870,6 @@ class AppState private constructor(private val context: Context) {
         val source = mod.source ?: return
         val tags = (mod.targets.display() + mod.targets.candidates).map { it.id }.distinct()
         open(Screen.Pick(mod.name, mod.sourceName, null, source, tags.firstOrNull() ?: mod.id, tags))
-    }
-
-    fun identifyAgain(mod: Importer.Mod) {
-        val source = mod.source ?: return
-        work("重新识别", "正在检查资源规则…", { _ ->
-            ModTargets.refresh(source, Control.shared(game))
-        }) { refresh() }
     }
 
     fun clearManualCategory(mod: Importer.Mod) {
