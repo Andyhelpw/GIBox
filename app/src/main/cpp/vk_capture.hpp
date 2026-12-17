@@ -153,6 +153,15 @@ struct Draw {
  uint32_t first=0,relativeFirst=0,count=0,instances=0,firstInstance=0;
  int32_t baseVertex=0;uint32_t indexBits=0,hash=0;
 };
+// Diagnostic evidence for the original indexed call, independent of replacement rules.
+// Ranges are only candidate filters. They never identify a character or drive replacement.
+using LodRange=std::tuple<uint32_t,uint32_t,uint32_t>; // total indices, relative first, count
+struct LodDraw {
+ Draw draw;
+ uint64_t generation;
+ uint32_t total,raw;
+ std::optional<uint32_t> ruleHash;
+};
 struct DrawStats {uint32_t hash=0;uint64_t uploads=0;size_t draws=0;};
 struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
@@ -710,6 +719,30 @@ private:
  std::unordered_set<uint64_t> coherentAllocations;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
+ bool lodWatching=false;
+ std::set<LodRange> lodRanges;
+ std::unordered_map<uintptr_t,std::vector<LodDraw>> lodRecorded;
+ std::vector<LodDraw> lodSubmitted;
+ static void addLodDraw(std::vector<LodDraw>& rows,const LodDraw& sample){
+  if(rows.size()>=128)return;
+  const auto& d=sample.draw;
+  for(const auto& prior:rows){
+   const auto& p=prior.draw;
+   if(p.upload==d.upload&&p.bindOffset==d.bindOffset&&p.indexBits==d.indexBits&&p.first==d.first&&
+      p.count==d.count&&p.baseVertex==d.baseVertex&&p.instances==d.instances&&p.firstInstance==d.firstInstance)return;
+  }
+  rows.push_back(sample);
+ }
+ void submitLodDraws(uintptr_t command){
+  auto it=lodRecorded.find(command);if(it==lodRecorded.end()||pendingOverflow.count(command))return;
+  for(const auto& sample:it->second){
+   auto b=buffers.find(sample.draw.buffer);
+   if(b==buffers.end()||b->second.generation!=sample.generation||!b->second.bound)continue;
+   for(const auto& u:b->second.matches)if(u.seq==sample.draw.upload&&u.observable&&u.dataHash==sample.raw){
+    addLodDraw(lodSubmitted,sample);break;
+   }
+  }
+ }
  std::vector<ResourceSample> resourceSamples;
  std::array<uint64_t,2> resourcePasses{};
  std::array<std::set<std::tuple<bool,ResourceSlot,uint32_t>>,size_t(ResourceKind::Total)> sampled;
@@ -2516,7 +2549,18 @@ public:
   }
   return false;
  }
+ // Swap the observation window atomically with its filters. A command recorded
+ // for an earlier character must not inherit the next character's mesh labels.
+ std::vector<LodDraw> lodWindow(bool reset,bool enabled=false,std::set<LodRange> ranges={}){
+  std::lock_guard<std::mutex> lock(m);
+  if(reset){
+   lodWatching=enabled&&inspectResources&&allForms;
+   lodRanges=std::move(ranges);lodRecorded.clear();
+  }
+  std::vector<LodDraw> result;result.swap(lodSubmitted);return result;
+ }
  void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
+  if(lodWatching)lodRecorded.erase(command);
   if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
   drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
@@ -2532,6 +2576,12 @@ public:
    if(auto at=commands.find(primary);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
   }
   if(primary==secondary)return;
+  if(lodWatching&&lodRecorded.size()<512){
+   if(auto found=lodRecorded.find(secondary);found!=lodRecorded.end()){
+    const auto& rows=found->second;auto& dst=lodRecorded[primary];
+    for(const auto& row:rows)addLodDraw(dst,row);
+   }
+  }
   if(auto cmd=commands.find(primary);cmd!=commands.end()){cmd->second.compute={};}
   if(const auto opaque=opaqueSkinWrites.find(secondary);opaque!=opaqueSkinWrites.end()){
    opaqueSkinWrites[primary]=pendingWriteCount(primary)+opaque->second;
@@ -2582,6 +2632,7 @@ public:
   if(journal.checks.size()<maxResourceWrites)journal.checks.emplace_back(journal.ordered.size(),std::move(check));
  }
  void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
+  if(lodWatching&&queue)submitLodDraws(command);
   if(publicAudit.enabled){
    const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
@@ -2939,6 +2990,7 @@ public:
   }
   for(const auto& upload:buffer->second.matches){
    if(begin<upload.offset||begin+bytes>upload.offset+upload.bytes||(begin-upload.offset)%state.width)continue;
+   std::optional<uint32_t> lodRule;
    for(size_t i=0;i<upload.count;i++){
     if(!(upload.hashes[i].widths&(state.width==2?1:2)))continue;
     const auto hash=upload.hashes[i].value;auto probe=probes.find(hash);if(probe==probes.end())continue;
@@ -2949,7 +3001,7 @@ public:
      const auto relative=uint32_t((begin-upload.offset)/state.width);
      const auto rules=iniSkinRules.find(hash);
      if(rules!=iniSkinRules.end()){
-      iniChecked=true;
+      iniChecked=true;if(lodWatching)lodRule=hash;
       for(const auto& rule:rules->second){
        if(baseVertex||count%3||upload.bytes%state.width)continue;
        if(rule.first>=0?relative!=rule.first:(relative||uint64_t(count)*state.width!=upload.bytes))continue;
@@ -2969,6 +3021,13 @@ public:
     }
     if(draws.size()==maxDrawsPerHash||std::any_of(draws.begin(),draws.end(),[&](const Draw& d){return d.upload==upload.seq&&d.bindOffset==state.offset&&d.indexBits==8*state.width&&d.first==first&&d.count==count&&d.instances==instances&&d.baseVertex==baseVertex&&d.firstInstance==firstInstance;}))continue;
     draws.push_back({upload.seq,state.buffer,upload.offset,state.offset,first,uint32_t((begin-upload.offset)/state.width),count,instances,firstInstance,baseVertex,8*state.width,hash});
+   }
+   if(lodWatching&&upload.observable&&upload.bytes%state.width==0&&lodRecorded.size()<512){
+    const uint32_t relative=uint32_t((begin-upload.offset)/state.width),total=uint32_t(upload.bytes/state.width);
+    if(iniChecked||lodRanges.count({total,relative,count})){
+     addLodDraw(lodRecorded[command],{{upload.seq,state.buffer,upload.offset,state.offset,first,relative,count,instances,
+        firstInstance,baseVertex,8*state.width,0},state.generation,total,upload.dataHash,lodRule});
+    }
    }
    break;
   }

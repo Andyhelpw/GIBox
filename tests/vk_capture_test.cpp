@@ -91,6 +91,26 @@ int main(){
  assert(crc32c(crc32c(0,"1234",4),"56789",5)==0xE3069283u);
  // HackerDevice::CreateBuffer: data hash, then the 24-byte desc appended (DEFAULT + IB, DEFAULT + IB|SRV|UAV, IMMUTABLE + IB).
  uint16_t idx[6]={0,1,2,2,1,3};auto hs=ibHashes(reinterpret_cast<const uint8_t*>(idx),sizeof idx);
+ {Tracker trace;trace.hotReload=true;trace.inspectResources=true;trace.allForms=true;
+  trace.created(19,sizeof idx,0x40);trace.bound(19,19,0);trace.mapped(19,0,sizeof idx,idx);
+  auto draw=[&](uintptr_t cb){trace.indexBound(19,0,cb,0);trace.drawIndexed(cb,3,1,3,0,0);};
+  draw(1);trace.submitted(1,5);assert(trace.lodWindow(true,true,{{6,3,3}}).empty());
+  draw(2);draw(2);trace.drawIndexed(2,3,1,0,0,0);
+  assert(trace.lodWindow(false).empty()); // recording alone is not a submitted sample
+  trace.executeCommands(3,2);trace.submitted(3,5);
+  auto rows=trace.lodWindow(false);assert(rows.size()==1&&!rows.front().ruleHash);
+  const auto& row=rows.front();assert(row.raw==hs[0].value&&row.total==6&&row.draw.relativeFirst==3&&row.draw.indexBits==16);
+  trace.submitted(3,5);assert(trace.lodWindow(false).size()==1);
+  trace.beginCommands(3);trace.submitted(3,5);assert(trace.lodWindow(false).empty());
+  trace.lodWindow(true,true,{{6,0,3}});trace.submitted(2,5);assert(trace.lodWindow(false).empty());
+  trace.allSkins=true;trace.iniSkinRules[hs[2].value]={{0,1,3,3}};trace.setDrawHashes({hs[2].value});
+  trace.indexBound(19,0,4,0);SkinHit hit;trace.drawIndexed(4,3,1,3,0,0,&hit);trace.submitted(4,5);
+  rows=trace.lodWindow(false);assert(rows.size()==1&&rows.front().ruleHash==hs[2].value);
+  trace.destroyed(19);trace.created(19,sizeof idx,0x40);trace.bound(19,19,0);
+  trace.submitted(4,5);assert(trace.lodWindow(false).empty());
+  trace.allForms=false;trace.lodWindow(true,true,{{6,3,3}});draw(5);trace.submitted(5,5);
+  assert(trace.lodWindow(false).empty());
+ }
  {Tracker early;early.allSkins=true;early.allForms=false;early.probeOnly=true;early.routesReady=false;
   early.created(19,sizeof idx,0x40);early.bound(19,19,0);early.mapped(19,0,sizeof idx,idx);early.indexBound(19,0,1,0);
   SkinHit before,after;

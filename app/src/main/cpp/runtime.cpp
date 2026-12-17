@@ -1592,7 +1592,7 @@ struct Runtime::Impl {
   catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return out;}
  int lodHeldLevel(Ptr loader){if(!(e.call<uint32_t>(abi::lodSelfPaused,loader,Ptr(0))&1))return -1;
   // The native component stores the requested level separately from the level currently displayed.
-  unsigned held=e.resolver?e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff:load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
+  unsigned held=load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
   return held<=7?int(held):-2;}
  void lodUnpin(Ptr l,const char* why){auto it=lodPins.find(l);if(it==lodPins.end())return;
   try{if(alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
@@ -1601,6 +1601,95 @@ struct Runtime::Impl {
   catch(const std::exception& ex){log("lod-pin-error",it->second.where+"：恢复失败："+ex.what());}
   e.call<void>(abi::unpin,it->second.handle);lodPins.erase(it);}
  void lodUnpinAll(const char* why){std::vector<Ptr> all;for(auto& kv:lodPins)all.push_back(kv.first);for(Ptr l:all)lodUnpin(l,why);lodSearched.clear();lodNoneSaid.clear();}
+ // Full diagnosis only. Sample the controlled renderers even while the pin
+ // lookup is on cooldown. Never use the diagnostic range matches for replacement.
+ struct LodTrace {
+  std::string context;
+  std::map<vkcap::LodRange,std::string> candidates;
+  std::map<Ptr,std::pair<int,unsigned>> levels;
+  std::vector<std::string> meshes;
+  std::set<std::string> draws;
+  uint64_t heartbeat=0;
+ } lodTrace;
+ void stopLodTrace(){
+  if(lodTrace.context.empty())return;
+  vkcap::tracker().lodWindow(true,false);lodTrace={};
+ }
+ void lodTraceTick(uint64_t now,const std::set<Ptr>& renderers){
+  LodTrace next;
+  next.context="worldId="+std::to_string(ch.config)+" runtime="+std::to_string(ch.runtime);
+  std::set<vkcap::LodRange> ranges;
+  const bool readable=lodApiReady();
+  for(auto r:renderers){
+   try{
+    const auto renderer=rendererName(r);
+    std::string line="renderer="+renderer+" native="+hex(load<Ptr>(r+0x10));
+    if(readable)for(const auto& entry:lodLoadersOf(r)){
+     const auto loader=entry.first,native=load<Ptr>(loader+0x10);
+     line+=" loader="+hex(native);
+     if(!next.levels.count(native)){
+      const int requested=lodHeldLevel(loader);
+      const unsigned current=e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff;
+      next.levels[native]={requested,current};
+     }
+    }
+    const auto mesh=meshGet(r);
+    if(!alive(mesh)){next.meshes.push_back(line+" mesh=unavailable");continue;}
+    const auto meshName=name(mesh);
+    texdiag::MeshLayout layout;texDiagMesh(mesh,layout);
+    line+=" mesh="+meshName+" meshNative="+hex(load<Ptr>(mesh+0x10))+" vertices="+layout.vertexCount;
+    if(layout.status!="read"){next.meshes.push_back(line+" ranges=unknown "+layout.status);continue;}
+    uint64_t total=0,indices=0;std::string parts;
+    for(const auto& sub:layout.subs){
+     indices+=sub.count;
+     total=std::max(total,uint64_t(sub.start)+sub.count);
+     if(!parts.empty())parts+=",";
+     parts+=std::to_string(sub.start)+"+"+std::to_string(sub.count);
+    }
+    next.meshes.push_back(line+" indices="+std::to_string(indices)+" indexEnd="+std::to_string(total)+" ranges=["+parts+"]");
+    if(total>UINT32_MAX)continue;
+    for(const auto& sub:layout.subs)if(sub.count){
+     const vkcap::LodRange range{uint32_t(total),sub.start,sub.count};
+     ranges.insert(range);
+     auto& label=next.candidates[range];if(!label.empty())label+=",";
+     label+=renderer+"/"+meshName;
+    }
+   }catch(const std::exception& ex){next.meshes.push_back("renderer="+hex(r)+" unavailable="+ex.what());}
+  }
+  auto& prior=lodTrace;
+  const bool changed=prior.context!=next.context||prior.meshes!=next.meshes;
+  const bool refresh=changed||prior.levels!=next.levels||now>=prior.heartbeat;
+  auto samples=vkcap::tracker().lodWindow(changed,true,std::move(ranges));
+  // Drain using the OLD labels: the avatar can change between recording and this tick.
+  for(const auto& sample:samples){
+   const auto& d=sample.draw;
+   const auto at=prior.candidates.find({sample.total,d.relativeFirst,d.count});
+   vkcap::D3D11BufferDesc desc;desc.byteWidth=sample.total*(d.indexBits/8);desc.bindFlags=0x8a;
+   const auto ib=vkcap::crc32c(sample.raw,&desc,sizeof desc);
+   auto row="IB="+hex8(ib)+" raw="+hex8(sample.raw)+" rule="+(sample.ruleHash?hex8(*sample.ruleHash):"-")+
+    " upload="+std::to_string(d.upload)+" buffer="+hex(d.buffer)+" generation="+std::to_string(sample.generation)+
+    " indexBits="+std::to_string(d.indexBits)+" total="+std::to_string(sample.total)+" uploadOffset="+std::to_string(d.uploadOffset)+
+    " bindOffset="+std::to_string(d.bindOffset)+
+    " firstIndex="+std::to_string(d.first)+" relativeFirst="+std::to_string(d.relativeFirst)+" indexCount="+std::to_string(d.count)+
+    " baseVertex="+std::to_string(d.baseVertex)+" instances="+std::to_string(d.instances)+" firstInstance="+std::to_string(d.firstInstance)+
+    " rangeCandidate="+(at==prior.candidates.end()?"-":at->second);
+   if(prior.draws.size()<128&&prior.draws.insert(row).second)log("lod-draw",prior.context+" submitted "+row);
+  }
+  if(!refresh)return;
+  if(!prior.context.empty()&&prior.draws.empty())log("lod-draw",prior.context+" no submitted range or INI sample");
+  next.heartbeat=now+10000;
+  if(next.levels.empty()){
+   log("lod-requested",next.context+" loader=unavailable");log("lod-current",next.context+" loader=unavailable");
+  }
+  for(const auto& [loader,levels]:next.levels){
+   const auto tag=next.context+" loader="+hex(loader);
+   log("lod-requested",tag+" level="+(levels.first==-1?"auto":levels.first<0?"unknown":std::to_string(levels.first)));
+   log("lod-current",tag+" level="+(levels.second<=7?std::to_string(levels.second):"unknown("+std::to_string(levels.second)+")"));
+  }
+  if(next.meshes.empty())log("lod-mesh",next.context+" renderers=unavailable");
+  for(const auto& line:next.meshes)log("lod-mesh",next.context+" "+line);
+  prior=std::move(next);
+ }
  void lodPinTick(uint64_t now){
   if(now<lodPinAt){return;}
   lodPinAt=now+1000;
@@ -1620,7 +1709,12 @@ struct Runtime::Impl {
     }
    }
   }
-  if(mine)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  const bool trace=ch.entity&&ctl.tex.hash==vkcap::Mode::Full&&capture.enabled&&capture.inspectResources&&capture.allForms;
+  if(mine||trace)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  if(trace){
+   try{lodTraceTick(now,renderers);}catch(const std::exception& ex){stopLodTrace();log("lod-trace-error",ex.what());}
+  }else stopLodTrace();
+  if(!mine)renderers.clear();
   std::vector<Ptr> drop;
   for(auto& [loader,pin]:lodPins){
    for(auto it=pin.renderers.begin();it!=pin.renderers.end();){if(!renderers.count(it->first)||load<Ptr>(it->first+0x10)!=it->second)it=pin.renderers.erase(it);else ++it;}
@@ -1636,7 +1730,7 @@ struct Runtime::Impl {
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
     for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
      const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已固定在完整模型（LOD0），不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
+     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已请求 LOD0，当前显示 "+(before<=7?"LOD"+std::to_string(before):std::string("未知"))+"，不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
      LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
      p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
      try{e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
@@ -1735,7 +1829,7 @@ struct Runtime::Impl {
     try{if(!exportBones(now,true)){libraryRetry[ch.config]=now+500;auto& last=libraryWait[ch.config];if(last.first!=exportWait||now>=last.second+30000){last={exportWait,now};log("bone-library-wait",std::to_string(ch.config)+(exportWait.empty()?"":"："+exportWait));}}}
     catch(const std::exception& ex){libraryRetry[ch.config]=now+500;auto& last=libraryError[ch.config];if(last!=ex.what()){last=ex.what();log("bone-library-error",std::to_string(ch.config)+"："+ex.what()+"；自动重试");}}}
    if(ctl.enabled||bonePolicy||boneRefreshPending())previewTick(now);
-   if(!ctl.enabled){if(!lodPins.empty())lodUnpinAll("模型替换已关闭");status("disabled","",{},{});inTick=false;return;}
+   if(!ctl.enabled){stopLodTrace();if(!lodPins.empty())lodUnpinAll("模型替换已关闭");status("disabled","",{},{});inTick=false;return;}
    tickPhase="LOD 固定";lodPinTick(now);
    std::vector<std::string> active;
    const auto waiting=vulkanModelStatus(active,now);
@@ -1756,6 +1850,7 @@ void Runtime::tick(uint64_t now){p->tick(now);}
 void Runtime::shutdown(){
  if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
  p->synthesis.setEnabled(false);
+ p->stopLodTrace();
  try{p->lodUnpinAll("运行时关闭");}catch(const std::exception&){}
  p->sceneClear(p->sceneListRoots);p->sceneList.clear();
 }

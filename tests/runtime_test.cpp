@@ -133,7 +133,7 @@ int childCount(Ptr t,Ptr){childCounts++;return int(transformChildren[t].size());
 Ptr childAt(Ptr t,int i,Ptr){return transformChildren.at(t).at(size_t(i));}
 Ptr byName(Ptr go,Ptr name,Ptr){assert(f->obj.at(go).kind=="gameobject");auto label=f->strings.at(name);if(label=="Transform")return f->transformByGo[go];if(label=="MeshFilter")return f->filterByGo[go];if(label=="MeshRenderer"||label=="SkinnedMeshRenderer")return f->rendererByGo[go];assert(label=="MiHoYoLodLoader");lodLookups++;auto it=lodOnGo.find(go);return it==lodOnGo.end()?0:it->second;}
 uint32_t gameObjectActive(Ptr go,Ptr){assert(f->obj.at(go).kind=="gameobject");return f->inactiveGos.count(go)?0:1;}
-uint32_t lodSelf(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");return lodHeld[l]!=0xff;}
+uint32_t lodSelf(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");store<uint8_t>(f->obj.at(l).native+0x93,uint8_t(lodHeld[l]));return lodHeld[l]!=0xff;}
 void lodPauseAt(Ptr l,int32_t level,Ptr){assert(f->obj.at(l).kind=="lodloader"&&level>=0&&level<=7);lodHeld[l]=unsigned(level);lodNow[l]=unsigned(level);}
 void lodResumeFn(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");lodHeld[l]=0xff;}
 uint32_t lodLevelNow(Ptr l,Ptr){return lodNow[l];}
@@ -518,5 +518,34 @@ int main(){
   lodOnGo.erase(goOf(renderer,0));
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();}
  std::filesystem::remove_all(root);
+ { // Explicitly held at zero while Unity still reports LOD1 and a lower-resolution mesh.
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.inspectResources=true;
+  capture.allForms=true;capture.hotReload=true;capture.allSkins=true;capture.skinMods={"Trace"};
+  const auto dir=root+"/lod-diagnostics",sharedGpu=dir+"/"+pkg+"/GIBox";
+  writeModel(sharedGpu+"/models/Trace",Spec().withTarget(fixture::target("Body")));
+  ms::write(sharedGpu+"/control.json",R"J({"enabled":true,"selected":["Trace"],"textureMods":{"hashMode":"full"}})J");
+  Ptr low=f->mesh("Body_LOD1"),renderer=f->renderer(low);f->world(renderer);f->scene={renderer};
+  Ptr loader=f->object("lodloader","MiHoYoLodLoader");lodHeld[loader]=0;lodNow[loader]=1;
+  lodOnGo[goOf(renderer,0)]=loader;
+  Runtime gpu(e,pkg,root+"/lod-private",dir,false);
+  uint64_t now=30000000;for(unsigned i=0;i<20;i++,now+=100)gpu.tick(now);
+  uint16_t ib[]={0,1,2};capture.created(700,sizeof ib,0x40);capture.bound(700,701,0);capture.mapped(701,0,sizeof ib,ib);
+  capture.indexBound(700,0,702,0);capture.drawIndexed(702,3,1,0,0,0);capture.submitted(702,703);
+  gpu.tick(now+1000);gpu.tick(now+1100);
+  const auto file=sharedGpu+"/GIBox Log.txt";auto trace=text(file);
+  auto requested=trace.find("lod-requested "),current=trace.find("lod-current ");
+  assert(requested!=std::string::npos&&current!=std::string::npos);
+  assert(trace.find("level=0",requested)<trace.find('\n',requested)&&trace.find("level=1",current)<trace.find('\n',current));
+  assert(trace.find("mesh=Body_LOD1 ")!=std::string::npos&&trace.find("rangeCandidate=Body/Body_LOD1")!=std::string::npos);
+  assert(trace.find(" indices=3 indexEnd=3 ranges=[0+3]")!=std::string::npos);
+  assert(trace.find("lod-draw ")!=std::string::npos&&trace.find(" indexCount=3 ")!=std::string::npos);
+  assert(lodHeld[loader]==0&&lodNow[loader]==1&&meshOf(renderer)==low);
+  lodNow[loader]=0;f->obj[renderer].mesh=f->mesh("Body");
+  gpu.tick(now+2100);gpu.tick(now+2200);
+  trace=text(file);assert(trace.find("mesh=Body ")!=std::string::npos&&trace.find("lod-current ",current+1)!=std::string::npos);
+  gpu.shutdown();capture.submitted(702,703);assert(capture.lodWindow(false).empty());
+  capture.destroyed(700);capture.unmapped(701);capture.inspectResources=false;capture.hotReload=false;
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();lodOnGo.erase(goOf(renderer,0));
+ }
  std::cout<<"Native runtime: PASS (read-only capture, bone export and refresh, entity calibration, Vulkan-only selection, LOD lifecycle)\n";
 }
