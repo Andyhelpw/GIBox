@@ -373,15 +373,40 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
    list.push_back({field,d.first,field});
   }
   require(d.second.object.size()==list.size(),"logic：未知字段："+d.first);}
- auto partsOf=[&](const Json& d,const std::string& what){require(d.type==Json::Object&&d.object.size()==l.parts.size(),"logic：部件列表无效："+what);std::map<std::string,std::string> sig;
-  for(auto& kv:d.object){require(l.parts.count(kv.first)&&kv.second.type==Json::String&&!kv.second.string.empty()&&kv.second.string.size()<=65536,"logic：部件 "+kv.first+" 无效："+what);sig[kv.first]=kv.second.string;}
-  return sig;};
+ // Expand shared draw fragments once when loading a large outfit package.
+ // Bound both individual signatures and their total expansion before appending.
+ const auto& blocks=j.at("drawBlocks");
+ if(blocks.type!=Json::Null){
+  require(!animation.present()&&blocks.type==Json::Array&&!blocks.array.empty(),"logic：绘制片段表无效");
+  for(const auto& block:blocks.array)require(block.type==Json::String&&!block.string.empty()&&block.string.size()<=65536,"logic：绘制片段无效");
+ }
+ size_t remaining=32u<<20;
+ auto partsOf=[&](const Json& d,const std::string& what){
+  require(d.type==Json::Object&&d.object.size()==l.parts.size(),"logic：部件列表无效："+what);
+  std::map<std::string,std::string> sig;
+  for(const auto& [part,value]:d.object){
+   require(l.parts.count(part),"logic：未知部件："+part);
+   auto& text=sig[part];
+   if(blocks.type==Json::Null){
+    require(value.type==Json::String&&!value.string.empty()&&value.string.size()<=65536,"logic：部件 "+part+" 无效："+what);
+    text=value.string;
+   }else{
+    require(value.type==Json::Array&&!value.array.empty(),"logic：缺少绘制片段引用");
+    for(const auto& ref:value.array){
+     const auto& block=blocks.array[jnum(ref,0,blocks.array.size()-1,"logic 绘制片段索引")].string;
+     require(block.size()<=65536-text.size()&&block.size()<=remaining,"logic：实时绘制记录展开超限");
+     remaining-=block.size();text+=block;
+    }
+   }
+  }
+  return sig;
+ };
  if(animation.present()){require(j.at("variants").type==Json::Null,"logic：动画模型应使用 frames 而非 variants");
   const auto& frames=jarr(j,"frames",animation.frames.size(),animation.frames.size());
   for(size_t i=0;i<frames.size();i++){require(jint(jfield(frames[i],"value"),"logic 帧值")==animation.frames[i].value,"logic：帧值与动画不符");l.choices.push_back(partsOf(jfield(frames[i],"draws"),"frame "+std::to_string(i)));}}
  else{
   require(!variants.vars.empty()||jbool(j,"static",false),"logic：仅用于动画或款式模型");
-  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:256)){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
+  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:model::maxAllow*variants.vars.size())){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
    for(auto& var:variants.vars){const auto& n=a.at(var.first);int value=jint(n,"logic："+var.first);require(std::find(var.second.begin(),var.second.end(),value)!=var.second.end(),"logic："+var.first+" = "+std::to_string(value)+" 不是已转换的取值");x[var.first]=value;}
    l.assignments.push_back(x);l.choices.push_back(partsOf(jfield(v,"draws"),"outfit "+std::to_string(l.choices.size())));}}
  l.driven=jbool(j,"driven",false);require(!l.driven||(!animation.present()&&!variants.vars.empty()),"logic：driven 仅用于款式模型");

@@ -127,6 +127,11 @@ public:
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
+   // Keep equal choices in authored order. Vulkan uses its own per-pass index.
+   if(spec.choices.size()>256){
+    for(size_t i=0;i<spec.choices.size();++i)choiceOrder.push_back(i);
+    std::stable_sort(choiceOrder.begin(),choiceOrder.end(),[&](size_t a,size_t b){return spec.choices[a]<spec.choices[b];});
+   }
    for(auto& p:spec.passes){migoto::Session::Pass x;x.name=p.name;for(auto& b:p.bindings)x.draw.bindings[b.first]=migoto::Ref::game(b.second);x.draw.checks=p.checks;x.draw.call=p.call;passes.push_back(std::move(x));}
    draws();
   }}
@@ -437,6 +442,7 @@ public:
 private:
  const LogicSpec& spec;std::shared_ptr<migoto::Engine> state;migoto::Engine& engine;std::vector<migoto::Session::Pass> passes;
  std::map<std::string,Bindings> liveBindings;
+ std::vector<size_t> choiceOrder;
  std::map<std::string,migoto::DrawResult> current;int matched=-1;bool clock=false;uint32_t last=0;std::set<std::string> restored;
  static bool emptyIndexed(const migoto::IssuedDraw& d){
   if(d.kind!="drawindexed"&&d.kind!="drawindexedinstanced")return false;
@@ -480,7 +486,10 @@ private:
   std::map<std::string,std::string> now;for(auto& d:spec.parts)now[d.first]=signature(d.first);
   auto fits=[&](size_t f){for(auto& d:spec.choices[f])if(now[d.first]!=d.second)return false;return true;};
   if(matched>=0&&fits(size_t(matched)))return;
-  for(size_t f=0;f<spec.choices.size();f++)if(fits(f)){matched=int(f);return;}
+  if(!choiceOrder.empty()){
+   auto at=std::lower_bound(choiceOrder.begin(),choiceOrder.end(),now,[&](size_t i,const auto& value){return spec.choices[i]<value;});
+   if(at!=choiceOrder.end()&&fits(*at)){matched=int(*at);return;}
+  }else for(size_t f=0;f<spec.choices.size();f++)if(fits(f)){matched=int(f);return;}
   // No frame has this selection: name the closest frame (most parts equal) and each part that differs.
   stats.misses++;
   if(!describeMiss)return;

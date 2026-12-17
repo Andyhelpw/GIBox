@@ -15,6 +15,39 @@ public final class CompatibilityTest {
     private static int pixel(File out,Map<String,Object> material,String role)throws Exception{
         return Fixtures.view(out,Json.obj(material.get(role),role).get("data")).getInt(0);
     }
+    private static void largeOutfits(File base)throws Exception{
+        StringBuilder globals=new StringBuilder(),keys=new StringBuilder(),draws=new StringBuilder();
+        int[] sizes={2,3,3,4,9};
+        int offset=0;
+        for(int k=0;k<sizes.length;k++){
+            String name="$group"+k;
+            globals.append("global persist ").append(name).append(" = 0\n");
+            keys.append("\n[KeyGroup").append(k).append("]\nkey = ").append((char)('a'+k)).append("\ntype = cycle\n").append(name).append(" = ");
+            for(int value=0;value<sizes[k];value++){
+                if(value!=0)keys.append(',');
+                keys.append(value);
+                draws.append("if ").append(name).append(" == ").append(value).append("\ndrawindexed = 3,").append(offset).append(",0\nendif\n");
+                offset+=3;
+            }
+            keys.append('\n');
+        }
+        String ini=GimiPatternsTest.ini(globals.toString(),"",draws.toString(),"").replace("drawindexed = auto\n","")+keys;
+        File src=GimiPatternsTest.mod(base,"many-choices",ini),out=new File(base,"many-choices-out");
+        for(String part:Arrays.asList("Head","Body")){
+            ByteBuffer ib=ByteBuffer.allocate(offset*4).order(ByteOrder.LITTLE_ENDIAN);
+            for(int i=0;i<offset;i++)ib.putInt(i%3+(part.equals("Body")?3:0));
+            GimiPatternsTest.put(src,"Citlali"+part+".ib",ib.array());
+        }
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,10000107,new ModelConverter.Options().variants(true).fallback("Body"),DECODE,log);
+        File manifest=new File(out,"model.json");
+        Map<String,Object> logic=Json.obj(Json.obj(Json.read(manifest,4L<<20),"model").get("logic"),"logic");
+        Json.arr(logic.get("variants"),"variants",648,648);
+        Json.arr(logic.get("drawBlocks"),"drawBlocks",1,42);
+        ok(ModelManifest.read(out).keys.size()==5,"all cycle keys remain available");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"all large outfit choices replay");
+        System.out.println("Large outfits: PASS (648 choices, 5 keys, manifest "+manifest.length()+" bytes)");
+    }
     private static void legacy(File base)throws Exception{
         for(int mode=0;mode<3;mode++){
             String bindings="ps-t0 = ResourceNormalData\nif $swapvar == 4\nps-t1 = ResourceOtherColor\nelse\nps-t1 = ResourceColorData\nendif\nps-t2 = ResourceMaskData\n"
@@ -1001,7 +1034,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

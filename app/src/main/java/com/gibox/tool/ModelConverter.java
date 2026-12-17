@@ -1699,9 +1699,39 @@ public final class ModelConverter {
      *  the model's variant variables and its signatures, under "variants". */
     @SuppressWarnings("unchecked")
     static Map<String,Object> logicVariants(Ini ini,File src,List<Map<String,Integer>> kept,Collection<String> variables,Map<String,String> mapping,File out,StringBuilder log,Build build)throws Exception{
-        if(kept.size()>256){log.append("逻辑核心数据：").append(kept.size()).append(" 种绘制结果，超过 256，不写入\n");return null;}
-        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式",build);if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
-        for(int i=0;i<sigs.size();i++){Map<String,Object> values=new LinkedHashMap<>();for(String v:variables)values.put(v,kept.get(i).get(v));variants.add(Json.of("assignment",values,"draws",sigs.get(i)));}
+        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式",build);
+        if(data==null)return null;
+        List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
+        // Keep old small manifests unchanged. Large tables repeat the very same draw strings in
+        // different orders. Intern their exact bytes, including separators, without parsing the INI again.
+        Map<String,Integer> blocks=new LinkedHashMap<>();
+        long expanded=0;
+        for(int i=0;i<sigs.size();i++){
+            Map<String,Object> values=new LinkedHashMap<>();
+            for(String v:variables)values.put(v,kept.get(i).get(v));
+            Map<String,Object> draws=Json.obj(sigs.get(i),"draws");
+            if(sigs.size()>256)for(Map.Entry<String,Object> entry:draws.entrySet()){
+                String signature=(String)entry.getValue();
+                int bytes=text(signature).length;
+                check(bytes>0&&bytes<=65536,"单个部件的实时绘制记录超过 64 KiB");
+                expanded+=bytes;
+                check(expanded<=32L<<20,"实时款式绘制记录展开后超过 32 MiB");
+                List<Integer> refs=new ArrayList<>();
+                for(int start=0;start<signature.length();){
+                    int end=signature.indexOf('|',start);
+                    end=end<0?signature.length():end+1;
+                    String block=signature.substring(start,end);
+                    refs.add(blocks.computeIfAbsent(block,k->blocks.size()));
+                    start=end;
+                }
+                entry.setValue(refs);
+            }
+            variants.add(Json.of("assignment",values,"draws",draws));
+        }
+        if(!blocks.isEmpty()){
+            data.put("drawBlocks",new ArrayList<>(blocks.keySet()));
+            log.append("实时款式共用 ").append(blocks.size()).append(" 个绘制片段，保留 ").append(sigs.size()).append(" 种结果\n");
+        }
         data.put("variants",variants);if(variables.isEmpty())data.put("static",true);return data;}
     /** What frames and outfits share: files, resources, the draws replayed, fields; per assignment the signatures
      *  ("choices", taken out by the callers). unit names the choices in the log. */
@@ -1962,7 +1992,6 @@ public final class ModelConverter {
             if(referenced)break;
         }
         if(!referenced)return null;
-        if(kept.size()>256){log.append("TexFx 独立透明资源缺少可用的实时款式记录：绘制结果超过 256 种\n");return null;}
         LayerReplay replay=new LayerReplay();
         Set<String> diagnostics=new LinkedHashSet<>();
         try{
@@ -2760,8 +2789,8 @@ public final class ModelConverter {
         // alone predicts) are merged and checked again; a group too large to enumerate keeps its initial values.
         while(true){
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
-            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr)t*=ini.choices.get(v).size();
-                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
+            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr){t*=ini.choices.get(v).size();if(t>MAX_ASSIGNMENTS)break;}
+                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（至少 ").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(groups.size()<2)break;
@@ -2866,7 +2895,9 @@ public final class ModelConverter {
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.
-            write(tmp,"model.json",text(Json.write(manifest)));
+            byte[] manifestBytes=text(Json.write(manifest));
+            check(manifestBytes.length<=4L<<20,"model.json 超过运行时可读取的 4 MiB，未覆盖旧模型");
+            write(tmp,"model.json",manifestBytes);
             finishConversion(o,tmp,dest,log);return dest;
         }finally{if(tmp.exists())remove(tmp);}
     }
