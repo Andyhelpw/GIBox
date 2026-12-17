@@ -459,6 +459,9 @@ int main(int argc,char**argv){
    assert(abi::managerSlot==(global?0x93e0:0x9200)&&abi::entityVisual==(global?0x30:0x2f0));
    assert(abi::meshData==0x70&&abi::visualRenderers==0x68);
    assert(abi::managerLists.size()==12&&abi::managerIds.size()==5&&abi::entityIds.size()==12);
+   assert(abi::at(abi::avatarLodShift)==(global?0xa4ec0a0:0xa928924));
+   assert(abi::at(abi::lodAt)==(global?0x1142c964:0x115b89a0));
+   assert(abi::at(abi::lodApply)==(global?0x1142c940:0x115b897c));
    assert(abi::at(abi::getMesh)==(global?0x94edaec:0x8dba1a8));
    assert(abi::at(abi::uiTextSet)==(global?0x9e2bb40:0xfb53dd0));
    assert(abi::at(abi::cameraFadeSet)==(global?0x86f084c:0xbdbe264));
@@ -473,6 +476,7 @@ int main(int argc,char**argv){
   }
   assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
   assert(abi::meshData==0x48&&std::string(abi::synthesisChecks[2].hex)=="ff4305d1fd7b0fa9fc6f10a9fa6711a9");
+  assert(!abi::found(abi::at(abi::avatarLodShift))&&!abi::found(abi::at(abi::lodSet)));
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);
   assert(abi::at(abi::filterMesh)==uintptr_t(abi::filterMesh)&&std::string(abi::loadingChecks[0].hex)==cnLoading);}
 

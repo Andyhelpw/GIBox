@@ -1568,17 +1568,32 @@ struct Runtime::Impl {
    try{captureBones(now,kv.second,true,a,&previewCaptures[a],ids[kv.first]);}catch(const std::exception& ex){log("bone-library-preview-error",a+"："+ex.what());}}}
 
  // ---------------------------------------------------------------- LOD pin (0.7.103)
- // The game's LOD (MiHoYoLodLoader, a native engine component) puts a lower-detail mesh with another bone list into the
- // same renderer away from the camera (Alyosha's Body_LOD1: 149 bones, Body: 148). The loaders of a character GIBox
- // replaces are held at level 0, the full mesh, so our model stays on the bone list it was built for; they are resumed
- // when the character is no longer replaced. A loader the game holds
- // at a level itself (0.7.105: Alyosha's in the world, held at LOD1, so nothing was built until the detail page showed
- // the full Body) is taken over too and put back at that level afterwards; one switching freely is resumed.
- // Found by GameObject.GetComponent("MiHoYoLodLoader"), the engine's own name lookup (no Type needed): on the renderer's
- // GameObject, then the avatar root's and its parent's. Calls: Pause/ResumeLodLoader, IsLodLoaderSelfPaused (component
- // byte +0x93 != 0xff in both builds) and get_currentLodLevel, each a one-instruction B into the native code in both
- // builds (gibox_check_lod); checked again here before the first call.
- struct LodPin {uint32_t handle=0;Ptr native=0;int held=-1;std::string where;std::map<Ptr,Ptr> renderers;};std::map<Ptr,LodPin> lodPins;std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;std::set<Ptr> lodNoneSaid;  // renderer -> (native, search again at)
+ // A level is an index into a per-renderer mesh group. Avatar Awake can
+ // shift that group before the loader is paused, making slot zero a lower LOD.
+ // Keep the game's own meshes, never build a substitute from an unrelated renderer.
+ struct LodSource {
+  Ptr group=0,groupNative=0,full=0,fullNative=0,low=0,lowNative=0;
+  int count=0;
+  Owned roots;
+ };
+ std::map<Ptr,LodSource> lodSources;
+ struct LodRepair {
+  Ptr group=0,groupNative=0,rendererNative=0,fullNative=0,backup=0;
+  int previousLevel=0;
+  std::vector<Ptr> originals;
+  Owned roots;
+ };
+ struct LodPin {
+  uint32_t handle=0;Ptr native=0;int held=-1;std::string where;
+  std::map<Ptr,Ptr> renderers;
+  std::map<Ptr,LodRepair> repairs;
+  std::map<Ptr,Ptr> verified;
+  uint64_t retry=0;
+  unsigned attempts=0;
+ };
+ std::map<Ptr,LodPin> lodPins;
+ std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;
+ std::set<Ptr> lodNoneSaid;
  int lodApi=-1;uint64_t lodPinAt=0;
  bool lodApiReady(){if(lodApi>=0)return lodApi==1;
   // A wrapper that is a single B (0x14000000 | imm26) into the engine; the fake engine of the host tests has no code.
@@ -1594,8 +1609,174 @@ struct Runtime::Impl {
   // The native component stores the requested level separately from the level currently displayed.
   unsigned held=load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
   return held<=7?int(held):-2;}
+ bool lodGroupApi(){
+  if(e.resolver)return true;
+  for(auto key:{abi::lodAt,abi::lodSet,abi::lodApply,abi::lodImmediate}){
+   auto rva=abi::at(key);
+   if(!abi::found(rva)||(load<uint32_t>(e.base+rva)&0xfc000000u)!=0x14000000u)return false;
+  }
+  return true;
+ }
+ static bool lodSame(Ptr object,Ptr native){return native&&object&&load<Ptr>(object+0x10)==native;}
+ Ptr lodAt(Ptr group,int i){return e.call<Ptr>(abi::lodAt,group,int32_t(i),Ptr(0));}
+ int lodCount(Ptr group){return e.call<int32_t>(abi::lodCount,group,Ptr(0));}
+ void pruneLodSources(bool all=false){
+  for(auto it=lodSources.begin();it!=lodSources.end();){
+   auto& src=it->second;
+   if(all||!lodSame(src.group,src.groupNative)||!lodSame(src.full,src.fullNative)||!lodSame(src.low,src.lowNative)){
+    freeOwned(src.roots);it=lodSources.erase(it);
+   }else ++it;
+  }
+ }
+ // Called on the game thread between the avatar's choice of a positive shift
+ // and the original Awake loop. Do not alter the choice or other avatars.
+ void beforeAvatarLodShift(Ptr helper,int shift){
+  if(!alive(helper)||shift<=0||shift>=32||!lodGroupApi())return;
+  Ptr list=e.get(abi::lodGroups,helper);
+  if(!list)return;
+  auto count=load<uint32_t>(list+0x18);auto array=load<Ptr>(list+0x10);
+  if(!count||count>128||!array||length(array,512)<count)return;
+  pruneLodSources();
+  unsigned saved=0;
+  for(unsigned i=0;i<count&&lodSources.size()<128;i++){
+   Ptr group=load<Ptr>(array+0x20+i*sizeof(Ptr));
+   if(!alive(group))continue;
+   int n=lodCount(group);if(n<=shift||n>32)continue;
+   LodSource src;src.count=n;src.group=group;src.groupNative=load<Ptr>(group+0x10);
+   src.full=lodAt(group,0);src.low=lodAt(group,shift);
+   if(!alive(src.full)||!alive(src.low)||src.full==src.low)continue;
+   auto high=name(src.full),low=name(src.low);
+   if(lowerLod(high)||!lowerLod(low)||meshName(high)!=meshName(low))continue;
+   src.fullNative=load<Ptr>(src.full+0x10);src.lowNative=load<Ptr>(src.low+0x10);
+   try{
+    pin(src.roots,group);pin(src.roots,src.full);pin(src.roots,src.low);
+    auto& dest=lodSources[src.groupNative];freeOwned(dest.roots);dest=std::move(src);saved++;
+   }catch(...){freeOwned(src.roots);throw;}
+  }
+  if(saved){
+   for(auto& entry:lodPins)entry.second.retry=0;
+   log("lod-source","角色降级前记录 "+std::to_string(saved)+" 个网格组，偏移 "+std::to_string(shift));
+  }
+ }
+ Ptr lodMeshArray(Owned& roots,Ptr type,const std::vector<Ptr>& meshes){
+  auto a=e.call<Ptr>(abi::arrayCreate,type,int32_t(meshes.size()),Ptr(0));pin(roots,a);
+  require(length(a,32)==meshes.size(),"LOD 数组长度不符");
+  for(size_t i=0;i<meshes.size();i++)if(meshes[i])
+   e.call<void>(abi::arraySet,a,meshes[i],int32_t(i),Ptr(0));
+  require(pointers(a,32)==meshes,"LOD 数组内容不符");
+  return a;
+ }
+ bool lodApply(Ptr loader,Ptr group,Ptr r,Ptr expected,int level=0){
+  // ApplyLodMeshToSkinnedMeshRenderer updates the game's own bone binding too.
+  e.call<bool>(abi::lodApply,loader,group,r,int32_t(level),Ptr(0));
+  return lodSame(meshGet(r),expected);
+ }
+ void restoreLodGroup(Ptr loader,LodPin& owner,Ptr r,LodRepair& repair){
+  try{
+   // If an outfit/scene change has replaced any slot, the table belongs to the game again.
+   if(lodSame(repair.group,repair.groupNative)&&lodCount(repair.group)==int(repair.originals.size())&&
+      lodSame(lodAt(repair.group,0),repair.fullNative)){
+    bool ours=true;
+    for(size_t i=1;i<repair.originals.size();i++){
+     auto slot=lodAt(repair.group,int(i));
+     if(slot?!lodSame(slot,repair.originals[i]):repair.originals[i]!=0){ours=false;break;}
+    }
+    if(repair.backup&&!lodSame(load<Ptr>(repair.backup+0x20),repair.originals.front()))ours=false;
+    if(ours){
+     if(repair.backup)e.call<void>(abi::lodSet,repair.group,repair.backup,Ptr(0),Ptr(0));
+     const Ptr previous=repair.originals[repair.previousLevel];
+     if(lodSame(loader,owner.native)&&lodSame(r,repair.rendererNative)&&lodSame(meshGet(r),repair.fullNative)&&
+        lodSame(lodAt(repair.group,repair.previousLevel),previous)){
+      bool ok=lodApply(loader,repair.group,r,previous,repair.previousLevel);
+      log("lod-restore",owner.where+(ok?"：已恢复游戏网格":"：已恢复原始网格组，等待游戏刷新"));
+     }
+    }
+   }
+  }catch(const std::exception& ex){log("lod-pin-error",owner.where+"：恢复网格组失败："+ex.what());}
+  freeOwned(repair.roots);
+ }
+ void repairLodRenderer(Ptr loader,LodPin& owner,Ptr r,Ptr mesh,const std::string& low){
+  Owned tmp;
+  try{
+   const auto go=e.get(abi::gameObject,r),label=managedName("MiHoYoLodMeshGroup");pin(tmp,label);
+   const auto group=alive(go)?e.call<Ptr>(abi::componentByName,go,label,Ptr(0)):0;
+   require(alive(group),"渲染器上没有对应网格组");
+   const int n=lodCount(group);require(n>0&&n<=32,"网格组长度不可用");
+   auto top=lodAt(group,0);require(alive(top),"网格组首项未加载");
+   const auto native=load<Ptr>(group+0x10);
+   const auto high=name(top);
+   auto existing=owner.repairs.find(r);
+   if(existing!=owner.repairs.end()){
+    const auto& saved=existing->second;
+    require(saved.groupNative==native&&lodSame(top,saved.fullNative)&&lodSame(mesh,saved.originals[saved.previousLevel]),
+            "游戏已经更换网格或网格组");
+    require(lodApply(loader,group,r,saved.fullNative),"重新应用未切换网格");
+    freeOwned(tmp);return;
+   }
+   LodRepair repair;repair.group=group;repair.groupNative=native;repair.rendererNative=load<Ptr>(r+0x10);
+   std::vector<Ptr> levels;
+   for(int i=0;i<n;i++){
+    Ptr level=lodAt(group,i);
+    require(!level||(alive(level)&&load<Ptr>(level)==load<Ptr>(top)),"原始层级资源不可用");
+    levels.push_back(level);repair.originals.push_back(level?load<Ptr>(level+0x10):0);
+   }
+   pin(tmp,group);pin(tmp,r);
+   Ptr replacement=0;
+   if(!lowerLod(high)){
+    require(meshName(high)==meshName(low),"网格组与当前网格不一致");
+    for(int i=1;i<n;i++)if(lodSame(mesh,repair.originals[i])){repair.previousLevel=i;break;}
+    require(repair.previousLevel!=0,"当前网格不属于该组");
+    repair.fullNative=load<Ptr>(top+0x10);
+    pin(tmp,top);pin(tmp,mesh);
+   }else{
+    const auto at=lodSources.find(native);
+    require(at!=lodSources.end(),"首项为 "+high+"，未记录该组降级前的原始网格");
+    const auto& src=at->second;
+    require(group==src.group&&src.count==n&&lodSame(top,src.lowNative)&&lodSame(mesh,src.lowNative)&&
+            lodSame(src.full,src.fullNative)&&load<Ptr>(src.full)==load<Ptr>(top),"网格组或渲染器已改变");
+    repair.fullNative=src.fullNative;
+    auto type=e.get(abi::objectGetType,src.full);require(type!=0,"Mesh 类型不可用");
+    repair.backup=lodMeshArray(tmp,type,levels);
+    levels[0]=src.full;
+    replacement=lodMeshArray(tmp,type,levels);
+   }
+   auto& saved=owner.repairs[r];saved=std::move(repair);saved.roots=std::move(tmp);
+   try{
+    // Same API as the game's level-down helper. Only slot zero changes.
+    if(replacement)e.call<void>(abi::lodSet,group,replacement,Ptr(0),Ptr(0));
+    require(lodSame(lodAt(group,0),saved.fullNative)&&lodApply(loader,group,r,saved.fullNative),"应用后网格未切换");
+   }catch(...){restoreLodGroup(loader,owner,r,saved);owner.repairs.erase(r);throw;}
+   log("lod-repair",owner.where+"："+low+" → "+name(meshGet(r))+"，已核对挂载网格");
+  }catch(...){freeOwned(tmp);throw;}
+  freeOwned(tmp);
+ }
+ void verifyLodMeshes(uint64_t now,Ptr loader,LodPin& owner){
+  if(now<owner.retry||!lodGroupApi()||lodHeldLevel(loader)!=0)return;
+  const auto current=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0));
+  if(current<0||current>7)return;
+  bool pending=false;
+  if(current!=0){
+   e.call<bool>(abi::lodImmediate,loader,false,Ptr(0));
+   pending=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0))!=0;
+  }
+  if(!pending)for(const auto& [r,native]:owner.renderers){
+   if(!lodSame(r,native))continue;
+   const auto mesh=meshGet(r);if(!alive(mesh))continue;
+   const auto meshNative=load<Ptr>(mesh+0x10);
+   if(owner.verified[r]==meshNative)continue;
+   const auto low=name(mesh);if(!lowerLod(low)){owner.verified[r]=meshNative;continue;}
+   try{repairLodRenderer(loader,owner,r,mesh,low);}
+   catch(const std::exception& ex){
+    if(!owner.attempts)log("lod-repair-wait",owner.where+" / "+low+"："+ex.what());
+    pending=true;
+   }
+  }
+  if(pending){owner.attempts++;owner.retry=now+(owner.attempts<3?2000:30000);}
+  else{owner.attempts=0;owner.retry=0;}
+ }
  void lodUnpin(Ptr l,const char* why){auto it=lodPins.find(l);if(it==lodPins.end())return;
-  try{if(alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
+  for(auto& [r,repair]:it->second.repairs)restoreLodGroup(l,it->second,r,repair);
+  try{if(it->second.held!=0&&alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
     if(held>0){e.call<void>(abi::lodPause,l,int32_t(held),Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏原来固定的 LOD"+std::to_string(held)+"（"+why+"）");}
     else{e.call<void>(abi::lodResume,l,Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏的 LOD 切换（"+why+"）");}}}
   catch(const std::exception& ex){log("lod-pin-error",it->second.where+"：恢复失败："+ex.what());}
@@ -1692,7 +1873,7 @@ struct Runtime::Impl {
  }
  void lodPinTick(uint64_t now){
   if(now<lodPinAt){return;}
-  lodPinAt=now+1000;
+  lodPinAt=now+1000;pruneLodSources();
   std::set<Ptr> renderers;
   bool mine=false;
   auto& capture=vkcap::tracker();
@@ -1717,7 +1898,14 @@ struct Runtime::Impl {
   if(!mine)renderers.clear();
   std::vector<Ptr> drop;
   for(auto& [loader,pin]:lodPins){
-   for(auto it=pin.renderers.begin();it!=pin.renderers.end();){if(!renderers.count(it->first)||load<Ptr>(it->first+0x10)!=it->second)it=pin.renderers.erase(it);else ++it;}
+   for(auto it=pin.renderers.begin();it!=pin.renderers.end();){
+    Ptr r=it->first;
+    if(renderers.count(r)&&lodSame(r,it->second)){++it;continue;}
+    if(auto saved=pin.repairs.find(r);saved!=pin.repairs.end()){
+     restoreLodGroup(loader,pin,r,saved->second);pin.repairs.erase(saved);
+    }
+    lodSearched.erase(r);pin.verified.erase(r);it=pin.renderers.erase(it);
+   }
    if(pin.renderers.empty()){drop.push_back(loader);continue;}
    if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native){for(auto& [renderer,native]:pin.renderers){(void)native;lodSearched.erase(renderer);}drop.push_back(loader);continue;}
    try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}}
@@ -1730,13 +1918,18 @@ struct Runtime::Impl {
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
     for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
      const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已请求 LOD0，当前显示 "+(before<=7?"LOD"+std::to_string(before):std::string("未知"))+"，不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
+     if(held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+"：无法确认游戏原来固定的 LOD");lodSearched[r].second=now+30000;continue;}
      LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
      p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
-     try{e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
+     try{if(held!=0)e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
      lodPins.emplace(l,std::move(p));
-     log("lod-pin",where+"：固定在完整模型（LOD0，"+(held>=0?"游戏原固定在 LOD"+std::to_string(held)+"，结束后恢复":"原为自动切换")+(before<=7?"，当前显示 LOD"+std::to_string(before):"")+"），"+rendererName(r)+" 不再切换到低精度网格");}}
+     log("lod-pin",where+(held==0?"：游戏已请求 LOD0，核对实际网格":"：已请求 LOD0，结束后恢复")+
+         (before<=7?"，原等级 "+std::to_string(before):""));}}
    catch(const std::exception& ex){lodSearched[r].second=now+30000;log("lod-pin-error",rendererName(r)+"："+ex.what());}}
+  for(auto& [loader,owner]:lodPins){
+   try{verifyLodMeshes(now,loader,owner);}
+   catch(const std::exception& ex){owner.retry=now+30000;log("lod-pin-error",owner.where+"："+ex.what());}
+  }
   for(auto it=lodSearched.begin();it!=lodSearched.end();)if(!renderers.count(it->first)){lodNoneSaid.erase(it->first);it=lodSearched.erase(it);}else ++it;}
 
  // ---------------------------------------------------------------- status
@@ -1847,11 +2040,16 @@ struct Runtime::Impl {
 Runtime::Runtime(Engine e,std::string pkg,std::string priv,std::string media,bool threaded,Texture icon,bool externalVulkan):p(std::make_unique<Impl>(std::move(e),std::move(pkg),std::move(priv),std::move(media),threaded,std::move(icon),externalVulkan)){}
 Runtime::~Runtime()=default; // Engine cleanup requires shutdown() on the game thread; the worker is joined here.
 void Runtime::tick(uint64_t now){p->tick(now);}
+void Runtime::beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept{
+ try{if(p->tickTid.load()==threadId()&&!p->inTick)p->beforeAvatarLodShift(helper,shift);}
+ catch(const std::exception& ex){p->log("lod-source-error",ex.what());}
+}
 void Runtime::shutdown(){
  if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
  p->synthesis.setEnabled(false);
  p->stopLodTrace();
  try{p->lodUnpinAll("运行时关闭");}catch(const std::exception&){}
+ p->pruneLodSources(true);
  p->sceneClear(p->sceneListRoots);p->sceneList.clear();
 }
 }

@@ -129,6 +129,9 @@ enum Offset:uintptr_t {
  // 29439, 16274). The first two are hooked (bodies of 0xbc and 0x5e4+ bytes), the others called.
  uiTextSet=0xcc4f230,uiTextPopulate=0xcc4fbe4,uiVertexClear=0x8c68bdc,behaviourEnabled=0x9dd52cc,
  componentByName=0x9577674,lodPause=0x1352d114,lodResume=0x1352d11c,lodSelfPaused=0x1352d120,lodCurrent=0x1352d074,
+ // Optional 7.4 APIs. The legacy CN profile uses the keys themselves as RVAs.
+ avatarLodShift=notFound+1,lodGroups,lodCount,lodAt,lodSet,lodApply,lodImmediate,
+ objectGetType,arrayCreate,arraySet,
  // JDIIHHFJKBM.AAKKKEMMMCA(this, ulong key, bool success, uint handle, GameObject asset, MethodInfo*): the game's async
  // model hand-off. In handoff-20377 (7 hand-offs, 5 characters, party screen / detail page) the asset arrived as an
  // inactive GameObject whose SkinnedMeshRenderers already had Mesh, materials and bones, on the Tick thread, and nothing
@@ -292,6 +295,18 @@ inline Profile makeProfile74(bool global){
   {lodResume,              0x115b8958, 0x1142c91c},
   {lodSelfPaused,          0x115b895c, 0x1142c920},
   {lodCurrent,             0x115b88b0, 0x1142c874},
+  // MonoAvatarLodLevelDownHelper slot 4 and MonoLodLevelDownHelper.get_meshGroups.
+  {avatarLodShift,         0x0a928924, 0x0a4ec0a0},
+  {lodGroups,              0x10f327f0, 0x10f87c7c},
+  // MiHoYoLodMeshGroup and MiHoYoLodLoader (method indices 56754-55, 56757, 56783, 56777).
+  {lodCount,               0x115b8984, 0x1142c948},
+  {lodAt,                  0x115b89a0, 0x1142c964},
+  {lodSet,                 0x115b89a8, 0x1142c96c},
+  {lodApply,               0x115b897c, 0x1142c940},
+  {lodImmediate,           0x115b8954, 0x1142c918},
+  {objectGetType,          0x07f269c4, 0x07f2a870},
+  {arrayCreate,            0x08bb57fc, 0x092e99c4},
+  {arraySet,               0x08bb2cc4, 0x092e6e88},
   {uiTextSet,              0x0fb53dd0, 0x09e2bb40},
   {uiTextPopulate,         0x0fb54784, 0x09e2c4f4},
   {uiVertexClear,          0x10f3f6d8, 0x10f94d4c},

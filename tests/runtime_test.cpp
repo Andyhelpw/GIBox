@@ -127,17 +127,48 @@ int32_t texSide(Ptr t,Ptr){assert(t&&load<Ptr>(t+0x10));return 4;}int32_t texFor
 // The game's LOD loaders (MiHoYoLodLoader): found by GameObject.GetComponent("MiHoYoLodLoader"); level byte 0xff while
 // the loader switches by itself, else the level it is held at (IsLodLoaderSelfPaused: != 0xff).
 std::map<Ptr,Ptr> lodOnGo;std::map<Ptr,unsigned> lodHeld,lodNow;unsigned lodLookups=0;
+std::map<Ptr,Ptr> groupOnGo,groupsOf;
+std::map<Ptr,std::vector<Ptr>> lodLevels;
+unsigned lodWrites=0,lodApplies=0,lodImmediateCalls=0;
+bool lodReject=false;
+Ptr lodGroups(Ptr helper,Ptr){return groupsOf.at(helper);}
+int lodCount(Ptr group,Ptr){return int(lodLevels.at(group).size());}
+Ptr lodAt(Ptr group,int i,Ptr){return lodLevels.at(group).at(i);}
+bool lodImmediate(Ptr l,bool gc,Ptr){assert(!gc&&lodHeld.at(l)==0);lodImmediateCalls++;return false;}
+bool lodApply(Ptr l,Ptr group,Ptr r,int level,Ptr){
+ assert(groupOnGo.at(goOf(r,0))==group&&lodOnGo.at(goOf(r,0))==l&&level>=0);
+ lodApplies++;
+ // Even an affirmative API result must be checked against the renderer.
+ if(!lodReject)f->obj.at(r).mesh=lodLevels.at(group).at(level);
+ return true;
+}
+void lodSet(Ptr group,Ptr array,Ptr loader,Ptr){
+ assert(!loader);auto& levels=lodLevels.at(group);assert(load<uint64_t>(array+0x18)==levels.size());
+ std::memcpy(levels.data(),reinterpret_cast<void*>(array+0x20),levels.size()*sizeof(Ptr));lodWrites++;
+}
+Ptr lodType(Ptr mesh,Ptr){assert(f->obj.at(mesh).kind=="mesh");return f->kindClass("mesh");}
+Ptr lodArray(Ptr type,int count,Ptr){assert(type==f->kindClass("mesh"));return f->array(8,count);}
+void lodSetValue(Ptr array,Ptr mesh,int i,Ptr){assert(uint64_t(i)<load<uint64_t>(array+0x18));store<Ptr>(array+0x20+8*i,mesh);}
 std::map<Ptr,std::vector<Ptr>> transformChildren;
 unsigned childCounts=0;
 int childCount(Ptr t,Ptr){childCounts++;return int(transformChildren[t].size());}
 Ptr childAt(Ptr t,int i,Ptr){return transformChildren.at(t).at(size_t(i));}
-Ptr byName(Ptr go,Ptr name,Ptr){assert(f->obj.at(go).kind=="gameobject");auto label=f->strings.at(name);if(label=="Transform")return f->transformByGo[go];if(label=="MeshFilter")return f->filterByGo[go];if(label=="MeshRenderer"||label=="SkinnedMeshRenderer")return f->rendererByGo[go];assert(label=="MiHoYoLodLoader");lodLookups++;auto it=lodOnGo.find(go);return it==lodOnGo.end()?0:it->second;}
+Ptr byName(Ptr go,Ptr name,Ptr){assert(f->obj.at(go).kind=="gameobject");auto label=f->strings.at(name);if(label=="Transform")return f->transformByGo[go];if(label=="MeshFilter")return f->filterByGo[go];if(label=="MeshRenderer"||label=="SkinnedMeshRenderer")return f->rendererByGo[go];if(label=="MiHoYoLodMeshGroup")return groupOnGo[go];assert(label=="MiHoYoLodLoader");lodLookups++;auto it=lodOnGo.find(go);return it==lodOnGo.end()?0:it->second;}
 uint32_t gameObjectActive(Ptr go,Ptr){assert(f->obj.at(go).kind=="gameobject");return f->inactiveGos.count(go)?0:1;}
 uint32_t lodSelf(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");store<uint8_t>(f->obj.at(l).native+0x93,uint8_t(lodHeld[l]));return lodHeld[l]!=0xff;}
 void lodPauseAt(Ptr l,int32_t level,Ptr){assert(f->obj.at(l).kind=="lodloader"&&level>=0&&level<=7);lodHeld[l]=unsigned(level);lodNow[l]=unsigned(level);}
 void lodResumeFn(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");lodHeld[l]=0xff;}
 uint32_t lodLevelNow(Ptr l,Ptr){return lodNow[l];}
 Ptr resolve(abi::Offset o){switch(o){
+ case abi::lodGroups:return reinterpret_cast<Ptr>(&lodGroups);
+ case abi::lodCount:return reinterpret_cast<Ptr>(&lodCount);
+ case abi::lodAt:return reinterpret_cast<Ptr>(&lodAt);
+ case abi::lodImmediate:return reinterpret_cast<Ptr>(&lodImmediate);
+ case abi::lodApply:return reinterpret_cast<Ptr>(&lodApply);
+ case abi::lodSet:return reinterpret_cast<Ptr>(&lodSet);
+ case abi::objectGetType:return reinterpret_cast<Ptr>(&lodType);
+ case abi::arrayCreate:return reinterpret_cast<Ptr>(&lodArray);
+ case abi::arraySet:return reinterpret_cast<Ptr>(&lodSetValue);
  case abi::componentByName:return reinterpret_cast<Ptr>(&byName);case abi::lodSelfPaused:return reinterpret_cast<Ptr>(&lodSelf);case abi::lodPause:return reinterpret_cast<Ptr>(&lodPauseAt);
  case abi::lodResume:return reinterpret_cast<Ptr>(&lodResumeFn);case abi::lodCurrent:return reinterpret_cast<Ptr>(&lodLevelNow);
 #define FN(x,y) case abi::x:return reinterpret_cast<Ptr>(&y)
@@ -539,13 +570,59 @@ int main(){
   assert(trace.find("mesh=Body_LOD1 ")!=std::string::npos&&trace.find("rangeCandidate=Body/Body_LOD1")!=std::string::npos);
   assert(trace.find(" indices=3 indexEnd=3 ranges=[0+3]")!=std::string::npos);
   assert(trace.find("lod-draw ")!=std::string::npos&&trace.find(" indexCount=3 ")!=std::string::npos);
-  assert(lodHeld[loader]==0&&lodNow[loader]==1&&meshOf(renderer)==low);
+  assert(lodHeld[loader]==0&&lodNow[loader]==1&&meshOf(renderer)==low&&lodImmediateCalls>0);
   lodNow[loader]=0;f->obj[renderer].mesh=f->mesh("Body");
   gpu.tick(now+2100);gpu.tick(now+2200);
   trace=text(file);assert(trace.find("mesh=Body ")!=std::string::npos&&trace.find("lod-current ",current+1)!=std::string::npos);
   gpu.shutdown();capture.submitted(702,703);assert(capture.lodWindow(false).empty());
   capture.destroyed(700);capture.unmapped(701);capture.inspectResources=false;capture.hotReload=false;
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();lodOnGo.erase(goOf(renderer,0));
+ }
+ { // Avatar Awake shifts the entire group and leaves requested/current at zero.
+  const auto handles=f->handles;
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.allSkins=true;capture.skinMods={"Shift"};
+  const auto dir=root+"/lod-shift",shared=dir+"/"+pkg+"/GIBox";
+  writeModel(shared+"/models/Shift",Spec().withTarget(fixture::target("Body")));
+  auto enable=[&](bool on){ms::write(shared+"/control.json",on?R"({"enabled":true,"selected":["Shift"]})":R"({"enabled":true,"selected":[]})");};
+  enable(true);
+  Ptr high=f->mesh("Body",24),low=f->mesh("Body_LOD1",12),tail=f->mesh("Body_LOD2",6);
+  Ptr r=f->renderer(low),go=goOf(r,0),group=f->object("group","Body"),loader=f->object("lodloader","Test");
+  Ptr other=f->object("group","Body"),helper=f->object("helper","Avatar"),list=f->alloc(0x28);
+  const Ptr all[]={other,group};groupsOf[helper]=list;
+  store<Ptr>(list+0x10,f->array(8,2,all));store<int32_t>(list+0x18,2);
+  lodOnGo[go]=loader;groupOnGo[go]=group;lodHeld[loader]=0;lodNow[loader]=0;
+  f->world(r);f->scene={r};Runtime gpu(e,pkg,root+"/lod-shift-private",dir,false);
+  uint64_t now=40000000;auto tick=[&]{gpu.tick(now);now+=1100;};
+  lodLevels[group]={low,tail,tail};lodLevels[other]={f->mesh("Body",35),low,tail};
+  for(int i=0;i<4;i++)tick();
+  assert(meshOf(r)==low&&lodWrites==0); // no evidence yet
+  lodLevels[group]={high,low,tail};
+  gpu.beforeAvatarLodShift(helper,1);
+  const std::vector<Ptr> shifted{low,tail,tail};
+  lodLevels[group]=shifted;lodLevels[other]=shifted;
+  tick();
+  assert(meshOf(r)==high&&lodLevels[group]==std::vector<Ptr>({high,tail,tail})&&lodLevels[other]==shifted);
+  assert(lodHeld[loader]==0&&lodWrites==1&&lodApplies==1);
+  for(int i=0;i<10;i++)tick();
+  assert(lodWrites==1&&lodApplies==1);
+  enable(false);tick();
+  assert(lodHeld[loader]==0&&meshOf(r)==low&&lodLevels[group]==shifted&&lodWrites==2);
+  lodReject=true;enable(true);tick();
+  assert(lodWrites==4&&meshOf(r)==low&&lodLevels[group]==shifted);
+  tick();assert(lodWrites==4); // no tight loop on failed apply
+  lodReject=false;tick();assert(meshOf(r)==high);
+  f->world(0);tick();assert(lodLevels[group]==shifted&&meshOf(r)==low&&lodHeld[loader]==0);
+  f->world(r);tick();assert(meshOf(r)==high);
+  Ptr fresh=f->mesh("Body",26);lodLevels[group]={fresh,low,tail};f->obj[r].mesh=fresh;
+  enable(false);tick();assert(meshOf(r)==fresh&&lodLevels[group][0]==fresh); // external change wins
+  f->obj[r].mesh=low;enable(true);tick();
+  assert(meshOf(r)==fresh); // group still has its original high slot
+  ms::write(shared+"/control.json",R"({"enabled":false,"selected":["Shift"]})");tick();
+  assert(meshOf(r)==low&&lodHeld[loader]==0&&lodLevels[group][0]==fresh);
+  enable(true);tick();assert(meshOf(r)==fresh);
+  gpu.shutdown();assert(meshOf(r)==low&&lodHeld[loader]==0&&f->handles==handles);
+  lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
  }
  std::cout<<"Native runtime: PASS (read-only capture, bone export and refresh, entity calibration, Vulkan-only selection, LOD lifecycle)\n";
 }

@@ -39,6 +39,14 @@ uint64_t now(){return std::chrono::duration_cast<std::chrono::milliseconds>(std:
 void onTick(void*,DobbyRegisterContext*){
  if(auto* p=published.load(std::memory_order_acquire))p->tick(now());
 }
+using AvatarLodShift=int32_t(*)(uintptr_t,uintptr_t);
+AvatarLodShift avatarLodShiftOriginal=nullptr;
+int32_t onAvatarLodShift(uintptr_t helper,uintptr_t method){
+ const int32_t shift=avatarLodShiftOriginal(helper,method);
+ // Awake consumes this result after the virtual call. Leave its decision intact.
+ if(shift>0)if(auto* p=published.load(std::memory_order_acquire))p->beforeAvatarLodShift(helper,shift);
+ return shift;
+}
 // UID hiding (uid_hide.hpp): Text.set_text runs, then a Text that now shows a UID label is switched off; a Text laid
 // out with one draws nothing. Neither changes the string; ms::uid::on is the live switch.
 using TextSetFn=void(*)(uintptr_t,uintptr_t,uintptr_t);using PopulateFn=void(*)(uintptr_t,uintptr_t,uintptr_t);
@@ -219,6 +227,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  runtime=std::move(rt);published.store(runtime.get(),std::memory_order_release);
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);
  if(result!=0){published.store(nullptr,std::memory_order_release);runtime.reset();throw std::runtime_error("DobbyInstrument 失败："+std::to_string(result));}bootStatus(pkg,"ready","模型运行时已就绪");
+ if(vulkanInstalled&&ms::abi::found(ms::abi::at(ms::abi::avatarLodShift))){
+  const ms::abi::CodeCheck entry{ms::abi::avatarLodShift,"ff8300d1fe4f01a9e8bf05f0ff130039"};
+  if(!codeMatches(image.base,entry))bootLog(pkg,"lod-source-disabled","角色降级入口校验失败，保留普通 LOD 固定");
+  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(entry.rva)),reinterpret_cast<dobby_dummy_func_t>(onAvatarLodShift),reinterpret_cast<dobby_dummy_func_t*>(&avatarLodShiftOriginal))!=0||!avatarLodShiftOriginal)
+   bootLog(pkg,"lod-source-disabled","角色降级观察未安装，保留普通 LOD 固定");
+  else bootLog(pkg,"lod-source-ready","已启用角色原始 LOD 网格观察");
+ }
  // Camera opacity remains a passthrough until selected in Settings.
  if(ms::abi::found(ms::abi::at(ms::abi::cameraFadeSet))){
   if(!codeMatches(image.base,ms::abi::cameraFadeCheck))bootLog(pkg,"camera-fade-disabled","相机入口校验未通过");

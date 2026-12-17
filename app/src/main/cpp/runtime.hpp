@@ -34,6 +34,7 @@ class Runtime {
  Runtime(Engine engine,std::string packageName,std::string privateDir,std::string mediaRoot="/storage/emulated/0/Android/media",bool threaded=true,Texture synthesisIcon={},bool externalVulkan=false);~Runtime();
  // Calls must be serial, inside the game's Tick, including shutdown().
  void tick(uint64_t now);void shutdown();
+ void beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept;
  void synthesisFrame(Ptr controller,uint64_t now)noexcept;
  bool synthesisClick(Ptr event)noexcept;
 };
