@@ -481,10 +481,15 @@ using SkinTextureSlots=std::array<unsigned,3>;
 constexpr unsigned maxSkinVertexBindings=8;
 struct SkinAttributeLayout {
  unsigned stride=0;
- std::array<uint8_t,32> bytes{}; // 0 is unused, otherwise the byte offset in the MOD's attribute stream plus one
+ std::array<uint8_t,ms::VulkanSkinPayload::maxAttributeStride> bytes{}; // 0 is unused, otherwise the byte offset in the MOD's attribute stream plus one
  bool operator<(const SkinAttributeLayout& other)const{return std::tie(stride,bytes)<std::tie(other.stride,other.bytes);}
- bool packed()const{
-  if(stride!=20)return false;
+ bool fits(const ms::VulkanSkinPayload& mesh)const{
+  return stride&&stride<=bytes.size()&&mesh.attributeStride>=ms::VulkanSkinPayload::baseAttributeStride&&
+   mesh.attributeStride<=bytes.size()&&mesh.attributes.size()==size_t(mesh.vertices)*mesh.attributeStride&&
+   std::none_of(bytes.begin(),bytes.begin()+stride,[&](uint8_t b){return b>mesh.attributeStride;});
+ }
+ bool packed(unsigned sourceStride=ms::VulkanSkinPayload::baseAttributeStride)const{
+  if(!stride||stride!=sourceStride||stride>bytes.size())return false;
   for(unsigned i=0;i<stride;i++)if(bytes[i]&&bytes[i]!=i+1)return false;
   return true;
  }
@@ -2537,23 +2542,24 @@ bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSki
  return ready;
 }
 bool prepareSkinBuffers(VkDevice d,TintDevice& dev){
- auto& skin=dev.skin;if(!T().allSkins)return skin.ready=prepareSkinInput(d,dev.upload,paimonSkin,skin.input);
+ auto& skin=dev.skin;if(!T().allSkins)return skin.ready=paimonSkin.attributeStride==ms::VulkanSkinPayload::baseAttributeStride&&prepareSkinInput(d,dev.upload,paimonSkin,skin.input);
  skin.profiles.resize(sharedSkins.size());
  for(size_t i=0;i<sharedSkins.size();i++)skin.profiles[i].ready=prepareSkinInput(d,dev.upload,*sharedSkins[i].mesh,skin.profiles[i].input,sharedSkins[i].rigid);
  return std::any_of(skin.profiles.begin(),skin.profiles.end(),[](const auto& p){return p.ready;});
 }
 ms::Bytes packSkinAttributes(const ms::VulkanSkinPayload& mesh,const SkinAttributeLayout& layout){
+ if(!layout.fits(mesh))return {};
  ms::Bytes bytes(size_t(mesh.vertices)*layout.stride);
  for(size_t i=0;i<mesh.vertices;i++)for(unsigned b=0;b<layout.stride;b++)
-  if(layout.bytes[b])bytes[i*layout.stride+b]=mesh.attributes[i*20+layout.bytes[b]-1];
+  if(layout.bytes[b])bytes[i*layout.stride+b]=mesh.attributes[i*mesh.attributeStride+layout.bytes[b]-1];
  return bytes;
 }
 VkBuffer skinAttributes(VkDevice device,const TextureUpload& upload,SharedGpuSkin& gpu,const ms::VulkanSkinPayload& mesh,const SkinAttributeLayout& layout){
- if(layout.packed())return gpu.input[Attributes].buffer;
+ if(layout.packed(mesh.attributeStride))return gpu.input[Attributes].buffer;
  auto found=gpu.attributeBuffers.find(layout);
  if(found!=gpu.attributeBuffers.end())return found->second.buffer;
- if(gpu.attributeBuffers.size()>=8||mesh.attributes.size()!=size_t(mesh.vertices)*20)return {};
- auto bytes=packSkinAttributes(mesh,layout);
+ if(gpu.attributeBuffers.size()>=8)return {};
+ auto bytes=packSkinAttributes(mesh,layout);if(bytes.empty())return {};
  auto& b=gpu.attributeBuffers[layout];
  makeSkinBuffer(device,upload,b,bytes.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,bytes.data());
  return b.buffer;
@@ -4745,10 +4751,10 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
  // SPIR-V input Location decorations and names in Unity's compiled shader, independent of the pipeline handle / hash.
  std::array<uint8_t,32> result{};if(!code||n<5||n>(1u<<18)||code[0]!=0x07230203)return result;
  struct Input {unsigned loc=~0u;bool input=false;uint8_t type=0;};std::map<uint32_t,Input> vars;
- static const char* labels[]={"in_POSITION0","in_NORMAL0","in_TANGENT0","in_COLOR0","in_TEXCOORD0","in_TEXCOORD1"};
+ static const char* labels[]={"in_POSITION0","in_NORMAL0","in_TANGENT0","in_COLOR0","in_TEXCOORD0","in_TEXCOORD1","in_TEXCOORD2","in_TEXCOORD3"};
  for(size_t i=5;i<n;){const size_t len=code[i]>>16;if(!len||len>n-i)return {};
   const auto op=code[i]&65535u;
-  if(op==5&&len>=3){const char* name=reinterpret_cast<const char*>(&code[i+2]);for(unsigned j=0;j<6;j++){size_t lenName=std::strlen(labels[j])+1;if((len-2)*4>=lenName&&std::memcmp(name,labels[j],lenName)==0){vars[code[i+1]].type=uint8_t(j+1);break;}}}
+  if(op==5&&len>=3){const char* name=reinterpret_cast<const char*>(&code[i+2]);for(unsigned j=0;j<std::size(labels);j++){size_t lenName=std::strlen(labels[j])+1;if((len-2)*4>=lenName&&std::memcmp(name,labels[j],lenName)==0){vars[code[i+1]].type=uint8_t(j+1);break;}}}
   if(op==59&&len>=4&&code[i+3]==1)vars[code[i+2]].input=true;
   if(op==71&&len==4&&code[i+2]==30)vars[code[i+1]].loc=code[i+3];
   i+=len;}
@@ -5354,10 +5360,11 @@ SkinDrawLayout skinDrawLayout(const VkGraphicsPipelineCreateInfo& p,const std::a
   }else if(a.binding==1&&b.stride<=layout.attributes.bytes.size()){
    unsigned source=0,width=0;
    if(a.offset==0&&a.format==VK_FORMAT_R8G8B8A8_UNORM)width=4;
-   else if(a.format==VK_FORMAT_R32G32_SFLOAT&&(a.offset==4||a.offset==12)){source=a.offset;width=8;}
+   // Several input locations can alias the last UV pair. Preserve the pipeline's byte offsets.
+   else if(a.format==VK_FORMAT_R32G32_SFLOAT&&a.offset>=4&&a.offset<=layout.attributes.bytes.size()-8&&(a.offset-4)%8==0){source=a.offset;width=8;}
    else if(a.format==VK_FORMAT_R32G32_SFLOAT&&!a.offset&&semantics&&a.location<semantics->size()){
     const auto kind=(*semantics)[a.location];
-    if(kind==5||kind==6){source=kind==5?4:12;width=8;}
+    if(kind>=5&&kind<=8){source=4+8u*(kind-5);width=8;}
    }
    if(!width||a.offset+width>b.stride)return {};
    layout.attributes.stride=b.stride;
@@ -14089,8 +14096,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    if(needsPacked&&(plan.bindings&2)){
     const auto& attributes=layout->second.attributes;
-    if(!attributes.packed()&&!buffers.attributeBuffers.count(attributes)&&
-       !geometryRoom(d,uint64_t(profile.mesh->vertices)*attributes.stride+65536)){miss(SkinMiss::Resources);return;}
+    if(!attributes.packed(profile.mesh->attributeStride)&&!buffers.attributeBuffers.count(attributes)){
+     if(!attributes.fits(*profile.mesh)){miss(SkinMiss::Graphics);return;}
+     if(!geometryRoom(d,uint64_t(profile.mesh->vertices)*attributes.stride+65536)){miss(SkinMiss::Resources);return;}
+    }
     plan.newVertex[1]=skinAttributes(i->second.first,u,buffers,*profile.mesh,attributes);
     if(!plan.newVertex[1]){miss(SkinMiss::Resources);return;}
    }

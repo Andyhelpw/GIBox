@@ -3274,6 +3274,32 @@ static void vertexLayoutTrial(){
  auto uvOnly=skinDrawLayout(pipeline,&semantics);
  assert(uvOnly.bindings==3&&uvOnly.attributes.stride==8&&packSkinAttributes(mesh,uvOnly.attributes)[8]==25);
  assert(!skinDrawLayout(pipeline,nullptr).bindings);
+ {
+  // A wider model may use a narrow depth pass and duplicate the last UV at two shader locations.
+  ms::VulkanSkinPayload wide;wide.vertices=2;wide.attributeStride=28;
+  for(unsigned b=0;b<56;++b)wide.attributes.push_back(uint8_t(b+1));
+  auto narrow=packSkinAttributes(wide,packed.attributes);
+  assert(narrow.size()==24&&narrow[12]==29&&narrow[23]==40);
+  semantics[2]=7;
+  auto third=skinDrawLayout(pipeline,&semantics);
+  assert(packSkinAttributes(wide,third.attributes)[8]==49&&packSkinAttributes(mesh,third.attributes).empty());
+  std::array<VkVertexInputAttributeDescription,7> extended{{attributes[0],{1,2,VK_FORMAT_R32G32B32_SFLOAT,0},
+   {2,1,VK_FORMAT_R8G8B8A8_UNORM,0},{3,1,VK_FORMAT_R32G32_SFLOAT,4},{4,1,VK_FORMAT_R32G32_SFLOAT,12},
+   {5,1,VK_FORMAT_R32G32_SFLOAT,20},{6,1,VK_FORMAT_R32G32_SFLOAT,20}}};
+  vertex.pVertexAttributeDescriptions=extended.data();vertex.vertexAttributeDescriptionCount=extended.size();
+  bindings[1].stride=28;
+  for(unsigned history:{0u,40u}){
+   bindings[2].stride=history;auto layout=skinDrawLayout(pipeline,nullptr);
+   assert(layout.bindings==(history?7u:3u)&&layout.attributes.packed(wide.attributeStride));
+   assert(packSkinAttributes(wide,layout.attributes)==wide.attributes&&!layout.attributes.fits(mesh));
+  }
+  extended.back().offset=28;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  bindings[1].stride=36;auto four=skinDrawLayout(pipeline,nullptr);
+  assert(four.attributes.packed(36)&&!four.attributes.fits(wide));
+  extended.back().offset=24;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  extended.back().offset=28;extended.back().format=VK_FORMAT_R32G32_UINT;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  vertex.pVertexAttributeDescriptions=attributes.data();bindings[2].stride=0;
+ }
  bindings[1].stride=12;attributes[1]={6,1,VK_FORMAT_R8G8B8A8_UNORM,0};vertex.vertexAttributeDescriptionCount=attributes.size();
  bindings[0].stride=32;assert(!skinDrawLayout(pipeline,nullptr).bindings);bindings[0].stride=40;
  attributes[0].offset=12;assert(!skinDrawLayout(pipeline,nullptr).bindings);attributes[0].offset=0;

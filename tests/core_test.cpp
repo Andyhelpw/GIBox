@@ -23,7 +23,26 @@ static void floatAt(Bytes& b,size_t p,float f){std::memcpy(b.data()+p,&f,4);}
 Spec v2(){Spec s;s.version=2;s.variants="{\"vars\":[{\"name\":\"$halo\",\"values\":[0,1,3]},{\"name\":\"$legs\",\"values\":[0,1]}],\"default\":{\"$halo\":0,\"$legs\":1}}";
  s.draws={"[{\"start\":0,\"count\":3,\"material\":\"Material0\",\"slot\":0},{\"start\":0,\"count\":3,\"material\":\"Material0\",\"slot\":1,\"when\":{\"vars\":[\"$halo\",\"$legs\"],\"allow\":[[3,1]]}}]"};
  s.edit=[](std::string& j){replaceIn(j,"\"bones\":[\"BoneA\"]","\"bones\":[\"BoneA\"],\"parents\":[-1]");};return s;}
+static void vulkanUvPacking(){
+ PartFile part;auto& g=part.geo;g.n=2;g.positions.resize(24);g.normals.resize(24);g.uvs.assign(16,1);
+ part.weights.resize(64);part.channels={{".colors",Bytes(8,9)},{".tangents",Bytes(32)}};
+ auto pack=[&]{return packVulkanSkin(part,{},1,{},true,true);};
+ auto basic=pack();assert(basic.attributeStride==20&&basic.attributes.size()==40&&basic.attributes[32]==0);
+ part.channels.emplace_back(".uv2",Bytes(16,2));
+ part.channels.emplace_back(".uv3",Bytes(16,3));part.channels.back().second[8]=33;
+ auto third=pack();assert(third.attributeStride==28&&third.attributes.size()==56&&third.attributes[20]==3&&third.attributes[48]==33);
+ auto layer=std::make_shared<TransparencyFile>();static_cast<PartGeometry&>(*layer)=part;
+ layer->channels.emplace_back(".uv4",Bytes(16,4));part.transparency=layer;
+ auto both=pack();assert(both.attributeStride==36&&both.attributes.size()==144);
+ for(unsigned i=0;i<4;++i){
+  auto* a=both.attributes.data()+36*i;
+  assert(a[0]==9&&a[4]==1&&a[12]==2&&a[20]==(i%2?33:3)&&a[28]==(i<2?0:4));
+ }
+ layer->channels.back().second.pop_back();rejects(pack);
+ part.transparency.reset();part.channels.back().second.pop_back();rejects(pack);
+}
 int main(int argc,char**argv){
+ if(argc==1)vulkanUvPacking();
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}

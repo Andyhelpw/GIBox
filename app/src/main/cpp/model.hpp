@@ -600,15 +600,37 @@ inline std::set<std::string> materialsNeeded(const ModelFile& m,const Assignment
 // The verified Vulkan skinning shader takes the same weight and joint layout already produced by the
 // converter. The two vertex streams follow the captured Unity Vulkan layouts, not the imported DX bindings.
 struct VulkanSkinPayload {
+ // RGBA8 followed by up to four float2 UV sets. Keep the existing zero-filled UV1 for single-UV meshes.
+ static constexpr unsigned baseAttributeStride=20,maxAttributeStride=36;
+ unsigned attributeStride=baseAttributeStride;
  unsigned pcMatrixView=0;
  uint32_t vertices=0,indexBytes=2,requiredBones=0;Bytes rest,weights,attributes,indices;std::vector<Submesh> slots{Submesh{},Submesh{}};
 };
-inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
+struct VulkanAttributes {
+ const Bytes *color=nullptr,*tangent=nullptr;
+ std::array<const Bytes*,4> uv{};
+ unsigned stride=VulkanSkinPayload::baseAttributeStride;
+ explicit VulkanAttributes(const PartGeometry* part){
+  if(!part)return;
+  uv[0]=&part->geo.uvs;
+  for(const auto& c:part->channels){
+   if(c.first==".colors")color=&c.second;
+   else if(c.first==".tangents")tangent=&c.second;
+   else if(c.first==".uv2")uv[1]=&c.second;
+   else if(c.first==".uv3")uv[2]=&c.second;
+   else if(c.first==".uv4")uv[3]=&c.second;
+  }
+  for(unsigned i=0;i<uv.size();++i)if(uv[i]){
+   require(uv[i]->size()==size_t(part->geo.n)*8,"Vulkan：UV 通道长度无效");
+   stride=std::max(stride,4+8*(i+1));
+  }
+ }
+};
+inline void packVulkanVertices(const PartGeometry& part,const VulkanAttributes& attrs,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
  const auto& g=part.geo;const auto n=g.n;
- const Bytes *color=nullptr,*tangent=nullptr,*uv2=nullptr;
- for(const auto& c:part.channels){if(c.first==".colors")color=&c.second;if(c.first==".tangents")tangent=&c.second;if(c.first==".uv2")uv2=&c.second;}
- require(color&&tangent&&color->size()==size_t(n)*4&&tangent->size()==size_t(n)*16&&(!uv2||uv2->size()==size_t(n)*8)&&
-  g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&g.uvs.size()==size_t(n)*8&&part.weights.size()==size_t(n)*32,
+ const auto *color=attrs.color,*tangent=attrs.tangent;
+ require(color&&tangent&&color->size()==size_t(n)*4&&tangent->size()==size_t(n)*16&&
+  g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&part.weights.size()==size_t(n)*32,
   "Vulkan：缺少原着色器需要的顶点通道");
 
  if(part.pcMatrixView){
@@ -619,7 +641,8 @@ inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,s
  else{Skin skin{part.weights,part.used};remap(skin,mapping);out.weights=std::move(skin.data);}
  for(size_t i=0;i<n;i++){
   auto* p=out.rest.data()+40*(offset+i);std::memcpy(p,g.pos()+12*i,12);std::memcpy(p+12,g.norm()+12*i,12);std::memcpy(p+24,tangent->data()+16*i,16);
-  auto* a=out.attributes.data()+20*(offset+i);std::memcpy(a,color->data()+4*i,4);std::memcpy(a+4,g.uv()+8*i,8);if(uv2)std::memcpy(a+12,uv2->data()+8*i,8);
+  auto* a=out.attributes.data()+out.attributeStride*(offset+i);std::memcpy(a,color->data()+4*i,4);
+  for(unsigned j=0;j<attrs.uv.size();++j)if(attrs.uv[j])std::memcpy(a+4+8*j,attrs.uv[j]->data()+8*i,8);
   auto* w=out.weights.data()+32*(offset+i);
   for(size_t k=0;k<4;k++){
    const auto joint=u32(w+16+4*k);
@@ -640,9 +663,11 @@ inline VulkanSkinPayload packVulkanSkin(const PartFile& part,const Assignment& d
  require(n&&n<=model::maxVertices&&slots&&slots<=model::maxSlot,"Vulkan：网格或槽位数超限");
  require(!extra||(keepDrawRanges&&mapping.empty()),"Vulkan：独立透明几何需要实时索引与骨骼");
  VulkanSkinPayload out;out.vertices=n;out.slots.resize(slots);out.indexBytes=n>65535?4:2;
- out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*20);out.weights.reserve(size_t(n)*32);
- packVulkanVertices(part,out,0,mapping);
- if(extra&&extra->geo.n){packVulkanVertices(*extra,out,g.n,{});}
+ const VulkanAttributes base(&part),layer(extra);
+ out.attributeStride=std::max(base.stride,layer.stride);
+ out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*out.attributeStride);out.weights.reserve(size_t(n)*32);
+ packVulkanVertices(part,base,out,0,mapping);
+ if(extra&&extra->geo.n){packVulkanVertices(*extra,layer,out,g.n,{});}
  auto copyIndices=[&](const Geometry& mesh,uint32_t start,uint32_t count,uint32_t offset){
   require(start<=mesh.ni&&count<=mesh.ni-start,"Vulkan：绘制范围无效");
   for(uint32_t j=0;j<count;j++){
