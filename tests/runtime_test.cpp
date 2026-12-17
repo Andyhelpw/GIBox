@@ -102,7 +102,7 @@ Ptr classFromType(Ptr t,int init){assert(init==1&&load<uint8_t>(t+0xa)!=0);f->ty
 Ptr typeObject(Ptr t){if(t==f->kindClass("mesh")+0x98){if(!f->meshTypeObj){f->meshTypeObj=f->alloc(0x20);store<Ptr>(f->meshTypeObj+0x10,t);}return f->meshTypeObj;}
  if(t!=f->klass+0x98){for(const auto& k:f->kinds)if(t==k.second+0x98){auto& type=f->extraTypes[t];if(!type){type=f->alloc(0x20);store<Ptr>(type+0x10,t);}return type;}assert(false);}
  if(!f->typeObj){f->typeObj=f->alloc(0x20);store<Ptr>(f->typeObj+0x10,t);}return f->typeObj;}
-Ptr goOf(Ptr r,Ptr){assert(f->obj.at(r).kind=="renderer"||f->obj.at(r).kind=="transform"||f->obj.at(r).kind=="filter"||f->obj.at(r).kind=="rigidrenderer");auto it=f->goOfRenderer.find(r);if(it!=f->goOfRenderer.end())return it->second;Ptr g=f->object("gameobject","GO");f->goOfRenderer[r]=g;return g;}
+Ptr goOf(Ptr r,Ptr){assert(f->obj.at(r).kind=="group"||f->obj.at(r).kind=="renderer"||f->obj.at(r).kind=="transform"||f->obj.at(r).kind=="filter"||f->obj.at(r).kind=="rigidrenderer");auto it=f->goOfRenderer.find(r);if(it!=f->goOfRenderer.end())return it->second;Ptr g=f->object("gameobject","GO");f->goOfRenderer[r]=g;return g;}
 Ptr children(Ptr go,Ptr type,uint32_t inactive,Ptr){assert(f->obj.at(go).kind=="gameobject"&&type&&inactive==1);if(type!=f->typeObj){assert(type==f->extraTypes.at(f->kindClass("transform")+0x98));return f->array(8,f->rigidTransforms.size(),f->rigidTransforms.data());}f->childCalls++;auto& v=f->goChildren[go];return f->array(8,v.size(),v.data());}
 // Scripting::ScriptingWrapperFor: the managed object of a native one.
 Ptr wrapperFor(Ptr native){for(auto& kv:f->obj)if(kv.second.native==native)return kv.first;return 0;}
@@ -131,6 +131,13 @@ std::map<Ptr,Ptr> groupOnGo,groupsOf;
 std::map<Ptr,std::vector<Ptr>> lodLevels;
 unsigned lodWrites=0,lodApplies=0,lodImmediateCalls=0;
 bool lodReject=false;
+unsigned shiftedGroups=0;
+Ptr componentTransform(Ptr component,Ptr){return f->transformByGo[component];}
+bool shiftGroup(Ptr group,int32_t offset,Ptr){
+ assert(offset>0);auto& levels=lodLevels.at(group);auto original=levels;
+ for(size_t i=0;i<levels.size();i++)levels[i]=original.at(std::min(i+offset,levels.size()-1));
+ ++shiftedGroups;return true;
+}
 Ptr lodGroups(Ptr helper,Ptr){return groupsOf.at(helper);}
 int lodCount(Ptr group,Ptr){return int(lodLevels.at(group).size());}
 Ptr lodAt(Ptr group,int i,Ptr){return lodLevels.at(group).at(i);}
@@ -160,6 +167,8 @@ void lodPauseAt(Ptr l,int32_t level,Ptr){assert(f->obj.at(l).kind=="lodloader"&&
 void lodResumeFn(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");lodHeld[l]=0xff;}
 uint32_t lodLevelNow(Ptr l,Ptr){return lodNow[l];}
 Ptr resolve(abi::Offset o){switch(o){
+ case abi::lodShiftGroup:return reinterpret_cast<Ptr>(&shiftGroup);
+ case abi::uiComponentTransform:return reinterpret_cast<Ptr>(&componentTransform);
  case abi::lodGroups:return reinterpret_cast<Ptr>(&lodGroups);
  case abi::lodCount:return reinterpret_cast<Ptr>(&lodCount);
  case abi::lodAt:return reinterpret_cast<Ptr>(&lodAt);
@@ -597,7 +606,7 @@ int main(){
   for(int i=0;i<4;i++)tick();
   assert(meshOf(r)==low&&lodWrites==0); // no evidence yet
   lodLevels[group]={high,low,tail};
-  gpu.beforeAvatarLodShift(helper,1);
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
   const std::vector<Ptr> shifted{low,tail,tail};
   lodLevels[group]=shifted;lodLevels[other]=shifted;
   tick();
@@ -621,6 +630,64 @@ int main(){
   assert(meshOf(r)==low&&lodHeld[loader]==0&&lodLevels[group][0]==fresh);
   enable(true);tick();assert(meshOf(r)==fresh);
   gpu.shutdown();assert(meshOf(r)==low&&lodHeld[loader]==0&&f->handles==handles);
+  lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
+ }
+ { // Intercept the avatar's decision before any group is shifted. World identity may not exist yet.
+  const auto handles=f->handles;
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.allSkins=true;capture.skinMods={"Pre"};
+  const auto dir=root+"/lod-pre",shared=dir+"/"+pkg+"/GIBox";
+  Spec model;model.character(0);model.noSkeleton();model.edit=[](std::string& json){
+   json.insert(json.find(R"("names")"),R"("resourceOnly":true,"lodTargets":[{"id":10000107,"outfit":""}],)");
+   json.insert(json.find(R"("renderer")"),R"("sourceDraws":[{"ib":"abcd1234","slot":0}],)");
+  };
+  writeModel(shared+"/models/Pre",model);
+  assert(ms::readSummary(shared+"/models/Pre").lodTargets.size()==1);
+  ms::write(shared+"/skeleton-policy.json",R"({"models":{"sample":10000107,"other":10000108},"outfits":{},"builtin":[]})");
+  auto enable=[&](bool on){ms::write(shared+"/control.json",on?R"({"enabled":true,"selected":["Pre"]})":R"({"enabled":false,"selected":["Pre"]})");};
+  enable(true);
+  Ptr high=f->mesh("Body",24),low=f->mesh("Body_LOD1",12),tiny=f->mesh("Body_LOD2",6);
+  Ptr r=f->renderer(high),go=goOf(r,0),group=f->object("group","Body"),loader=f->object("lodloader","Test");
+  Ptr helper=f->object("helper","Visual"),list=f->alloc(0x28);
+  groupsOf[helper]=list;store<Ptr>(list+0x10,f->array(8,1,&group));store<int32_t>(list+0x18,1);
+  f->goOfRenderer[group]=go;lodOnGo[go]=loader;groupOnGo[go]=group;lodHeld[loader]=0;lodNow[loader]=0;
+  const std::vector<Ptr> original{high,low,tiny};
+  lodLevels[group]=original;
+  f->world(0);f->scene.clear();Runtime gpu(e,pkg,root+"/lod-pre-private",dir,false);
+  uint64_t now=50000000;auto tick=[&]{gpu.tick(now);now+=1100;};
+  for(int i=0;i<4;i++)tick();
+  assert(gpu.beforeAvatarLodShift(helper,1)==1); // no identity
+  f->transformByGo[helper]=f->object("transform","Avatar_Test_Other");
+  assert(gpu.beforeAvatarLodShift(helper,1)==1); // unrelated actor
+  f->transformByGo[helper]=f->object("transform","Avatar_Test_Sample(Clone)");
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&gpu.beforeAvatarLodShift(helper,-1)==-1);
+  assert(gpu.beforeAvatarLodShift(helper,1)==0&&gpu.beforeAvatarLodShift(helper,1)==0);
+  assert(shiftedGroups==0&&lodLevels[group]==original);
+  f->world(r);f->scene={r};tick();tick();
+  assert(meshOf(r)==high&&shiftedGroups==0);
+  enable(false);tick();tick();
+  assert(shiftedGroups==1&&meshOf(r)==low&&lodLevels[group]==std::vector<Ptr>({low,tiny,tiny}));
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
+  enable(true);tick();assert(meshOf(r)==high); // late activation uses captured source
+  enable(false);tick();assert(meshOf(r)==low&&shiftedGroups==1);
+  f->world(0);enable(true);tick();lodLevels[group]=original;
+  assert(gpu.beforeAvatarLodShift(helper,1)==0);
+  Ptr swapped=f->mesh("Body",32);lodLevels[group][0]=swapped;
+  enable(false);tick();assert(lodLevels[group][0]==swapped&&shiftedGroups==1);
+  enable(true);tick();lodLevels[group]=original;
+  Ptr second=f->object("group","Mask");
+  Ptr groups[]={group,second};lodLevels[second]={high,low};
+  store<Ptr>(list+0x10,f->array(8,2,groups));store<int32_t>(list+0x18,2);
+  assert(gpu.beforeAvatarLodShift(helper,1)==0);
+  capture.routesReady=false;tick();assert(shiftedGroups==1);
+  capture.routesReady=true;
+  ms::write(shared+"/control.json",R"({"enabled":true,"selected":[]})");tick();
+  assert(shiftedGroups==3&&lodLevels[group][0]==low&&lodLevels[second][0]==low);
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
+  store<int32_t>(list+0x18,1);
+  enable(true);tick();lodLevels[group]=original;
+  assert(gpu.beforeAvatarLodShift(helper,2)==0);
+  gpu.shutdown();assert(shiftedGroups==4&&lodLevels[group][0]==tiny&&f->handles==handles);
   lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
  }

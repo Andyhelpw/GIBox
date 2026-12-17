@@ -43,8 +43,10 @@ using AvatarLodShift=int32_t(*)(uintptr_t,uintptr_t);
 AvatarLodShift avatarLodShiftOriginal=nullptr;
 int32_t onAvatarLodShift(uintptr_t helper,uintptr_t method){
  const int32_t shift=avatarLodShiftOriginal(helper,method);
- // Awake consumes this result after the virtual call. Leave its decision intact.
- if(shift>0)if(auto* p=published.load(std::memory_order_acquire))p->beforeAvatarLodShift(helper,shift);
+ // Awake shifts all groups after this call. A zero result defers that whole operation.
+ if(shift>0){
+  if(auto* p=published.load(std::memory_order_acquire))return p->beforeAvatarLodShift(helper,shift);
+ }
  return shift;
 }
 // UID hiding (uid_hide.hpp): Text.set_text runs, then a Text that now shows a UID label is switched off; a Text laid
@@ -232,7 +234,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
   if(!codeMatches(image.base,entry))bootLog(pkg,"lod-source-disabled","角色降级入口校验失败，保留普通 LOD 固定");
   else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(entry.rva)),reinterpret_cast<dobby_dummy_func_t>(onAvatarLodShift),reinterpret_cast<dobby_dummy_func_t*>(&avatarLodShiftOriginal))!=0||!avatarLodShiftOriginal)
    bootLog(pkg,"lod-source-disabled","角色降级观察未安装，保留普通 LOD 固定");
-  else bootLog(pkg,"lod-source-ready","已启用角色原始 LOD 网格观察");
+  else bootLog(pkg,"lod-source-ready","已启用角色降级前的 LOD 目标检查");
  }
  // Camera opacity remains a passthrough until selected in Settings.
  if(ms::abi::found(ms::abi::at(ms::abi::cameraFadeSet))){

@@ -459,6 +459,7 @@ int main(int argc,char**argv){
    assert(abi::managerSlot==(global?0x93e0:0x9200)&&abi::entityVisual==(global?0x30:0x2f0));
    assert(abi::meshData==0x70&&abi::visualRenderers==0x68);
    assert(abi::managerLists.size()==12&&abi::managerIds.size()==5&&abi::entityIds.size()==12);
+   assert(abi::at(abi::lodShiftGroup)==(global?0x10f87eec:0x10f325b0));
    assert(abi::at(abi::avatarLodShift)==(global?0xa4ec0a0:0xa928924));
    assert(abi::at(abi::lodAt)==(global?0x1142c964:0x115b89a0));
    assert(abi::at(abi::lodApply)==(global?0x1142c940:0x115b897c));

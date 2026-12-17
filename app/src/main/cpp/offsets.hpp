@@ -131,7 +131,7 @@ enum Offset:uintptr_t {
  componentByName=0x9577674,lodPause=0x1352d114,lodResume=0x1352d11c,lodSelfPaused=0x1352d120,lodCurrent=0x1352d074,
  // Optional 7.4 APIs. The legacy CN profile uses the keys themselves as RVAs.
  avatarLodShift=notFound+1,lodGroups,lodCount,lodAt,lodSet,lodApply,lodImmediate,
- objectGetType,arrayCreate,arraySet,
+ objectGetType,arrayCreate,arraySet,lodShiftGroup,
  // JDIIHHFJKBM.AAKKKEMMMCA(this, ulong key, bool success, uint handle, GameObject asset, MethodInfo*): the game's async
  // model hand-off. In handoff-20377 (7 hand-offs, 5 characters, party screen / detail page) the asset arrived as an
  // inactive GameObject whose SkinnedMeshRenderers already had Mesh, materials and bones, on the Tick thread, and nothing
@@ -298,6 +298,8 @@ inline Profile makeProfile74(bool global){
   // MonoAvatarLodLevelDownHelper slot 4 and MonoLodLevelDownHelper.get_meshGroups.
   {avatarLodShift,         0x0a928924, 0x0a4ec0a0},
   {lodGroups,              0x10f327f0, 0x10f87c7c},
+  // MonoLodLevelDownHelper.Awake's per-group method (MiHoYoLodMeshGroup, int).
+  {lodShiftGroup,          0x10f325b0, 0x10f87eec},
   // MiHoYoLodMeshGroup and MiHoYoLodLoader (method indices 56754-55, 56757, 56783, 56777).
   {lodCount,               0x115b8984, 0x1142c948},
   {lodAt,                  0x115b89a0, 0x1142c964},
