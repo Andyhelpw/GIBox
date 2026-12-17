@@ -5639,12 +5639,32 @@ $choice = $choice + 1
  std::cout<<"Vulkan package scope: PASS (shared raw INI across geometry and textures, native skin evidence gate)\n";
 }
 #endif
+static void islandWindowTrial(){
+ constexpr uintptr_t base=0x40000000,reach=1u<<27;
+ IslandWindow both;both.intersect(base,base+reach-4,0);both.intersect(base+64,base+64-reach,32);
+ uint32_t word;
+ for(auto address:{both.low,both.high}){
+  assert(bTo(base,address,word)&&bTo(address+16,base+reach-4,word));
+  assert(bTo(base+64,address+32,word)&&bTo(address+48,base+64-reach,word));
+ }
+ assert(!bTo(both.low-4+16,base+reach-4,word)&&!bTo(both.high+4+48,base+64-reach,word));
+ for(size_t page:{4096u,16384u}){
+  // Only two one-page gaps, neither on the old 2 MiB grid. Lose the first to another mapping.
+  std::ostringstream data;data<<std::hex<<base<<"-"<<base+page<<" r-xp\n"
+   <<base+2*page<<"-"<<base+5*page<<" r--p\n"<<base+6*page<<"-"<<base+8*page<<" rw-p\n";
+  std::istringstream maps(data.str());std::vector<uintptr_t> visited;
+  assert(visitIslandGaps(maps,base,base+7*page,page,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
+  assert((visited==std::vector<uintptr_t>{base+page,base+5*page}));
+  std::istringstream full("40000000-40100000 r-xp\n");
+  assert(!visitIslandGaps(full,base,base+7*page,page,[](uintptr_t){assert(false);return false;}));
+ }
+}
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
- uint32_t* island=islandNear(stub);assert(island);std::string why;int hook=0,hook2=0;Redirect a,b;
+ islandWindowTrial();std::string why;uint32_t* island=islandNear(stub,plain,why);assert(island);int hook=0,hook2=0;Redirect a,b;
  assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
  assert(patch(island,{&a,&b},why)&&patches==2&&a.original==island+4&&b.original==island+12);
  assert(code[0]==0xD503245Fu&&(code[1]&0xFC000000u)==0x14000000u&&target(code[1],stub+4)==reinterpret_cast<uintptr_t>(island));   // landing pad kept, b -> island

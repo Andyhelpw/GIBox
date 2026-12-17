@@ -15,7 +15,10 @@
 // left alone and its first words are logged.
 #include "vk_capture.hpp"
 #include "dobby.h"
+#include <algorithm>
 #include <array>
+#include <cerrno>
+#include <fstream>
 #include "gimi_text.hpp"
 #include <atomic>
 #include <charconv>
@@ -14678,12 +14681,70 @@ bool isLanding(uint32_t w){return w==0xD503245Fu||w==0xD503249Fu||w==0xD50324DFu
 uintptr_t bTarget(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000){imm-=0x04000000;}return uintptr_t(int64_t(at)+imm*4);}
 bool bTo(uintptr_t from,uintptr_t to,uint32_t& out){int64_t d=int64_t(to)-int64_t(from);if(d%4||d<-(int64_t(1)<<27)||d>=(int64_t(1)<<27))return false;out=kB|(uint32_t(d/4)&0x03FFFFFFu);return true;}
 std::string instructionWords(uintptr_t at){char b[64];uint32_t w[3];std::memcpy(w,reinterpret_cast<const void*>(at),12);std::snprintf(b,sizeof b,"%08x %08x %08x",w[0],w[1],w[2]);return b;}
-// A page of ours within reach of a direct branch from near (no PROT_BTI: anything may land in it).
-uint32_t* islandNear(uintptr_t near){const size_t page=size_t(sysconf(_SC_PAGESIZE));
- for(int64_t mb=2;mb<=96;mb+=2)for(int sign:{-1,1}){uintptr_t hint=(uintptr_t(int64_t(near)+sign*mb*(int64_t(1)<<20)))&~uintptr_t(page-1);
-   void* p=mmap(reinterpret_cast<void*>(hint),page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);if(p==MAP_FAILED)continue;
-   int64_t d=int64_t(reinterpret_cast<uintptr_t>(p))-int64_t(near);if(d>-(int64_t(120)<<20)&&d<(int64_t(120)<<20))return static_cast<uint32_t*>(p);munmap(p,page);}
- return nullptr;}
+// The two loader stubs share one page. Both entry branches and both returns
+// must fit a signed imm26 scaled by four, including each slot's offset.
+struct IslandWindow {
+ int64_t low=0,high=INT64_MAX;
+ void intersect(int64_t site,int64_t target,int64_t slot){
+  constexpr int64_t reach=int64_t(1)<<27;
+  low=std::max({low,site-reach-slot,target-reach+4-slot-16});
+  high=std::min({high,site+reach-4-slot,target+reach-slot-16});
+ }
+ void includeStub(uintptr_t at,unsigned slot){
+  uint32_t first;std::memcpy(&first,reinterpret_cast<void*>(at),4);
+  const uintptr_t site=isB(first)?at:at+4;
+  uint32_t insn;std::memcpy(&insn,reinterpret_cast<void*>(site),4);
+  intersect(site,bTarget(insn,site),slot);
+ }
+};
+// The map is only a hint. A concurrent mapping may occupy a gap before
+// mmap runs. Never replace a mapping, and always check the returned address.
+template<class TryPage>
+bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,TryPage tryPage){
+ uintptr_t cursor=first;
+ std::string line;
+ while(cursor<=last&&std::getline(maps,line)){
+  unsigned long start,end;
+  if(std::sscanf(line.c_str(),"%lx-%lx",&start,&end)!=2||start>=end||end<=cursor)continue;
+  if(start>cursor&&start-cursor>=page){
+   const uintptr_t back=std::min(last,uintptr_t(start-page)&~uintptr_t(page-1));
+   if(tryPage(cursor)||(back>cursor&&tryPage(back)))return true;
+  }
+  if(end>last)return false;
+  cursor=(end+page-1)&~uintptr_t(page-1);
+ }
+ return cursor<=last&&tryPage(cursor);
+}
+uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note){
+ const long size=sysconf(_SC_PAGESIZE);
+ if(size<64||(size&(size-1))){note="系统页大小无效 "+std::to_string(size);return nullptr;}
+ const size_t page=size;
+ IslandWindow window;window.includeStub(gi,0);window.includeStub(gd,32);
+ const uintptr_t first=(uintptr_t(window.low)+page-1)&~uintptr_t(page-1);
+ note="页大小 "+std::to_string(page);
+ if(window.high<int64_t(first)){note+="，两个入口没有共同可达页";return nullptr;}
+ const uintptr_t last=uintptr_t(window.high)&~uintptr_t(page-1);
+ uint32_t* result=nullptr;
+ unsigned attempts=0,outside=0;int error=0;
+ auto tryPage=[&](uintptr_t hint){
+  ++attempts;
+  void* p=mmap(reinterpret_cast<void*>(hint),page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  if(p==MAP_FAILED){error=errno;return false;}
+  const uintptr_t address=reinterpret_cast<uintptr_t>(p);
+  if(!address||address<first||address>last){++outside;munmap(p,page);return false;}
+  result=static_cast<uint32_t*>(p);return true;
+ };
+ std::ifstream maps("/proc/self/maps");
+ if(maps&&visitIslandGaps(maps,first,last,page,tryPage))return result;
+ // Retain bounded probes when maps is unavailable or the snapshot raced.
+ const uintptr_t center=gi&~uintptr_t(page-1);
+ for(uintptr_t delta=page;delta<(1u<<27);delta+=2u<<20){
+  if(center>=delta&&center-delta>=first&&center-delta<=last&&tryPage(center-delta))return result;
+  if(center+delta>=first&&center+delta<=last&&tryPage(center+delta))return result;
+ }
+ note+="，尝试 "+std::to_string(attempts)+"，返回范围外 "+std::to_string(outside)+"，最后 mmap errno "+std::to_string(error);
+ return nullptr;
+}
 // The stub at `at`: [landing pad] b target. Fills island[0..4]: ldr x17, #8; br x17; .quad hook (where the stub's "b"
 // will go), then "b target" (the original, returned). The page must be writable; nothing in the stub is written here:
 // `site` and `jump` are the stub's branch and its new encoding, written by patch() once every entry is ready.
@@ -17505,12 +17566,15 @@ bool install(std::string& detail){
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
  auto shape=[](void* at){uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);return isB(w0)||(isLanding(w0)&&isB(w1));};
  if(!shape(gipa)||!shape(gdpa)){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
- uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa));if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，未写入";vkcap::tracker().installed(false,detail);return false;}
+ std::string pageInfo;
+ uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo);
+ if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，"+pageInfo+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  Redirect gi,gd;std::string why;
  if(!prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why)||!prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why)){
+  munmap(island,size_t(sysconf(_SC_PAGESIZE)));
   detail=why+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
  vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
  if(!patch(island,{&gi,&gd},why)){detail=why;vkcap::tracker().installed(false,detail);return false;}
- detail="vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
+ detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
 }
