@@ -9,6 +9,7 @@ int main(){
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  #define UP(F) load(up##F,"vk" #F)
+ UP(GetPhysicalDeviceMemoryProperties2);UP(EnumerateDeviceExtensionProperties);
  UP(CreateDevice);UP(GetDeviceQueue);UP(GetPhysicalDeviceMemoryProperties);UP(GetPhysicalDeviceQueueFamilyProperties);
  UP(GetPhysicalDeviceFormatProperties);UP(CreateImage);UP(GetImageMemoryRequirements);UP(BindImageMemory);
  UP(AllocateMemory);UP(FreeMemory);UP(CreateBuffer);UP(DestroyBuffer);UP(GetBufferMemoryRequirements);
@@ -39,6 +40,67 @@ int main(){
  VkQueue queue{};upGetDeviceQueue.load()(device,family,0,&queue);
  TintDevice dev;dev.skinVersion=T().skinVersion;
  upGetPhysicalDeviceMemoryProperties.load()(p,&dev.upload.memory);
+ {
+  TintDevice scene;auto& upload=scene.upload;
+  scene.shaders.physical=p;upload.memory=dev.upload.memory;
+  scene.budget.heap=uploadHeap(upload.memory);
+  scene.budget.driver=supportsMemoryBudget(p,pp.apiVersion);
+  updateDeviceBudget(scene,readHostMemory(),true);
+  constexpr uint64_t mib=1ull<<20;
+  const auto limit=scene.budget.limit;
+  std::cout<<"Vulkan memory: heap="<<scene.budget.heap<<" driver="<<scene.budget.driver<<" limit_MiB="<<(limit>>20)<<std::endl;
+  if(limit>=352*mib&&pp.limits.maxImageDimension2D>=2048){
+   constexpr unsigned count=18;
+   upload.images.resize(count);
+   auto file=std::make_shared<SkinImageFile>();file->dir="synthetic";
+   auto pixels=std::make_shared<ms::Texture>(ms::Texture{2048,2048,ms::Bytes(16*mib,0)});
+   auto demand=[&](unsigned i){
+    pixels->pixels[0]=uint8_t(i);
+    upload.readingIds={i};upload.decoded={{pixels,false}};
+    serviceSkinImages(device,queue,family,scene,{},limit);
+    assert(upload.fence&&vkWaitForFences(device,1,&upload.fence,VK_TRUE,5000000000ull)==VK_SUCCESS);
+    releaseUploadStaging(device,upload);
+    assert(skinImage(upload,i));
+   };
+   for(unsigned i=0;i<count;i++){
+    SkinImage asset{};asset.file=file;asset.ref.off=16*mib*i;asset.ref.len=16*mib;asset.ref.w=asset.ref.h=2048;
+    upload.assets.push_back(asset);upload.imageKeys.push_back(imageKey(asset));upload.protectedWarm.insert(i);
+    demand(i);
+   }
+   const auto peak=upload.imageBytes;const auto before=T().gpuEvictions.load();
+   upload.imageKeys.push_back(upload.imageKeys.front());upload.images.emplace_back();
+   assert(skinImage(upload,count)==upload.images.front().view&&upload.requested.empty());
+   assert(upload.imageBytes==peak&&upload.resident.size()==count);
+   for(unsigned i=0;i<600;i++){
+    ++upload.clock;
+    if(i%60==0)evictImages(device,scene,{},0,limit,true);
+   }
+   assert(peak>256*mib&&upload.imageBytes==peak&&T().gpuEvictions.load()==before);
+   evictImages(device,scene,{},0,160*mib);
+   assert(upload.imageBytes<=160*mib&&T().gpuEvictions.load()>before);
+   // Actual draws keep the surviving materials live while another pass
+   // repeatedly asks for an image that cannot coexist with them.
+   const auto pressure=T().gpuEvictions.load();
+   const auto remaining=upload.imageBytes;
+   auto original=std::move(sharedImages);sharedImages=upload.assets;
+   for(unsigned tick=0;tick<600;++tick){
+    ++upload.clock;
+    for(unsigned i=0;i<count;++i)skinImage(upload,i);
+    serviceSkinImages(device,queue,family,scene,{},remaining);
+    assert(!upload.reading.valid()&&upload.readingIds.empty()&&!upload.fence);
+    assert(upload.imageBytes==remaining&&T().gpuEvictions.load()==pressure);
+   }
+   assert(!upload.retryImage.empty());
+   sharedImages=std::move(original);
+   for(unsigned i=0;i<count;i++)if(!upload.images[i].view)demand(i);
+   assert(skinImage(upload,count)==upload.images.front().view&&upload.requested.empty());
+   assert(upload.imageBytes==peak&&upload.resident.size()==count);
+   std::cout<<"Vulkan residency PASS: images="<<count<<" peak_bytes="<<peak<<" idle_evictions=0 pressure_reuploads=0 pressure_evictions="
+            <<T().gpuEvictions.load()-before<<" restored_bytes="<<upload.imageBytes<<std::endl;
+   releaseUpload(device,upload);
+   assert(upload.imageBytes==0&&upload.resident.empty());
+  }else std::cout<<"Large residency trial skipped: insufficient device headroom"<<std::endl;
+ }
  load(gpuCmdDispatchIndirect,"vkCmdDispatchIndirect");
  load(gpuCmdFillBuffer,"vkCmdFillBuffer");
  load(gpuCmdCopyImage,"vkCmdCopyImage");

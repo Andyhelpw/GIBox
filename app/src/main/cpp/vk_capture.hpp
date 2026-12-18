@@ -2224,6 +2224,8 @@ public:
  std::atomic<int> textureUpload{0}; // 0 waiting, 1 queued on the only graphics queue, -1 failed
  std::atomic<bool> indexedDrawSeen{false};
  std::atomic<uint64_t> deviceCreates{0},queueSubmits{0};
+ std::atomic<uint64_t> gpuBudgetBytes{0};
+ std::atomic<bool> gpuBudgetFromDriver{false};
  std::atomic<uint64_t> gpuTextureBytes{0},gpuGeometryBytes{0},gpuEvictions{0},gpuDescriptorSets{0};
  std::atomic<uint64_t> temporaryAllocations{0},temporaryPeakBytes{0},temporaryBudgetFallbacks{0};
  std::atomic<uint64_t> computeDispatches{0},skinKernelDispatches{0},skinOutputCaptures{0};

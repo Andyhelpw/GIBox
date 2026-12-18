@@ -860,7 +860,9 @@ struct Runtime::Impl {
     log("vulkan-cache","贴图 "+std::to_string(capture.gpuTextureBytes.load(std::memory_order_relaxed)>>10)+" KiB，模型 "+
         std::to_string(capture.gpuGeometryBytes.load(std::memory_order_relaxed)>>10)+" KiB，描述符 "+
         std::to_string(capture.gpuDescriptorSets.load(std::memory_order_relaxed))+" 个，已回收贴图 "+
-        std::to_string(capture.gpuEvictions.load(std::memory_order_relaxed))+" 个");
+        std::to_string(capture.gpuEvictions.load(std::memory_order_relaxed))+" 个，动态总预算 "+
+        std::to_string(capture.gpuBudgetBytes.load(std::memory_order_relaxed)>>20)+" MiB（"+
+        (capture.gpuBudgetFromDriver.load(std::memory_order_relaxed)?"驱动与系统":"内存堆与系统")+"）");
     log("vulkan-temporary-images","allocations="+std::to_string(capture.temporaryAllocations.load(std::memory_order_relaxed))+
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));

@@ -3575,6 +3575,7 @@ drawindexedinstanced = auto
  };
  const auto expected=std::vector<uintptr_t>{34,204,204,2000,14,5,23,101,200,201};
  for(unsigned i=0;i<2;i++){
+  if(i==1)dev.demandOnlySkins.insert(1); // No reservation: still bind the resident material.
   call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
   assert(call==expected&&updates==5&&dispatches==2&&T().lightMapDraws==i+1);
  }
@@ -3583,9 +3584,11 @@ drawindexedinstanced = auto
  refreshWarmSelection(dev);
  assert(dev.upload.warm==std::set<unsigned>{1});
  assert((dev.upload.protectedWarm==std::set<unsigned>{0,1}));
+ dev.demandOnlySkins.insert(1);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{26226})&&dev.upload.requested==std::set<unsigned>{1});
  dev.upload.images[1].view=lightView;dev.upload.requested.clear();dev.upload.warm.clear();sharedImages.clear();
+ dev.demandOnlySkins.clear();
  // The same draw executor can select its model by a Vulkan shader and vertex upload without a PC IB rule.
  T().iniSkinRules.clear();
  const uint32_t code[]={0x07230203u,0x10000u,0u,8u,0u};const unsigned usedVertex=203;
@@ -4500,7 +4503,9 @@ static void ordinaryTextureTrial(){
  dev.shaders.cached.emplace(ShaderPipelines::Key{other,statePair,{}},
                             ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
  const auto draw=ms::vkcap::RenderDraw{false,12,1,0,0,0};
+ dev.demandOnlyTextures.insert(0);
  const auto waiting=planTextureDraw(command,draw);
+ dev.demandOnlyTextures.clear();
  assert(waiting&&waiting->skip&&waiting->before.size()==1);
  assert(dev.shaders.pending.size()==2);
  const auto& requested=dev.shaders.pending.back();
@@ -4843,6 +4848,9 @@ static void gpuLifetimeTrial(){
  upload.residentViews[idle]=&upload.resident.at(idleKey);
  upload.imageBytes=128;upload.protectedWarm={1};
  assert(skinImage(upload,0)==held);
+ assert(roomForLiveImages(dev,{},128)==64);
+ upload.clock+=30;
+ assert(roomForLiveImages(dev,{},128)==128);
  upload.clock++;
  upload.readingWarm=true;upload.readingIds={2};
  assert(discardColdBatch(upload,64,128)&&upload.readingIds.empty());
@@ -5402,12 +5410,28 @@ static void skinSubmissionTrial(){
  std::cout<<"Vulkan skin submit selection: PASS (ordered and swapped batches, previous pose, secondary, replay, overwrite and fallback)\n";
 }
 static void startupTextureBudgetTrial(){
+ constexpr uint64_t mib=1ull<<20;
+ const HostMemory ample{8192*mib,3072*mib};
+ assert(memoryTarget(ample,8192*mib,0,0,0)>512*mib);
+ assert(memoryTarget(ample,1024*mib,0,0,0)==256*mib);
+ assert(memoryTarget(ample,8192*mib,128*mib,1024*mib,896*mib)==128*mib);
+ assert(memoryTarget(ample,8192*mib,128*mib,1024*mib,1200*mib)==0);
+ assert(memoryTarget({},0,0,0,0)==unknownMemoryLimit);
+ assert(memoryTarget({8192*mib,2048*mib},8192*mib,0,0,0)==
+        memoryTarget({8192*mib,1748*mib},8192*mib,300*mib,0,0));
+ VkPhysicalDeviceMemoryProperties props{};
+ props.memoryTypeCount=3;props.memoryHeapCount=2;
+ props.memoryHeaps[0].size=1024*mib;props.memoryHeaps[1].size=8192*mib;
+ props.memoryTypes[0]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT,0};
+ props.memoryTypes[1]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,0};
+ props.memoryTypes[2]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,1};
+ assert(uploadHeap(props)==1);
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
  // A small successful attachment must not cancel the larger pending output.
  {
   const bool previous=tracker.hotReload;tracker.hotReload=true;
-  TintDevice scene;scene.upload.imageBytes=gpuBudget-(1u<<20);
+  TintDevice scene;scene.upload.imageBytes=scene.budget.limit-(1u<<20);
   assert(!geometryRoom(scene,4u<<20));
   assert(geometryRoom(scene,65536)&&scene.upload.meshDemand==(4u<<20));
   scene.upload.imageBytes-=4u<<20;
@@ -5424,21 +5448,73 @@ static void startupTextureBudgetTrial(){
  tracker.renderMods={"Texture"};tracker.setRenderReplacement(true,tracker.renderMods,"original");
  TintDevice dev;
  dev.skin.profiles.resize(sharedSkins.size());dev.upload.images.resize(sharedImages.size());
+ dev.upload.memory=props;dev.budget.heap=uploadHeap(props);
+ updateDeviceBudget(dev,{8192*mib,832*mib},true);
+ assert(dev.budget.limit==192*mib);
  refreshWarmSelection(dev);
  assert((dev.upload.warm==std::set<unsigned>{2,3,4})&&dev.upload.warm==dev.upload.protectedWarm);
  assert(dev.skinPreload.size()==3);
  sharedImages[0].ref.len=170ull<<20;
  dev.warmDirty=true;
- dev.upload.requested={0,1};
  refreshWarmSelection(dev);
- assert(dev.oversizedSkins==Profiles{0}&&dev.upload.requested.empty()&&!dev.upload.warm.count(0));
+ assert(dev.demandOnlySkins==Profiles{0}&&dev.upload.overBudget.empty()&&!dev.upload.warm.count(0));
+ requestSkinImages(dev,{0});assert(dev.upload.requested.empty());
+ // A large archive is not itself a draw. A 170 MiB pass can run at 192 MiB,
+ // a 234 MiB pass cannot, and another pass can still request a shared ID.
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,0);skinImage(dev.upload,1);
+ }
+ assert(dev.upload.requested.empty());
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,0);skinImage(dev.upload,0);
+ }
+ assert(dev.upload.requested==Profiles{0});
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,1);skinImage(dev.upload,0);
+ }
+ assert(dev.upload.requested==Profiles{0});
+ dev.upload.requested.clear();
+ // Restore the entire 342 MiB working set without toggling the catalog.
+ updateDeviceBudget(dev,ample);refreshWarmSelection(dev);
+ assert(dev.demandOnlySkins.empty()&&dev.upload.overBudget.empty());
+ assert((dev.upload.warm==std::set<unsigned>{0,1,2,3,4}));
+ const auto steady=dev.budget.limit;
+ updateDeviceBudget(dev,{8192*mib,3060*mib});
+ assert(dev.budget.limit==steady&&!dev.warmDirty);
+ updateDeviceBudget(dev,{8192*mib,832*mib});refreshWarmSelection(dev);
+ assert(dev.demandOnlySkins==Profiles{0});
+ // References to one resource count once, but different generations cannot alias.
+ {
+  auto& upload=dev.upload;
+  const ImageKey key{"scene","revision","texture.json","1",0,0,0,0,false,false,0,0,""};
+  upload.imageKeys={key,key};
+  assert(missingWarmBytes(upload,{0,1},{})==170*mib);
+  {DrawImageDemand pass(dev,true);skinImage(upload,0);skinImage(upload,1);}
+  assert((upload.requested==Profiles{0,1}));upload.requested.clear();
+  assert(missingWarmBytes(upload,{1},{key})==0);
+  std::get<1>(upload.imageKeys[1])="changed";
+  assert(missingWarmBytes(upload,{0,1},{})==234*mib);
+  upload.imageKeys.clear();
+ }
+ // A budget drop between catalog construction and publication cannot
+ // deadlock hot reload waiting for two copies to be resident together.
+ {
+  TintDevice staged;staged.budget.limit=192*mib;staged.upload.imageBytes=128*mib;
+  staged.upload.assets={sharedImages[0]};staged.upload.images.resize(1);
+  auto next=std::make_shared<StagedCatalog>();
+  staged.preparingCatalog=next;staged.preparedImages.insert(0);
+  auto prior=std::atomic_exchange(&stagedCatalog,next);
+  serviceStagedCatalog({},staged);
+  assert(next->gpuPrepared&&staged.preparedImages.empty()&&staged.upload.warm.empty());
+  std::atomic_store(&stagedCatalog,prior);
+ }
  // Packed menu images are admitted as a complete working set, independently of the oversized model.
  sharedImages.resize(7);dev.upload.images.resize(7);
  sharedImages[5].ref.len=1u<<20;sharedImages[6].ref.len=1u<<20;
  sharedSkins[0].presentImages={5,6};
  dev.warmDirty=true;refreshWarmSelection(dev);
  assert((dev.upload.presentWarm==std::set<unsigned>{5,6}));
- assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.oversizedSkins==Profiles{0});
+ assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.demandOnlySkins==Profiles{0});
  SkinImage model;
  model.ref={1024,1024,0,ms::textureBytes(1024,1024,11),11,ms::TextureColor::Srgb};
  model.ref.gpu={{"gpu/full-rgba.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::Rgba8}};
