@@ -4835,6 +4835,22 @@ static void gpuLifetimeTrial(){
  evictImages(device,dev,{},0,128,true);assert(upload.images[0].view==held);
  evictImages(device,dev,{},64,64);
  assert((destroyedViews==std::vector<VkImageView>{idle,held})&&freed==1&&destroyedBuffers==1&&upload.imageBytes==0);
+ // A cold prefetch must not evict the active scene.
+ upload.images={{fake<VkImage>(8007),{},held,64},{fake<VkImage>(8008),{},idle,64}};
+ upload.resident.emplace(heldKey,ResidentImage{upload.images[0],20});
+ upload.resident.emplace(idleKey,ResidentImage{upload.images[1],10});
+ upload.residentViews[held]=&upload.resident.at(heldKey);
+ upload.residentViews[idle]=&upload.resident.at(idleKey);
+ upload.imageBytes=128;upload.protectedWarm={1};
+ assert(skinImage(upload,0)==held);
+ upload.clock++;
+ upload.readingWarm=true;upload.readingIds={2};
+ assert(discardColdBatch(upload,64,128)&&upload.readingIds.empty());
+ assert(!discardColdBatch(upload,64,128));
+ evictImages(device,dev,{},64,128);
+ assert(upload.images[0].view==held&&!upload.images[1].view);
+ evictImages(device,dev,{},64,64);
+ assert(upload.imageBytes==0);
  const auto textBuffer=fake<VkBuffer>(8018);
  {
   auto asset=std::make_shared<IniGeometry>();
@@ -5330,6 +5346,12 @@ static void skinSubmissionTrial(){
  auto epoch=tracker.skinHostEpoch.load();
  submittedCommand(queue,first,true,epoch);
  check({{consumer}},true,queue);
+ // Menu staging mappings have no access to this pose.
+ tracker.mapped(9555,0,hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9555);
+ check({{consumer}},true,queue);
+ tracker.freedMemory(9555);
  VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,nullptr,consumer,1};
  VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,0,nullptr,1,&commandInfo,0,nullptr};
  resolveSkinSubmit2(queue,1,&submit);
@@ -5345,6 +5367,13 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  check({{first},{consumer}},true,queue);
  tracker.unmapped(9530);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.skinHostEpoch.fetch_add(1);
+ check({{consumer}},true,queue); // producer ran after the last unmap
+ tracker.mapped(9530,0,hostOutput.size(),hostOutput.data());
+ tracker.unmapped(9530);
+ check({{consumer}},false,queue); // a short write window invalidates this pose
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  // Another frame has a different mapped range even while the previous command is in flight.
  check({{consumer}},true,queue);
@@ -5375,6 +5404,16 @@ static void skinSubmissionTrial(){
 static void startupTextureBudgetTrial(){
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
+ // A small successful attachment must not cancel the larger pending output.
+ {
+  const bool previous=tracker.hotReload;tracker.hotReload=true;
+  TintDevice scene;scene.upload.imageBytes=gpuBudget-(1u<<20);
+  assert(!geometryRoom(scene,4u<<20));
+  assert(geometryRoom(scene,65536)&&scene.upload.meshDemand==(4u<<20));
+  scene.upload.imageBytes-=4u<<20;
+  assert(geometryRoom(scene,4u<<20)&&!scene.upload.meshDemand);
+  tracker.hotReload=previous;
+ }
  tracker.skinMods={"Large","Medium","Small"};
  tracker.setSkinReplacement(true,true,tracker.skinMods);
  sharedSkins[0].images={0,1};sharedSkins[1].images={2,~0u};sharedSkins[2].images={3,~0u};

@@ -874,12 +874,22 @@ struct Runtime::Impl {
     for(const auto& miss:capture.takeSkinLayouts())if(miss.profile<capture.skinMods.size())
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){
-     draws[capture.skinMods[i]]+=capture.profileDraws[i].load(std::memory_order_relaxed);
+     const auto total=capture.profileDraws[i].load(std::memory_order_relaxed);
+     draws[capture.skinMods[i]]+=total;
+     if(i<capture.partMisses.size()){
+      auto& part=capture.partMisses[i];
+      const auto resources=part.resources.exchange(0),pose=part.pose.exchange(0),budget=part.budget.exchange(0);
+      const auto current=part.current.exchange(0),previous=part.previous.exchange(0),host=part.host.exchange(0);
+      if(resources||pose||budget||current||previous)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
+       " draws_total="+std::to_string(total)+" resources="+std::to_string(resources)+" pose="+std::to_string(pose)+
+       " output_budget="+std::to_string(budget)+" gate_current="+std::to_string(current)+
+       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host));
+     }
      if(const auto bones=capture.skinBoneErrors[i].exchange(0,std::memory_order_relaxed))
       log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，未确认 PC 矩阵读取范围或额外矩阵来源，保留原版绘制");
     }
     std::string models;for(const auto& entry:draws)models+=(models.empty()?"；":"，")+entry.first+" "+std::to_string(entry.second);
-    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证","实时矩阵范围与已验证的 PC 视图不符"};
+    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证","实时矩阵范围与已验证的 PC 视图不符","蒙皮输出等待显存","蒙皮输出分配失败","蒙皮描述符分配失败"};
     static_assert(std::size(reasons)==unsigned(vkcap::SkinMiss::Total));
     for(size_t i=0;i<std::size(reasons);i++){
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);

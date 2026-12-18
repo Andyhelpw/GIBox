@@ -376,7 +376,7 @@ struct ShaderDrawSample {
  std::shared_ptr<const std::vector<uint32_t>> compute{};
  std::optional<EvidenceCall> evidence{};
 };
-enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,Total};
+enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
 enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Coverage,Total};
 enum class SkinBranch : unsigned {IniParams,ImageCopy,BufferCopy,Clear,Output,Compute,TexFx,Total};
 inline constexpr const char* skinBranchNames[]={"customshader_iniparams","image_copy","buffer_copy","clear","attachment_binding","customshader_compute","texfx_layers"};
@@ -694,7 +694,7 @@ private:
  std::unordered_map<uint64_t,MemoryBindings> bindingsByMemory;
  // Keep a conservative envelope until free, including mappings that have
  // since been removed. Unrelated suballocations outside it cannot alias a host write.
- struct HostSpan {uint64_t first=UINT64_MAX,end=0;};
+ struct HostSpan {uint64_t first=UINT64_MAX,end=0,changed=0;};
  std::unordered_map<uint64_t,HostSpan> mappedMemory;
  bool hostExposed(const Buffer& buffer,const ResourceBinding& range)const{
   if(!buffer.bound||buffer.generation!=range.generation||!range.size||range.offset>=buffer.size||
@@ -2075,10 +2075,23 @@ public:
   if(!last)return {};
   return SkinInputIdentity{range.generation,last->serial,range.size,{},range.offset};
  }
- bool skinHostMapped(const ResourceBinding& range){
+ struct SkinMapping {bool exposed=true,live=true;uint64_t changed=0;};
+ SkinMapping skinMapping(const ResourceBinding& range){
   std::lock_guard<std::mutex> lock(m);
   const auto at=buffers.find(range.handle);
-  return at==buffers.end()||hostExposed(at->second,range);
+  if(at==buffers.end())return {};
+  const auto& b=at->second;
+  if(!hostExposed(b,range))return {false,false,0};
+  const auto history=mappedMemory.find(b.memory);
+  if(history==mappedMemory.end()||!b.bound||range.generation!=b.generation)return {};
+  const auto active=maps.find(b.memory);
+  const auto first=b.memoryOffset+range.offset;
+  const bool live=active!=maps.end()&&active->second.offset<first+range.size&&
+     (first<=active->second.offset||first-active->second.offset<active->second.size);
+  return {true,live,history->second.changed};
+ }
+ bool skinHostMapped(const ResourceBinding& range){
+  return skinMapping(range).exposed;
  }
  uint64_t skinCommittedWrite(const ResourceBinding& range,uint64_t recordedWriter,bool allowMapped=false){
   std::lock_guard<std::mutex> lock(m);
@@ -2185,6 +2198,17 @@ public:
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
+ struct PartMisses {
+  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0};
+ };
+ std::deque<PartMisses> partMisses;
+ void notePartMiss(unsigned profile,SkinMiss reason){
+  if(profile>=partMisses.size())return;
+  auto& part=partMisses[profile];
+  if(reason==SkinMiss::Resources)part.resources.fetch_add(1,std::memory_order_relaxed);
+  if(reason==SkinMiss::Pose)part.pose.fetch_add(1,std::memory_order_relaxed);
+  if(reason==SkinMiss::OutputBudget)part.budget.fetch_add(1,std::memory_order_relaxed);
+ }
  std::deque<std::array<std::atomic<uint64_t>,unsigned(SkinPhase::Total)>> skinTimes;
  void noteSkinTime(unsigned profile,SkinPhase phase){
   if(profile>=skinTimes.size())return;
@@ -2207,7 +2231,9 @@ public:
  std::array<std::atomic<uint64_t>,2> tintDraws{},tintMisses{};
  std::atomic<uint64_t> skinDispatches{0};
  std::atomic<uint64_t> skinCrossDraws{0};
- std::atomic<uint64_t> skinHostEpoch{1};
+ // Host completion and mapping lifetimes are independent. Mapping an unrelated
+ // staging allocation does not let the CPU modify a live skin output.
+ std::atomic<uint64_t> skinHostEpoch{1},skinMapEpoch{1};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
@@ -2265,7 +2291,7 @@ public:
  void publishRegistration(Registration next,const std::vector<uint32_t>& hashes){
   std::lock_guard<std::mutex> l(m);
   static_cast<Registration&>(*this)=std::move(next);
-  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
+  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();partMisses.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
   resizeProfileStats();
   replaceDrawHashes(hashes);
  }
@@ -2274,7 +2300,7 @@ public:
    renderDraws.emplace_back(0);renderedUi.emplace_back(0);renderedOriginalIni.emplace_back(false);
   }
   while(profileDraws.size()<skinMods.size()){
-   profileDraws.emplace_back(0);skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
+   profileDraws.emplace_back(0);partMisses.emplace_back();skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
    for(auto& time:skinTimes.back()){time.store(0,std::memory_order_relaxed);}
   }
  }
@@ -2414,13 +2440,16 @@ public:
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
-  skinHostEpoch.fetch_add(1,std::memory_order_release);
   auto& span=mappedMemory[memory];
+  span.changed=1+skinMapEpoch.fetch_add(1,std::memory_order_release);
   span.first=std::min(span.first,offset);
   span.end=std::max(span.end,size>UINT64_MAX-offset?UINT64_MAX:offset+size);
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
- void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);skinHostEpoch.fetch_add(1,std::memory_order_release);}
+ void unmapped(uint64_t memory){
+  std::lock_guard<std::mutex> l(m);
+  if(maps.erase(memory))mappedMemory[memory].changed=1+skinMapEpoch.fetch_add(1,std::memory_order_release);
+ }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);
