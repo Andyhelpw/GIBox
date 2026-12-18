@@ -659,13 +659,22 @@ int main(){
   assert(gpu.beforeAvatarLodShift(helper,1)==1); // no identity
   f->transformByGo[helper]=f->object("transform","Avatar_Test_Other");
   assert(gpu.beforeAvatarLodShift(helper,1)==1); // unrelated actor
-  f->transformByGo[helper]=f->object("transform","Avatar_Test_Sample(Clone)");
+  f->transformByGo[helper]=f->object("transform","Avatar_Test_Sample_Manekin(Clone)");
+  f->goOfRenderer[f->transformByGo[helper]]=go;
+  lodHeld[loader]=1;lodNow[loader]=1;
   assert(gpu.beforeAvatarLodShift(helper,0)==0&&gpu.beforeAvatarLodShift(helper,-1)==-1);
+  assert(lodHeld[loader]==0&&lodNow[loader]==0); // zero-shift preview, no published player and no tick
+  tick();assert(lodHeld[loader]==0);
+  lodHeld[loader]=1;lodNow[loader]=1; // game reuses this loader on re-entry
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&lodHeld[loader]==0);
   assert(gpu.beforeAvatarLodShift(helper,1)==0&&gpu.beforeAvatarLodShift(helper,1)==0);
   assert(shiftedGroups==0&&lodLevels[group]==original);
   f->world(r);f->scene={r};tick();tick();
   assert(meshOf(r)==high&&shiftedGroups==0);
+  f->world(0);tick();tick();assert(lodHeld[loader]==0); // party temporarily hides the player
+  f->world(r);tick();assert(lodHeld[loader]==0&&meshOf(r)==high);
   enable(false);tick();tick();
+  assert(lodHeld[loader]==1);
   assert(shiftedGroups==1&&meshOf(r)==low&&lodLevels[group]==std::vector<Ptr>({low,tiny,tiny}));
   assert(gpu.beforeAvatarLodShift(helper,1)==1);
   enable(true);tick();assert(meshOf(r)==high); // late activation uses captured source

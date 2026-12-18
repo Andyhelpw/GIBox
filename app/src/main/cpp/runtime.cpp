@@ -1408,7 +1408,11 @@ struct Runtime::Impl {
   }catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return root;}
  // The avatar of the character controlled in the world, from its renderers ("" while it has none).
  std::string controlledAvatar(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=avatarIdentity(r);if(!a.empty())return a;}}catch(const std::exception&){}return {};}
- std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);if(!root)return {};auto n=meshName(name(root));if(n.compare(0,7,"avatar_")!=0)return {};return n.substr(0,n.find("_manekin"));}
+ std::string avatarPrefab(Ptr component){
+  auto key=meshName(name(component));
+  return key.compare(0,7,"avatar_")==0?key.substr(0,key.find("_manekin")):std::string{};
+ }
+ std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);return root?avatarPrefab(root):std::string{};}
  std::string rendererName(Ptr r){auto key=std::make_pair(r,load<Ptr>(r+0x10));if(auto* hit=rendererNames.find(key))return *hit;return rendererNames.put(key,name(r));}
  // Models imported without a bone library: the first renderer whose skeleton chain carries the model's
  // character name and whose renderer name is the part's group defines the part's target (world character first).
@@ -1594,6 +1598,7 @@ struct Runtime::Impl {
  };
  struct LodPin {
   uint32_t handle=0;Ptr native=0;int held=-1;std::string where;
+  unsigned earlyId=0;std::string earlyPrefab;
   std::map<Ptr,Ptr> renderers;
   std::map<Ptr,LodRepair> repairs;
   std::map<Ptr,Ptr> verified;
@@ -1639,12 +1644,12 @@ struct Runtime::Impl {
  }
  // The helper runs before the world entity is published. Resolve its own
  // prefab through the same outfit policy as previews, never the previous player.
- std::string lodAvatarName(Ptr component){
-  auto own=meshName(name(component));
-  if(outfitName(own)&&previewId(own))return own;
+ std::string lodAvatarName(Ptr component,Ptr& root){
+  auto own=avatarPrefab(component);
+  if(outfitName(own)&&previewId(own)){root=component;return own;}
   auto t=e.get(abi::uiComponentTransform,component);
   for(unsigned i=0;i<12&&alive(t);i++,t=e.get(abi::getParent,t)){
-   auto key=meshName(name(t));if(outfitName(key)&&previewId(key))return key;
+   auto key=avatarPrefab(t);if(outfitName(key)&&previewId(key)){root=t;return key;}
   }
   return {};
  }
@@ -1672,6 +1677,52 @@ struct Runtime::Impl {
   }
   return false;
  }
+ // Awake can precede publication of the controlled entity. Own the loader
+ // independently of the current world renderer list until the MOD is disabled.
+ bool holdLod(Ptr loader,const std::string& where,Ptr renderer=0,unsigned id=0){
+  if(!alive(loader))return false;
+  auto it=lodPins.find(loader);
+  if(it!=lodPins.end()&&!lodSame(loader,it->second.native))return false;
+  if(it!=lodPins.end()&&id){
+   const int held=lodHeldLevel(loader);
+   if(held==-2)return false;
+   if(held!=0){
+    it->second.held=held;
+    e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));
+   }
+  }
+  if(it==lodPins.end()){
+   if(id&&lodPins.size()>=32)return false;
+   const int held=lodHeldLevel(loader);
+   if(held==-2)return false;
+   LodPin pin;pin.held=held;pin.native=load<Ptr>(loader+0x10);pin.where=where;
+   pin.handle=e.call<uint32_t>(abi::pin,loader,2,Ptr(0));require(pin.handle!=0,"无法固定加载器引用");
+   const auto handle=pin.handle;
+   try{it=lodPins.emplace(loader,std::move(pin)).first;}
+   catch(...){e.call<void>(abi::unpin,handle);throw;}
+   try{if(held!=0)e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));}
+   catch(...){lodPins.erase(it);e.call<void>(abi::unpin,handle);throw;}
+   log(id?"lod-early":"lod-pin",where+"：请求 LOD0，原固定等级 "+std::to_string(held));
+  }
+  auto& pin=it->second;
+  if(renderer)pin.renderers.insert_or_assign(renderer,load<Ptr>(renderer+0x10));
+  if(id){
+   pin.earlyId=id;pin.earlyPrefab=where;pin.retry=0;
+   lodPinAt=0;
+  }
+  return true;
+ }
+ void earlyLod(Ptr root,unsigned id,const std::string& avatar){
+  if(!alive(root))return;
+  auto go=e.get(abi::gameObject,root);if(!alive(go))return;
+  Owned tmp;
+  try{
+   auto type=managedName("MiHoYoLodLoader");pin(tmp,type);
+   auto loader=e.call<Ptr>(abi::componentByName,go,type,Ptr(0));
+   if(!holdLod(loader,avatar,0,id))log("lod-early-wait",avatar+"：加载器尚未就绪，等待世界渲染器");
+  }catch(...){freeOwned(tmp);throw;}
+  freeOwned(tmp);
+ }
  struct DeferredLodGroup {
   Ptr group=0,native=0;
   std::vector<Ptr> levels;
@@ -1694,11 +1745,11 @@ struct Runtime::Impl {
  }
  bool deferAvatarLod(Ptr helper,int shift,Ptr array,unsigned count){
   if(!ctl.enabled||!bonePolicy||!lodApiReady()||(!e.resolver&&!abi::found(abi::at(abi::lodShiftGroup))))return false;
-  auto avatar=lodAvatarName(helper);
+  Ptr root=0;auto avatar=lodAvatarName(helper,root);
   if(avatar.empty()){
    for(unsigned i=0;i<count;i++){
     auto group=load<Ptr>(array+0x20+i*sizeof(Ptr));if(!alive(group))continue;
-    auto key=lodAvatarName(group);if(key.empty())continue;
+    auto key=lodAvatarName(group,root);if(key.empty())continue;
     if(!avatar.empty()&&key!=avatar)return false;
     avatar=key;
    }
@@ -1707,6 +1758,9 @@ struct Runtime::Impl {
   if(!lodTarget(id,&avatar)){
    log("lod-allow",name(helper)+" prefab="+avatar+" id="+std::to_string(id)+"：未确认启用中的模型，保留游戏降级");return false;
   }
+  try{earlyLod(root,id,avatar);}
+  catch(const std::exception& ex){log("lod-early-wait",avatar+"："+ex.what());}
+  if(!shift||!count)return false;
   // Awake has one return value for the entire list. Defer only if the whole
   // operation can be replayed on the exact groups, including unrenamed parts.
   // The helper can be destroyed immediately after Awake. Key by the pinned first group.
@@ -1774,7 +1828,8 @@ struct Runtime::Impl {
  }
  // Preserve the original mesh evidence for late activation and older profiles.
  bool beforeAvatarLodShift(Ptr helper,int shift){
-  if(!alive(helper)||shift<=0||shift>=32||!lodGroupApi())return false;
+  if(!alive(helper)||shift<0||shift>=32||!lodGroupApi())return false;
+  if(!shift)return deferAvatarLod(helper,0,0,0);
   Ptr list=e.get(abi::lodGroups,helper);
   if(!list)return false;
   auto count=load<uint32_t>(list+0x18);auto array=load<Ptr>(list+0x10);
@@ -2038,7 +2093,8 @@ struct Runtime::Impl {
     }
     lodSearched.erase(r);pin.verified.erase(r);it=pin.renderers.erase(it);
    }
-   if(pin.renderers.empty()){drop.push_back(loader);continue;}
+   const bool owned=pin.earlyId&&(!capture.routesReady.load(std::memory_order_acquire)||lodTarget(pin.earlyId,&pin.earlyPrefab));
+   if(pin.renderers.empty()&&!owned){drop.push_back(loader);continue;}
    if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native){for(auto& [renderer,native]:pin.renderers){(void)native;lodSearched.erase(renderer);}drop.push_back(loader);continue;}
    try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}}
    catch(const std::exception& ex){log("lod-pin-error",pin.where+"："+ex.what());}
@@ -2048,15 +2104,11 @@ struct Runtime::Impl {
    // Found: not searched again for this renderer; none yet (the loader may come with the model later): again in 30 s.
    lodSearched[r]={native,~0ull};
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
-    for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
-     const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     if(held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+"：无法确认游戏原来固定的 LOD");lodSearched[r].second=now+30000;continue;}
-     LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
-     p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
-     try{if(held!=0)e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
-     lodPins.emplace(l,std::move(p));
-     log("lod-pin",where+(held==0?"：游戏已请求 LOD0，核对实际网格":"：已请求 LOD0，结束后恢复")+
-         (before<=7?"，原等级 "+std::to_string(before):""));}}
+    for(auto& [l,where]:loaders){
+     if(holdLod(l,where,r))continue;
+     if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+"：无法确认游戏原来固定的 LOD");
+     lodSearched[r].second=now+30000;
+    }}
    catch(const std::exception& ex){lodSearched[r].second=now+30000;log("lod-pin-error",rendererName(r)+"："+ex.what());}}
   for(auto& [loader,owner]:lodPins){
    try{verifyLodMeshes(now,loader,owner);}
@@ -2137,7 +2189,10 @@ struct Runtime::Impl {
     if(perfReportAt){log("vulkan-perf",perf.report());}
     perfReportAt=now+5000;
    }
-   tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();ch=current();tickPhase="骨骼库与预览";
+   tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();
+   const auto previous=ch;ch=current();
+   if(previous.entity!=ch.entity||previous.config!=ch.config)lodPinAt=0;
+   tickPhase="骨骼库与预览";
    if(ch.config!=shownCharacter){shownCharacter=ch.config;log("character",ch.entity?std::to_string(ch.config):std::string("无"));}
    if(!externalVulkan)routeVulkanKeys(ctl,keySeen);
    try{textureDiagTick(now);}catch(const std::exception& ex){log("texture-diag-unsupported",std::string("本轮诊断中止：")+ex.what());}
@@ -2173,7 +2228,7 @@ Runtime::Runtime(Engine e,std::string pkg,std::string priv,std::string media,boo
 Runtime::~Runtime()=default; // Engine cleanup requires shutdown() on the game thread; the worker is joined here.
 void Runtime::tick(uint64_t now){p->tick(now);}
 int32_t Runtime::beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept{
- try{if(shift>0&&p->tickTid.load()==threadId()&&!p->inTick&&p->beforeAvatarLodShift(helper,shift))return 0;}
+ try{if(shift>=0&&p->tickTid.load()==threadId()&&!p->inTick&&p->beforeAvatarLodShift(helper,shift))return 0;}
  catch(const std::exception& ex){p->log("lod-source-error",ex.what());}
  return shift;
 }

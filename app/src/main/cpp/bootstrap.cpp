@@ -43,8 +43,8 @@ using AvatarLodShift=int32_t(*)(uintptr_t,uintptr_t);
 AvatarLodShift avatarLodShiftOriginal=nullptr;
 int32_t onAvatarLodShift(uintptr_t helper,uintptr_t method){
  const int32_t shift=avatarLodShiftOriginal(helper,method);
- // Awake shifts all groups after this call. A zero result defers that whole operation.
- if(shift>0){
+ // A preview can request zero shift but still have a distance-driven loader.
+ if(shift>=0){
   if(auto* p=published.load(std::memory_order_acquire))return p->beforeAvatarLodShift(helper,shift);
  }
  return shift;
