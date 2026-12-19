@@ -711,6 +711,36 @@ int main(){
   enable(true);tick();lodLevels[group]=original;
   assert(gpu.beforeAvatarLodShift(helper,2)==0);
   gpu.shutdown();assert(shiftedGroups==4&&lodLevels[group][0]==tiny&&f->handles==handles);
+  // No model.json, character hint, hash collection or existing world entity.
+  // A registered material segment must preempt the first downgrade on its
+  // exact outfit only. Replacing the program must release the previous pin.
+  const auto paintDir=root+"/lod-paint",paintShared=paintDir+"/"+pkg+"/GIBox";
+  std::filesystem::create_directories(paintShared);
+  ms::write(paintShared+"/skeleton-policy.json",R"({"models":{"sample":10000107,"other":10000108},"outfits":{},"builtin":[]})");
+  ms::write(paintShared+"/control.json",R"({"enabled":true,"selected":["Paint"]})");
+  ms::write(paintShared+"/device-hashes.json",R"({"format":"gibox-hash-map","version":1,"meshes":[
+   {"ib":"abcd1234","mesh":"Body","avatar":"avatar_test_sample","vertices":24,"submeshes":[[0,12],[12,18]]},
+   {"ib":"1234aaaa","mesh":"Body_LOD1","avatar":"avatar_test_sample","vertices":12,"submeshes":[[0,6]]}
+]})");
+  capture.allSkins=false;capture.renderTextures=true;capture.renderMods={"Paint"};
+  capture.textureLodSegments["Paint"]={{"abcd1234",12,15},{"abcd1234",6,0},{"1234aaaa",0,6}};
+  capture.textureLodSegments["Off"]={{"abcd1234",0,0}};++capture.registryVersion;
+  Runtime paint(e,pkg,root+"/lod-paint-private",paintDir,false);
+  lodLevels[group]=original;lodHeld[loader]=1;lodNow[loader]=1;
+  for(int i=0;i<4;i++){paint.tick(now);now+=1100;}
+  assert(paint.beforeAvatarLodShift(helper,1)==1);
+  capture.textureLodSegments["Paint"]={{"abcd1234",12,0}};++capture.registryVersion;
+  auto sample=f->transformByGo[helper];
+  f->transformByGo[helper]=f->object("transform","Avatar_Different_Sample");
+  assert(paint.beforeAvatarLodShift(helper,1)==1);
+  f->transformByGo[helper]=sample;
+  assert(paint.beforeAvatarLodShift(helper,1)==0&&lodHeld[loader]==0);
+  paint.tick(now);now+=1100;assert(lodHeld[loader]==0);
+  capture.textureLodSegments.clear();++capture.registryVersion;
+  paint.tick(now);now+=1100;
+  assert(lodHeld[loader]==1&&shiftedGroups==5&&paint.beforeAvatarLodShift(helper,1)==1);
+  paint.shutdown();assert(f->handles==handles);
+  capture.renderTextures=false;capture.renderMods.clear();
   lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
  }

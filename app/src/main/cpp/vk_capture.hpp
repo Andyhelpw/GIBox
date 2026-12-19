@@ -228,7 +228,10 @@ struct SkinFrameSelection {
  bool allows(unsigned profile)const{return profile>=excluded.size()||!excluded[profile];}
  unsigned resolve(unsigned profile)const{return profile<profiles.size()?profiles[profile]:profile;}
 };
+struct TextureLodSegment {std::string ib;uint32_t first,count;};
 struct Registration {
+ // Only explicit index-buffer segments of registered texture programs.
+ std::map<std::string,std::vector<TextureLodSegment>> textureLodSegments;
  std::vector<std::string> skinMods,renderMods;
  std::unordered_map<uint32_t,SkinRoute> skinRoutes;
  std::unordered_map<uint32_t,std::vector<IniSkinRule>> iniSkinRules;

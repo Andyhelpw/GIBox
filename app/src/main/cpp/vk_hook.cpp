@@ -16621,6 +16621,7 @@ struct TextureImport {
   return role=="diffuse"?0:role=="lightmap"?1:role=="normal"?2:role=="ramp"?3:-1;
  }
  TextureProgram program;
+ std::vector<vkcap::TextureLodSegment> lodSegments;
  std::vector<std::string> skipped;
  unsigned imageBase;
  std::vector<SkinImage> pending;
@@ -17168,6 +17169,8 @@ struct TextureImport {
    if(row.type==Json::String&&!row.string.empty())packedHashes.insert(migoto::lower(row.string));
   }
   originalIni(doc,parsed,libraries,packedHashes);
+  std::set<std::string> packedImages;
+  for(const auto& image:parsed.textures)packedImages.insert(migoto::lower(image.resource));
   auto rules=parsed.doc.rules;
   std::stable_sort(rules.begin(),rules.end(),[](const auto& a,const auto& b){return std::tie(a.priority,a.section)<std::tie(b.priority,b.section);});
   auto append=[&](const texdiag::Rule& rule,TextureRoute route,const std::string& semanticRole){
@@ -17215,14 +17218,23 @@ struct TextureImport {
   const auto& descriptors=doc.at("diag").at("rules").array;
   for(const auto& rule:rules){
    if(rule.textures.empty()||packedHashes.count(migoto::lower(rule.hash)))continue;
+   // Public CommandLists can bind even when the compatibility material
+   // parser cannot translate the rule. Keep only registered IB segments.
+   const auto hash=vkcap::drawHash(rule.hash);
+   const bool original=program.original&&hash&&program.original->hashes.count(*hash);
+   auto recordSegment=[&]{
+    if(rule.kind!="segment"||!rule.gpu.empty()||!hash||rule.first<0||rule.first>UINT32_MAX||
+       rule.count==0||rule.count < -1||rule.count>UINT32_MAX)return;
+    if(std::any_of(rule.textures.begin(),rule.textures.end(),[&](const auto& binding){
+     return packedImages.count(migoto::lower(binding.resource));
+    }))lodSegments.push_back({migoto::lower(rule.hash),uint32_t(rule.first),rule.count<0?0u:uint32_t(rule.count)});
+   };
+   if(original)recordSegment();
    if(!rule.draws.empty()){
     skipped.push_back(rule.section+"：纯贴图段含几何绘制");continue;
    }
    const bool textureTarget=std::all_of(rule.textures.begin(),rule.textures.end(),[](const auto& binding){return binding.slot=="this";});
-   if(rule.kind=="hash-unknown"&&program.original){
-    const auto hash=vkcap::drawHash(rule.hash);
-    if(hash&&program.original->hashes.count(*hash))continue;
-   }
+   if(rule.kind=="hash-unknown"&&original)continue;
    if(rule.gpu.empty()&&rule.kind=="hash-unknown"&&!rule.pcHasIb&&!rule.pcTextures.empty()&&
       textureTarget){
     for(const auto& use:rule.pcTextures){
@@ -17234,6 +17246,7 @@ struct TextureImport {
     const auto entry=std::find_if(descriptors.begin(),descriptors.end(),[&](const auto& source){return texdiag::str(source,"section")==rule.section;});
     require(entry!=descriptors.end(),"纯贴图绘制规则缺失");
     append(rule,textureRoute(*entry,rule.kind=="glider-owner"),{});
+    if(!original)recordSegment();
    });
   }
  }
@@ -18025,6 +18038,10 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    catalog.images.insert(catalog.images.end(),in.pending.begin(),in.pending.end());
    in.program.resourceVersion=nextResourceVersion.fetch_add(1,std::memory_order_relaxed);
    if(in.program.original&&doc.at("gpuOrder").type==Json::Array){in.program.bundleSession=session;}
+   if(!in.lodSegments.empty()){
+    auto& segments=catalog.textureLodSegments[name];
+    segments.insert(segments.end(),in.lodSegments.begin(),in.lodSegments.end());
+   }
    catalog.renderMods.push_back(name);catalog.textures.push_back(std::move(in.program));
    if(catalog.textures.back().original&&catalog.textures.back().original->shaderRegex){
     notes.push_back(name+"："+texFxTransparencyStatus);
@@ -18283,6 +18300,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
  }
  dst.skinMods.insert(dst.skinMods.end(),pkg.skinMods.begin(),pkg.skinMods.end());
  dst.renderMods.insert(dst.renderMods.end(),pkg.renderMods.begin(),pkg.renderMods.end());
+ dst.textureLodSegments.insert(pkg.textureLodSegments.begin(),pkg.textureLodSegments.end());
  dst.images.insert(dst.images.end(),pkg.images.begin(),pkg.images.end());
  dst.probes.insert(dst.probes.end(),pkg.probes.begin(),pkg.probes.end());
  dst.notes.insert(dst.notes.end(),pkg.notes.begin(),pkg.notes.end());
