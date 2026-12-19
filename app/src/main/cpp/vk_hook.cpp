@@ -138,9 +138,10 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdCopyImageToBuffer) X(CmdCopyImageToBuffer2) X(CmdCopyImageToBuffer2KHR) X(CmdCopyQueryPoolResults) \
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR) \
  X(CmdDispatchBase) X(CmdDispatchBaseKHR) X(MapMemory2) X(MapMemory2KHR) X(UnmapMemory2) X(UnmapMemory2KHR)
-#define SKIN_GLOBAL_ACCESS(X) X(QueueWaitIdle) X(DeviceWaitIdle) X(GetEventStatus) X(GetQueryPoolResults) \
+#define SKIN_GLOBAL_ACCESS(X) X(QueueWaitIdle) X(DeviceWaitIdle) X(GetEventStatus) \
  X(WaitSemaphores) X(WaitSemaphoresKHR) X(GetSemaphoreCounterValue) X(GetSemaphoreCounterValueKHR)
-#define SKIN_HOST_ACCESS(X) SKIN_GLOBAL_ACCESS(X) X(GetFenceStatus) X(WaitForFences) \
+#define SKIN_QUERIES(X) X(CmdWriteTimestamp) X(CmdWriteTimestamp2) X(CmdWriteTimestamp2KHR) X(DestroyQueryPool)
+#define SKIN_HOST_ACCESS(X) SKIN_GLOBAL_ACCESS(X) SKIN_QUERIES(X) X(GetQueryPoolResults) X(GetFenceStatus) X(WaitForFences) \
  X(FlushMappedMemoryRanges) X(InvalidateMappedMemoryRanges)
 #define SKIN_EVENT_WAITS(X) X(CmdWaitEvents) X(CmdWaitEvents2) X(CmdWaitEvents2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
@@ -190,6 +191,7 @@ std::atomic<BindIndexRange> gpuCmdBindIndexBuffer2{nullptr},gpuCmdBindIndexBuffe
 std::atomic<PFN_vkCmdSetScissorWithCount> gpuCmdSetScissorWithCount{nullptr};
 std::atomic<PFN_vkCmdSetScissorWithCountEXT> gpuCmdSetScissorWithCountEXT{nullptr};
 using ms::vkcap::ResourceKind;
+using ms::vkcap::SkinSync;
 using ms::vkcap::ResourceBinding;
 namespace customShader=ms::vkshader;
 namespace attachments=ms::vkattachments;
@@ -460,7 +462,7 @@ struct SkinSubmitStamp {
   serial(epoch?1+nextSkinSubmit.fetch_add(1,std::memory_order_relaxed):0){}
 };
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported=true,SkinSubmitStamp stamp={});
-void resolveSkinSubmit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* p);
+void resolveSkinSubmit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* p,uint64_t serial=0);
 void restoreSkinGate(VkCommandBuffer command);
 SkinSubmitStamp skinSubmitHostEpoch(uint32_t n,const VkSubmitInfo2* p);
 void rememberSkinFence(VkQueue queue,VkFence fence,SkinSubmitStamp stamp);
@@ -477,13 +479,13 @@ void serviceUploads(VkQueue queue);
 ::VkResult resourceOnQueueSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2* p,VkFence f){
  if(T().renderTextures){serviceUploads(q);}
  const auto epoch=skinSubmitHostEpoch(n,p);
- resolveSkinSubmit2(q,n,p);
+ resolveSkinSubmit2(q,n,p,epoch.serial);
  return resourceSubmitted2(q,gpuQueueSubmit2.load()(q,n,p,f),n,p,epoch,f);
 }
 ::VkResult resourceOnQueueSubmit2KHR(VkQueue q,uint32_t n,const VkSubmitInfo2* p,VkFence f){
  if(T().renderTextures){serviceUploads(q);}
  const auto epoch=skinSubmitHostEpoch(n,p);
- resolveSkinSubmit2(q,n,p);
+ resolveSkinSubmit2(q,n,p,epoch.serial);
  return resourceSubmitted2(q,gpuQueueSubmit2KHR.load()(q,n,p,f),n,p,epoch,f);
 }
 
@@ -711,6 +713,9 @@ uint64_t consumedSkinVertices(const SkinUses& uses){
  return count;
 }
 struct PublicRecording;
+using SkinQuery=std::pair<VkQueryPool,uint32_t>;
+constexpr size_t maxSkinQueries=8192;
+std::atomic<bool> skinQueriesSeen{false};
 struct TintCmd {
  VkCommandPool pool{};
  VkCommandBufferLevel level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -734,6 +739,8 @@ struct TintCmd {
  std::unique_ptr<SkinGateRecording> skinGates{};
  std::shared_ptr<PublicRecording> publicRecording{};
  bool waitsForHost=false;
+ std::vector<SkinQuery> skinQueries{};
+ bool opaqueSkinQueries=false;
  SkinUses skinUses{};
  std::set<uint64_t> skinCatalogs{};
  std::set<VkBuffer> gpuBuffers{};
@@ -1940,7 +1947,9 @@ struct TintDevice {
  bool singleSkinQueue=false;
  bool trackedSkinHostAccess=false;
  std::map<VkFence,uint64_t> skinFences;
- uint64_t skinFenceThrough=0;
+ uint64_t skinFenceThrough=0,skinQueryThrough=0;
+ bool trackSkinQueries=false;
+ std::map<SkinQuery,uint64_t> skinQuerySubmits;
  std::vector<std::shared_ptr<SkinGatePage>> skinGatePages;
  SkinUses submittedSkinUses;
  CommandPins cachedPins;
@@ -4371,6 +4380,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
   device.shaders.physical=p;
   device.singleSkinQueue=c->queueCreateInfoCount==1&&c->pQueueCreateInfos&&
    c->pQueueCreateInfos[0].queueCount==1&&!c->pQueueCreateInfos[0].flags;
+  device.trackSkinQueries=gpuCmdWriteTimestamp.load()&&gpuDestroyQueryPool.load();
   device.trackedSkinHostAccess=gpuGetFenceStatus.load()&&gpuWaitForFences.load()&&gpuQueueWaitIdle.load()&&
    gpuDeviceWaitIdle.load()&&gpuGetEventStatus.load()&&gpuGetQueryPoolResults.load()&&gpuCmdWaitEvents.load()&&
    gpuFlushMappedMemoryRanges.load()&&gpuInvalidateMappedMemoryRanges.load();
@@ -4387,6 +4397,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
       (ext=="VK_KHR_timeline_semaphore"&&(!gpuWaitSemaphoresKHR.load()||!gpuGetSemaphoreCounterValueKHR.load()))){
     device.trackedSkinHostAccess=false;
    }
+   if(ext=="VK_KHR_synchronization2"&&!gpuCmdWriteTimestamp2KHR.load())device.trackSkinQueries=false;
    if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
    if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
    if(ext=="VK_NV_fragment_shading_rate_enums"){device.shaders.alternateFragmentRate=true;}
@@ -4406,6 +4417,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
   device.shaders.storageLimit=properties.limits.maxStorageBufferRange;
   if(c->pEnabledFeatures)device.shaders.enabledFeatures=*c->pEnabledFeatures;
   std::copy_n(properties.limits.maxComputeWorkGroupCount,3,device.shaders.computeGroupLimit.begin());
+  if(properties.apiVersion>=VK_API_VERSION_1_3&&!gpuCmdWriteTimestamp2.load())device.trackSkinQueries=false;
   if(properties.apiVersion>=VK_API_VERSION_1_3&&(!gpuCmdCopyBuffer2.load()||!gpuCmdCopyImageToBuffer2.load())){
    device.trackedBufferWriters=false;
   }
@@ -4468,15 +4480,19 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
  const auto result=upAllocateMemory.load()(device,info,allocator,memory);
  if(result!=VK_SUCCESS||!info||!memory)return result;
  const auto* next=static_cast<const VkBaseInStructure*>(info->pNext);
- if((T().publicAudit.enabled||T().observeUniforms.load(std::memory_order_relaxed)||T().observeAtlases.load(std::memory_order_relaxed))&&(!next||
+ const bool observe=T().publicAudit.enabled||T().observeUniforms.load(std::memory_order_relaxed)||T().observeAtlases.load(std::memory_order_relaxed);
+ if((T().allSkins||observe)&&(!next||
     (next->sType==VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO&&!next->pNext))){
   tintObserve([&](auto& state){
    const auto found=state.devices.find(device);
    if(found==state.devices.end()||!found->second.trackedBufferWriters)return;
    const auto& types=found->second.upload.memory;
    constexpr auto flags=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-   if(info->memoryTypeIndex<types.memoryTypeCount&&(types.memoryTypes[info->memoryTypeIndex].propertyFlags&flags)==flags)
-    T().allocatedCoherent(gpuHandle(*memory));
+   if(info->memoryTypeIndex>=types.memoryTypeCount)return;
+   const auto props=types.memoryTypes[info->memoryTypeIndex].propertyFlags;
+   if((props&flags)==flags){if(observe)T().allocatedCoherent(gpuHandle(*memory));}
+   else if(T().allSkins&&found->second.trackedSkinHostAccess&&(props&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+    T().allocatedExplicitFlush(gpuHandle(*memory));
   });
  }
  if(!next||next->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO||next->pNext)return result;
@@ -4682,9 +4698,12 @@ uint64_t submittedSkinRevision(const TintState& state,const TintDevice& dev,VkQu
  // Check map/unmap since the producer was submitted, not since the buffer
  // was created. An old unmap cannot validate a previously exposed pose.
  if(mapping.exposed&&mapping.changed>proof.stamp.mapping)return reject(Host::Mapping);
- if(hostMapped&&proof.stamp.serial<=dev.skinFenceThrough)return reject(Host::Fence);
- if(hostMapped&&(!proof.stamp.sync||proof.stamp.sync!=T().skinHostEpoch.load(std::memory_order_acquire))){
-  return reject(Host::Sync);
+ // A non-coherent allocation needs an explicit flush to make host writes
+ // available. Its mapped byte ranges are checked above, even after unmap.
+ if(hostMapped&&!mapping.explicitFlush){
+  if(proof.stamp.serial<=dev.skinFenceThrough)return reject(Host::Fence);
+  if(proof.stamp.serial<=dev.skinQueryThrough)return reject(Host::Query);
+  if(!proof.stamp.sync||proof.stamp.sync!=T().skinHostEpoch.load(std::memory_order_acquire))return reject(Host::Sync);
  }
  if(proof.execution!=T().skinCommittedWrite(need.range,source->second.outputIdentity.revision,allowMapped)){
   failure=Order::Overwritten;return 0;
@@ -4721,12 +4740,25 @@ void restoreSkinGate(VkCommandBuffer command){
   for(auto& gate:recording->gates)applySkinGate(*recording->page,gate,false);
  });
 }
-void resolveSkinSubmission(VkQueue queue,const std::vector<SkinSubmitCommand>& batch){
+// Timestamp availability only proves progress up to the submit which
+// wrote that query. Record before entering the driver, including resubmits.
+void stageSkinQueries(TintDevice& device,const TintCmd& cmd,uint64_t serial){
+ if(!device.trackSkinQueries||!device.singleSkinQueue||!device.trackedSkinHostAccess)return;
+ if(cmd.opaqueSkinQueries){device.skinQuerySubmits.clear();return;}
+ if(device.skinQuerySubmits.size()+cmd.skinQueries.size()>maxSkinQueries)device.skinQuerySubmits.clear();
+ for(const auto& key:cmd.skinQueries)device.skinQuerySubmits.insert_or_assign(key,serial);
+}
+void resolveSkinSubmission(VkQueue queue,const std::vector<SkinSubmitCommand>& batch,uint64_t serial=0){
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  tintObserve([&](auto& state){
   const auto target=state.queues.find(queue);
   for(size_t i=0;i<batch.size();++i){
    const auto found=state.commands.find(batch[i].command);
+   if(serial&&target!=state.queues.end()&&skinQueriesSeen.load(std::memory_order_relaxed)){
+    auto& device=state.devices.at(target->second.first);
+    if(found==state.commands.end()||found->second.first!=target->second.first)device.skinQuerySubmits.clear();
+    else stageSkinQueries(device,found->second.second,serial);
+   }
    if(found==state.commands.end())continue;
    auto& recording=found->second.second.skinGates;
    if(!recording||recording->submitted)continue;
@@ -4751,14 +4783,14 @@ void resolveSkinSubmission(VkQueue queue,const std::vector<SkinSubmitCommand>& b
   }
  });
 }
-void resolveSkinSubmit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* p){
- if(!activeSkinGateRecordings.load(std::memory_order_relaxed))return;
+void resolveSkinSubmit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* p,uint64_t serial){
+ if(!activeSkinGateRecordings.load(std::memory_order_relaxed)&&!skinQueriesSeen.load(std::memory_order_relaxed))return;
  std::vector<SkinSubmitCommand> batch;
  for(uint32_t i=0;p&&i<n;i++)for(uint32_t j=0;j<p[i].commandBufferInfoCount;j++){
   const auto& info=p[i].pCommandBufferInfos[j];
   batch.push_back({info.commandBuffer,!p[i].flags&&info.deviceMask<=1,p[i].waitSemaphoreInfoCount!=0});
  }
- resolveSkinSubmission(queue,batch);
+ resolveSkinSubmission(queue,batch,serial);
 }
 bool supportedSkinSubmit(const VkSubmitInfo& submit){
  for(auto* next=static_cast<const VkBaseInStructure*>(submit.pNext);next;next=next->pNext){
@@ -4784,9 +4816,89 @@ void noteSkinHostWait(VkCommandBuffer command){
   if(found!=state.commands.end()){found->second.second.waitsForHost=true;}
  });
 }
+// A GPU-only dependency cannot expose the mapped output to a host signal.
+bool skinMayWaitForHost(uint32_t,const VkEvent*,VkPipelineStageFlags src,VkPipelineStageFlags,
+                        uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){
+ return (src&VK_PIPELINE_STAGE_HOST_BIT)!=0;
+}
+bool skinMayWaitForHost(uint32_t n,const VkEvent*,const VkDependencyInfo* info){
+ if(!info)return true;
+ for(uint32_t i=0;i<n;i++){
+  const auto& dep=info[i];
+  if(dep.pNext||(!dep.memoryBarrierCount&&!dep.bufferMemoryBarrierCount&&!dep.imageMemoryBarrierCount))return true;
+  auto unknown=[](uint32_t count,const auto* barriers){
+   for(uint32_t j=0;j<count;j++){
+    if(!barriers||barriers[j].pNext||(barriers[j].srcStageMask&VK_PIPELINE_STAGE_2_HOST_BIT))return true;
+   }
+   return false;
+  };
+  if(unknown(dep.memoryBarrierCount,dep.pMemoryBarriers)||unknown(dep.bufferMemoryBarrierCount,dep.pBufferMemoryBarriers)||
+     unknown(dep.imageMemoryBarrierCount,dep.pImageMemoryBarriers))return true;
+ }
+ return false;
+}
 template<auto& Call,class... Args>void skinWaitEvents(VkCommandBuffer command,Args... args){
- noteSkinHostWait(command);
+ if(skinMayWaitForHost(args...))noteSkinHostWait(command);
  Call.load()(command,args...);
+}
+void recordSkinQuery(const TintDevice& dev,TintCmd& cmd,VkQueryPool pool,uint32_t index){
+ if(!dev.trackSkinQueries||!dev.singleSkinQueue||!dev.trackedSkinHostAccess)return;
+ if(cmd.skinQueries.size()>=maxSkinQueries){cmd.opaqueSkinQueries=true;return;}
+ cmd.skinQueries.emplace_back(pool,index);
+ skinQueriesSeen.store(true,std::memory_order_release);
+}
+void recordSkinTimestamp(VkCommandBuffer command,VkQueryPool pool,uint32_t index){
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at!=state.commands.end())recordSkinQuery(state.devices.at(at->second.first),at->second.second,pool,index);
+ });
+}
+void resourceOnCmdWriteTimestamp(VkCommandBuffer command,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t index){
+ recordSkinTimestamp(command,pool,index);
+ gpuCmdWriteTimestamp.load()(command,stage,pool,index);
+}
+void resourceOnCmdWriteTimestamp2(VkCommandBuffer command,VkPipelineStageFlags2 stage,VkQueryPool pool,uint32_t index){
+ recordSkinTimestamp(command,pool,index);
+ gpuCmdWriteTimestamp2.load()(command,stage,pool,index);
+}
+void resourceOnCmdWriteTimestamp2KHR(VkCommandBuffer command,VkPipelineStageFlags2 stage,VkQueryPool pool,uint32_t index){
+ recordSkinTimestamp(command,pool,index);
+ gpuCmdWriteTimestamp2KHR.load()(command,stage,pool,index);
+}
+void forgetSkinQueries(VkDevice device,VkQueryPool pool){
+ tintObserve([&](auto& state){
+  auto& queries=state.devices.at(device).skinQuerySubmits;
+  queries.erase(queries.lower_bound({pool,0}),queries.upper_bound({pool,UINT32_MAX}));
+ });
+}
+void resourceOnDestroyQueryPool(VkDevice device,VkQueryPool pool,const VkAllocationCallbacks* allocator){
+ forgetSkinQueries(device,pool);
+ gpuDestroyQueryPool.load()(device,pool,allocator);
+}
+void completeSkinQueries(VkDevice device,VkQueryPool pool,uint32_t first,uint32_t count){
+ bool known=false;
+ if(!count)return;
+ if(count<=maxSkinQueries&&first<=UINT32_MAX-(count-1))tintObserve([&](auto& state){
+  auto& dev=state.devices.at(device);
+  if(!dev.singleSkinQueue||!dev.trackedSkinHostAccess||!dev.trackSkinQueries)return;
+  auto it=dev.skinQuerySubmits.lower_bound({pool,first});
+  uint64_t through=0;
+  for(uint32_t i=0;i<count;i++,++it){
+   if(it==dev.skinQuerySubmits.end()||it->first!=SkinQuery{pool,first+i}||!it->second)return;
+   through=std::max(through,it->second);
+  }
+  dev.skinQueryThrough=std::max(dev.skinQueryThrough,through);
+  known=true;
+ });
+ if(!known)T().skinHostSync(SkinSync::Query);
+}
+::VkResult resourceOnGetQueryPoolResults(VkDevice device,VkQueryPool pool,uint32_t first,uint32_t count,size_t size,
+                                          void* data,VkDeviceSize stride,VkQueryResultFlags flags){
+ const auto result=gpuGetQueryPoolResults.load()(device,pool,first,count,size,data,stride,flags);
+ // A multi-query poll may report some available values even on NOT_READY.
+ if(result==VK_SUCCESS||(result==VK_NOT_READY&&(count>1||(flags&VK_QUERY_RESULT_PARTIAL_BIT))))
+  completeSkinQueries(device,pool,first,count);
+ return result;
 }
 // On one externally synchronized queue, an earlier fence cannot hand a
 // later producer back to the host. Unknown fences (including acquire fences)
@@ -4816,7 +4928,7 @@ void completeSkinFences(VkDevice device,uint32_t count,const VkFence* fences){
   dev.skinFenceThrough=std::max(dev.skinFenceThrough,through);
   known=true;
  });
- if(!known)T().skinHostEpoch.fetch_add(1,std::memory_order_release);
+ if(!known)T().skinHostSync(SkinSync::Fence);
 }
 void forgetSkinFences(VkDevice device,uint32_t count,const VkFence* fences){
  tintObserve([&](auto& state){
@@ -4845,7 +4957,7 @@ void skinDestroyFence(VkDevice device,VkFence fence,const VkAllocationCallbacks*
 template<auto& Call>::VkResult skinMappedAccess(VkDevice device,uint32_t count,const VkMappedMemoryRange* ranges){
  const auto result=Call.load()(device,count,ranges);
  if(result==VK_SUCCESS){
-  if(count&&!ranges)T().skinHostEpoch.fetch_add(1,std::memory_order_release);
+  if(count&&!ranges)T().skinHostSync(SkinSync::UnknownRange);
   for(uint32_t i=0;ranges&&i<count;++i)
    T().skinHostRange(gpuHandle(ranges[i].memory),ranges[i].offset,ranges[i].size);
  }
@@ -4853,32 +4965,34 @@ template<auto& Call>::VkResult skinMappedAccess(VkDevice device,uint32_t count,c
 }
 template<auto& Call,class... Args>::VkResult skinHostAccess(Args... args){
  const auto result=Call.load()(args...);
- if(result==VK_SUCCESS||result==VK_EVENT_SET||std::is_same_v<decltype(Call),decltype((gpuGetQueryPoolResults))>){
-  T().skinHostEpoch.fetch_add(1,std::memory_order_release);
+ if(result==VK_SUCCESS||result==VK_EVENT_SET){
+  constexpr bool idle=std::is_same_v<decltype(Call),decltype((gpuDeviceWaitIdle))>||
+                      std::is_same_v<decltype(Call),decltype((gpuQueueWaitIdle))>;
+  T().skinHostSync(idle?SkinSync::Idle:result==VK_EVENT_SET?SkinSync::Event:SkinSync::Semaphore);
  }
  return result;
 }
 SkinSubmitStamp skinSubmitHostEpoch(uint32_t n,const VkSubmitInfo2* p){
  for(uint32_t i=0;p&&i<n;++i){
-  if(p[i].waitSemaphoreInfoCount){return 1+T().skinHostEpoch.fetch_add(1,std::memory_order_acq_rel);}
+  if(p[i].waitSemaphoreInfoCount){return T().skinHostSync(SkinSync::HostWait);}
  }
  return T().skinHostEpoch.load(std::memory_order_acquire);
 }
 ::VkResult uploadOnQueueSubmit(VkQueue queue,uint32_t n,const VkSubmitInfo* p,VkFence fence){
  serviceUploads(queue);
  for(uint32_t i=0;p&&i<n;++i){
-  if(skinTimelineWait(p[i])){T().skinHostEpoch.fetch_add(1,std::memory_order_release);break;}
+  if(skinTimelineWait(p[i])){T().skinHostSync(SkinSync::HostWait);break;}
  }
- if(activeSkinGateRecordings.load(std::memory_order_relaxed)){
+ const SkinSubmitStamp epoch{T().skinHostEpoch.load(std::memory_order_acquire)};
+ if(activeSkinGateRecordings.load(std::memory_order_relaxed)||skinQueriesSeen.load(std::memory_order_relaxed)){
   std::vector<SkinSubmitCommand> batch;
   for(uint32_t i=0;p&&i<n;i++){
    const bool supported=supportedSkinSubmit(p[i]);
    const bool hostWait=skinTimelineWait(p[i]);
    for(uint32_t j=0;j<p[i].commandBufferCount;j++)batch.push_back({p[i].pCommandBuffers[j],supported,hostWait});
   }
-  resolveSkinSubmission(queue,batch);
+  resolveSkinSubmission(queue,batch,epoch.serial);
  }
- const SkinSubmitStamp epoch{T().skinHostEpoch.load(std::memory_order_acquire)};
  const auto result=upQueueSubmit.load()(queue,n,p,fence);
  if(result==VK_SUCCESS&&fence)rememberSkinFence(queue,fence,epoch);
  for(uint32_t i=0;p&&i<n;i++){
@@ -4906,7 +5020,7 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
  if(T().skinnedModel)tintObserve([&](auto& s){auto q=s.queues.find(queue);if(q==s.queues.end())return;
   auto& dev=s.devices.at(q->second.first);if(!dev.upload.queued||dev.upload.usedFamily!=q->second.second)return;
   auto it=s.commands.find(command);if(it==s.commands.end()||it->second.first!=q->second.first)return;
-  if(it->second.second.waitsForHost){T().skinHostEpoch.fetch_add(1,std::memory_order_release);}
+  if(it->second.second.waitsForHost){T().skinHostSync(SkinSync::HostWait);}
   for(auto b:it->second.second.skinProduced){auto o=dev.skin.output.find(b);if(o!=dev.skin.output.end())o->second.queued=true;}
   for(const auto& [buffer,source]:it->second.second.skinSources){
    if(dev.skin.seenOutputs.size()<4096||dev.skin.seenOutputs.count(buffer)){
@@ -4948,6 +5062,8 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
      std::shared_lock<std::shared_mutex> lock(T().registryMutex,std::try_to_lock);
      if(lock.owns_lock()&&recording->catalog==T().skinVersion&&gate.profile<T().partMisses.size()){
       auto& part=T().partMisses[gate.profile];
+      if(!T().skinTimes[gate.profile][unsigned(ms::vkcap::SkinPhase::FirstDraw)].load(std::memory_order_relaxed))
+       part.beforeFirst.fetch_add(1,std::memory_order_relaxed);
       (gate.previousFailed?part.previous:part.current).fetch_add(1,std::memory_order_relaxed);
       if(gate.failure==ms::vkcap::SkinOrder::HostAccess)part.host.fetch_add(1,std::memory_order_relaxed);
      }
@@ -5562,7 +5678,7 @@ void resourceOnCmdEndConditionalRenderingEXT(VkCommandBuffer command){
  gpuCmdEndConditionalRenderingEXT.load()(command);
  conditionalAttachmentPass(command,false);
 }
-void captureAttachmentQuery(VkCommandBuffer command,bool begin){
+void captureAttachmentQuery(VkCommandBuffer command,bool begin,VkQueryPool pool={},uint32_t query=0){
  tintObserve([&](auto& state){
   const auto at=state.commands.find(command);
   if(at==state.commands.end())return;
@@ -5570,13 +5686,18 @@ void captureAttachmentQuery(VkCommandBuffer command,bool begin){
   if(begin){++bind.openQueries;}
   else if(bind.openQueries){--bind.openQueries;}
   else{bind.queryStateUnknown=true;}
+  if(!begin&&pool&&T().allSkins){
+   const auto& dev=state.devices.at(at->second.first);
+   // Indexed query endings are outside this hook when transform feedback is enabled.
+   if(!dev.transformFeedback)recordSkinQuery(dev,bind,pool,query);
+  }
  });
 }
 void resourceOnCmdBeginQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query,VkQueryControlFlags flags){
  gpuCmdBeginQuery.load()(command,pool,query,flags);captureAttachmentQuery(command,true);
 }
 void resourceOnCmdEndQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query){
- gpuCmdEndQuery.load()(command,pool,query);captureAttachmentQuery(command,false);
+ gpuCmdEndQuery.load()(command,pool,query);captureAttachmentQuery(command,false,pool,query);
 }
 void resourceOnCmdSetStencilReference(VkCommandBuffer command,VkStencilFaceFlags faces,uint32_t reference){
  gpuCmdSetStencilReference.load()(command,faces,reference);
@@ -6252,7 +6373,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
   to.computeRestoreOffsets={};to.computeRestoreUnknown=false;
   for(uint32_t i=0;i<n;i++){
    const auto child=state.commands.find(buffers[i]);
-   if(child==state.commands.end()||child->second.first!=parent->second.first){to.waitsForHost=true;continue;}
+   if(child==state.commands.end()||child->second.first!=parent->second.first){to.waitsForHost=true;to.opaqueSkinQueries=true;continue;}
    const auto& from=child->second.second;
    if(from.publicRecording&&!to.conditionalRendering&&buffers[i]!=command){
     const auto& src=*from.publicRecording;
@@ -6265,6 +6386,9 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
     if(!dst.overflow)for(const auto& call:src.calls)dst.add(call);
    }
    to.waitsForHost|=from.waitsForHost;
+   if(from.opaqueSkinQueries||buffers[i]==command||to.skinQueries.size()+from.skinQueries.size()>maxSkinQueries)
+    to.opaqueSkinQueries=true;
+   else if(!from.skinQueries.empty())to.skinQueries.insert(to.skinQueries.end(),from.skinQueries.begin(),from.skinQueries.end());
    for(const auto& [buffer,source]:from.skinSources){to.skinSources.insert_or_assign(buffer,source);}
    for(const auto& job:from.sharedProduced){to.sharedProduced.insert_or_assign(job.first,job.second);}
    if(!from.skinUses.empty()){mergeSkinUses(to.skinUses,from.skinUses);}
@@ -13894,6 +14018,7 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
  std::memcpy(static_cast<uint8_t*>(recording.page->mapped)+plan.gateOffset,args.data(),args.size()*sizeof(args.front()));
  recording.entries+=args.size();
  recording.gates.push_back(std::move(gate));
+ T().noteSkinTime(profile,ms::vkcap::SkinPhase::Recorded);
  return true;
 }
 void notePackedSkinUse(VkCommandBuffer command,const TintDraw& plan){
@@ -15006,6 +15131,8 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
  if(T().renderTextures){RESOURCE_WRAP(QueueSubmit2) RESOURCE_WRAP(QueueSubmit2KHR)}
  if(T().gpuEnabled()){RESOURCE_HOOKS(RESOURCE_WRAP)}
  if(T().allSkins){
+  SKIN_QUERIES(RESOURCE_WRAP)
+  RESOURCE_WRAP(GetQueryPoolResults)
   if(n=="vkGetFenceStatus")return wrap(gpuGetFenceStatus,real,&skinFenceStatus);
   if(n=="vkWaitForFences")return wrap(gpuWaitForFences,real,&skinWaitFences);
   if(n=="vkResetFences")return wrap(upResetFences,real,&skinResetFences);
@@ -17998,6 +18125,7 @@ bool install(std::string& detail){
 #undef HOST_IMAGE_CORE
 #undef RESOURCE_BUFFER_HOOKS
 #undef SKIN_HOST_ACCESS
+#undef SKIN_QUERIES
 #undef SKIN_GLOBAL_ACCESS
 #undef SKIN_EVENT_WAITS
 #undef SHADER_PASS_HOOKS

@@ -905,14 +905,22 @@ struct Runtime::Impl {
      if(n){order+=" "+std::string(orderReasons[i])+"="+std::to_string(n);}
     }
     if(!order.empty()){log("vulkan-skin-order",order.substr(1));}
-    static constexpr const char* hostReasons[]={"untracked","wait","mapping","sync","fence"};
+    static constexpr const char* hostReasons[]={"untracked","wait","mapping","sync","fence","query"};
     static_assert(std::size(hostReasons)==unsigned(vkcap::SkinHostReject::Total));
     std::string hostDetail;
     for(size_t i=0;i<std::size(hostReasons);++i){
      const auto n=capture.skinHostFailures[i].load(std::memory_order_relaxed);
      if(n)hostDetail+=" "+std::string(hostReasons[i])+"="+std::to_string(n);
     }
-    if(!hostDetail.empty())log("vulkan-skin-host",hostDetail.substr(1));
+    if(!hostDetail.empty()){
+     static constexpr const char* sources[]={"idle","event","query","fence","host_wait","semaphore","unknown_range"};
+     static_assert(std::size(sources)==unsigned(vkcap::SkinSync::Total));
+     for(size_t i=0;i<std::size(sources);++i){
+      const auto n=capture.skinSyncCalls[i].load(std::memory_order_relaxed);
+      if(n)hostDetail+=" sync_calls_"+std::string(sources[i])+"="+std::to_string(n);
+     }
+     log("vulkan-skin-host",hostDetail.substr(1));
+    }
     std::string branch;
     for(size_t i=0;i<std::size(vkcap::skinBranchNames);++i){
      const auto n=capture.skinBranchFailures[i].load(std::memory_order_relaxed);
@@ -1374,7 +1382,8 @@ struct Runtime::Impl {
    };
    log("vulkan-skin-first",gpu.skinMods[i]+"，部件 "+std::to_string(i)+"，首次索引命中 0 µs；贴图就绪 "+
        elapsed(Phase::Textures)+"；蒙皮关联 "+elapsed(Phase::Association)+"；蒙皮输出可用于绘制 "+
-       elapsed(Phase::Pose)+"；首次换绑 "+elapsed(Phase::FirstDraw));
+       elapsed(Phase::Pose)+"；首次换绑 "+elapsed(Phase::FirstDraw)+"；跨 CB 首次录制 "+elapsed(Phase::Recorded)+
+       "；首次换绑前提交回退 "+std::to_string(gpu.partMisses[i].beforeFirst.load(std::memory_order_relaxed)));
    vulkanFirstSkinSaid[i]=first!=0;
   }
  }

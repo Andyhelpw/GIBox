@@ -5395,6 +5395,44 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  check({{consumer}},true,queue);
+ // Old GPU timestamp reads must not revoke a newer pose. Resubmitting
+ // the same command updates the proof even when the CB was not re-recorded.
+ const auto poolTime=fake<VkQueryPool>(9613);
+ dev.trackSkinQueries=true;
+ recordSkinTimestamp(child,poolTime,2);
+ recordSkinTimestamp(child,poolTime,3);
+ const auto occlusion=fake<VkQueryPool>(9614);
+ captureAttachmentQuery(child,true);
+ captureAttachmentQuery(child,false,occlusion,1);
+ trackExecutedResources(parent,1,&child);
+ resolveSkinSubmission(queue,{{parent}},earlyStamp.serial);
+ completeSkinQueries(device,occlusion,1,1);
+ assert(dev.skinQueryThrough==earlyStamp.serial);
+ completeSkinQueries(device,poolTime,2,2);
+ assert(dev.skinQueryThrough==earlyStamp.serial);
+ check({{consumer}},true,queue);
+ const SkinSubmitStamp later(tracker.skinHostEpoch.load());
+ resolveSkinSubmission(queue,{{parent}},later.serial);
+ completeSkinQueries(device,poolTime,3,1);
+ assert(dev.skinQueryThrough==later.serial);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ check({{consumer}},true,queue);
+ completeSkinQueries(device,poolTime,1,2);
+ check({{consumer}},false,queue); // one unknown index
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ forgetSkinQueries(device,poolTime);
+ completeSkinQueries(device,poolTime,2,1);
+ check({{consumer}},false,queue);
+ assert(!skinMayWaitForHost(1,nullptr,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr));
+ assert(skinMayWaitForHost(1,nullptr,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,0,nullptr,0,nullptr));
+ VkDependencyInfo waits{};VkMemoryBarrier2 barrier{};
+ waits.memoryBarrierCount=1;waits.pMemoryBarriers=&barrier;
+ barrier.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+ assert(!skinMayWaitForHost(1,nullptr,&waits));
+ barrier.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;
+ assert(skinMayWaitForHost(1,nullptr,&waits));
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  // Menu staging mappings have no access to this pose.
  tracker.mapped(9555,0,hostOutput.size(),hostOutput.data());
  check({{consumer}},true,queue);
@@ -5415,6 +5453,12 @@ static void skinSubmissionTrial(){
  tracker.skinHostEpoch.fetch_add(1);
  check({{consumer}},false,queue);
  check({{first},{consumer}},true,queue);
+ tracker.allocatedExplicitFlush(9530);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.skinHostSync(SkinSync::Idle);
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,16,32);
+ check({{consumer}},false,queue);
  tracker.unmapped(9530);
  check({{consumer}},false,queue);
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());

@@ -303,6 +303,42 @@ int main(){
   releaseSkinBuffer(device,result);releaseSkinBuffer(device,staging);
   std::cout<<"Vulkan upload burst: PASS (2560 subresource writes, 128 tracked layer CRCs vs GPU readback)"<<std::endl;
  }
+ if(qf[family].timestampValidBits){
+  load(gpuCmdWriteTimestamp,"vkCmdWriteTimestamp");
+  load(gpuGetQueryPoolResults,"vkGetQueryPoolResults");
+  load(gpuDestroyQueryPool,"vkDestroyQueryPool");
+  VkQueryPool queries{};
+  const VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,2,0};
+  assert(vkCreateQueryPool(device,&qi,nullptr,&queries)==VK_SUCCESS);
+  const VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,0,nullptr};
+  VkCommandBuffer cb{};
+  assert(vkAllocateCommandBuffers(device,&ca,&cb)==VK_SUCCESS);
+  auto& state=tintState();auto& tracked=state.devices[device];
+  tracked.singleSkinQueue=tracked.trackedSkinHostAccess=tracked.trackSkinQueries=true;
+  state.queues[queue]={device,family};state.commands[cb]={device,TintCmd{pool}};
+  assert(vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
+  vkCmdResetQueryPool(cb,queries,0,2);
+  resourceOnCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
+  resourceOnCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,1);
+  assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
+  const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
+  const auto epoch=T().skinHostEpoch.load();
+  for(int replay=0;replay<2;replay++){
+   const SkinSubmitStamp stamp(epoch);
+   resolveSkinSubmission(queue,{{cb}},stamp.serial);
+   assert(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+   assert(vkQueueWaitIdle(queue)==VK_SUCCESS);
+   const SkinSubmitStamp newer(epoch);
+   uint64_t ticks[2]{};
+   assert(resourceOnGetQueryPoolResults(device,queries,0,2,sizeof ticks,ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS);
+   assert(tracked.skinQueryThrough==stamp.serial&&tracked.skinQueryThrough<newer.serial&&T().skinHostEpoch.load()==epoch);
+  }
+  resourceOnDestroyQueryPool(device,queries,nullptr);
+  assert(tracked.skinQuerySubmits.empty());
+  state.commands.erase(cb);state.queues.erase(queue);state.devices.erase(device);
+  std::cout<<"Vulkan timestamp scope: PASS (GPU query pair, resubmission, newer pose preserved, pool retired)"<<std::endl;
+ }
  vkDestroyCommandPool(device,pool,nullptr);
  vkDestroyDescriptorPool(device,dev.pool,nullptr);
  for(auto& pair:dev.iniBuffers)releaseSkinBuffer(device,pair.second);

@@ -382,13 +382,14 @@ struct ShaderDrawSample {
  std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
-enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Total};
+enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Query,Total};
+enum class SkinSync : unsigned {Idle,Event,Query,Fence,HostWait,Semaphore,UnknownRange,Total};
 enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Coverage,Total};
 enum class SkinBranch : unsigned {IniParams,ImageCopy,BufferCopy,Clear,Output,Compute,TexFx,Total};
 inline constexpr const char* skinBranchNames[]={"customshader_iniparams","image_copy","buffer_copy","clear","attachment_binding","customshader_compute","texfx_layers"};
 static_assert(std::size(skinBranchNames)==unsigned(SkinBranch::Total));
 constexpr unsigned skinBranchBit(SkinBranch effect){return 1u<<unsigned(effect);}
-enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
+enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Recorded,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
 using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
 struct SkinChoiceSnapshot {
@@ -750,7 +751,7 @@ private:
  std::unordered_map<uintptr_t,size_t> opaqueSkinWrites;
  uint64_t skinWriteEpoch=0;
  std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> dedicatedBuffers;
- std::unordered_set<uint64_t> coherentAllocations;
+ std::unordered_set<uint64_t> coherentAllocations,explicitFlushAllocations;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
  bool lodWatching=false;
@@ -2109,7 +2110,7 @@ public:
   if(!last)return {};
   return SkinInputIdentity{range.generation,last->serial,range.size,{},range.offset};
  }
- struct SkinMapping {bool exposed=true,live=true;uint64_t changed=0;};
+ struct SkinMapping {bool exposed=true,live=true;uint64_t changed=0;bool explicitFlush=false;};
  SkinMapping skinMapping(const ResourceBinding& range){
   std::lock_guard<std::mutex> lock(m);
   const auto at=buffers.find(range.handle);
@@ -2124,7 +2125,7 @@ public:
   const bool live=active!=maps.end()&&active->second.offset<first+range.size&&
      (first<=active->second.offset||first-active->second.offset<active->second.size);
   const auto stamp=history->second.last(first,range.size);
-  return {stamp!=0,live,stamp};
+  return {stamp!=0,live,stamp,explicitFlushAllocations.count(b.memory)!=0};
  }
  bool skinHostMapped(const ResourceBinding& range){
   return skinMapping(range).exposed;
@@ -2235,7 +2236,7 @@ public:
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
  struct PartMisses {
-  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0};
+  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0};
  };
  std::deque<PartMisses> partMisses;
  void notePartMiss(unsigned profile,SkinMiss reason){
@@ -2272,6 +2273,11 @@ public:
  // Host completion and mapping lifetimes are independent. Mapping an unrelated
  // staging allocation does not let the CPU modify a live skin output.
  std::atomic<uint64_t> skinHostEpoch{1},skinMapEpoch{1};
+ std::array<std::atomic<uint64_t>,unsigned(SkinSync::Total)> skinSyncCalls{};
+ uint64_t skinHostSync(SkinSync source){
+  skinSyncCalls[unsigned(source)].fetch_add(1,std::memory_order_relaxed);
+  return 1+skinHostEpoch.fetch_add(1,std::memory_order_acq_rel);
+ }
  std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
@@ -2449,6 +2455,9 @@ public:
    dedicatedBuffers.insert_or_assign(memory,std::make_pair(handle,buffer->second.generation));
   }
  }
+ void allocatedExplicitFlush(uint64_t memory){
+  std::lock_guard<std::mutex> lock(m);explicitFlushAllocations.insert(memory);
+ }
  void allocatedCoherent(uint64_t memory){
   std::lock_guard<std::mutex> lock(m);coherentAllocations.insert(memory);
  }
@@ -2456,7 +2465,7 @@ public:
   std::lock_guard<std::mutex> lock(m);
   maps.erase(memory);
   mappedMemory.erase(memory);
-  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);
+  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);explicitFlushAllocations.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
     (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;buffer.matches.clear();buffer.captured=false;
@@ -2492,7 +2501,7 @@ public:
  void skinHostRange(uint64_t memory,uint64_t offset,uint64_t size){
   std::lock_guard<std::mutex> l(m);
   const auto at=maps.find(memory);
-  if(at==maps.end()||!size){skinHostEpoch.fetch_add(1,std::memory_order_release);return;}
+  if(at==maps.end()||!size){skinHostSync(SkinSync::UnknownRange);return;}
   mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
  }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
