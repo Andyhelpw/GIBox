@@ -240,6 +240,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  if(ms::abi::found(ms::abi::at(ms::abi::cameraFadeSet))){
   if(!codeMatches(image.base,ms::abi::cameraFadeCheck))bootLog(pkg,"camera-fade-disabled","相机入口校验未通过");
   else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::cameraFadeSet)),reinterpret_cast<dobby_dummy_func_t>(onCameraFade),reinterpret_cast<dobby_dummy_func_t*>(&cameraFadeOriginal))!=0||!cameraFadeOriginal)bootLog(pkg,"camera-fade-disabled","相机渐隐挂钩失败");
+  else bootLog(pkg,"camera-fade-ready","已挂钩角色相机透明度入口");
  }
  // Native HUD button: install the isolated click handler before allowing the HUD hook to create it.
  if(ms::abi::found(ms::abi::at(ms::abi::synthesisHudFrame))){

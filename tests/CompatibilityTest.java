@@ -235,6 +235,46 @@ public final class CompatibilityTest {
     static String runNative(String flag,String request,File base)throws Exception{File req=File.createTempFile("native-",".json",base);Files.write(req.toPath(),request.getBytes("UTF-8"));
         Process p=new ProcessBuilder(nativeChecker,flag,req.getAbsolutePath()).redirectErrorStream(true).start();java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];
         for(int n;(n=p.getInputStream().read(chunk))>0;)bytes.write(chunk,0,n);String reply=new String(bytes.toByteArray(),"UTF-8").trim();ok(p.waitFor()==0,"native tool "+flag+": "+reply);return reply;}
+    private static void mixedVertexLayouts(File base)throws Exception{
+        // Two draws share a position/weight stream and IB hash, but their auxiliary bindings differ.
+        for(int stride:new int[]{28,36,20})for(boolean wideFirst:new boolean[]{false,true}){
+            String binding=wideFirst?"ib = ResourceCitlaliHeadIB":"ib = ResourceCitlaliBodyIB";
+            String cfg=GimiPatternsTest.ini("","","","")
+                .replace("stride = 20\nfilename = CitlaliTexcoord.buf","stride = 12\nfilename = narrow.buf")
+                .replace(binding,binding+"\nvb1 = ResourceWide")
+                +"\n[ResourceWide]\ntype = Buffer\nstride = "+stride+"\nfilename = channels.buf\n";
+            File src=GimiPatternsTest.mod(base,"channels-"+stride+wideFirst,cfg),out=new File(base,"out-"+stride+wideFirst);
+            ByteBuffer narrow=ByteBuffer.allocate(6*12).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer wide=ByteBuffer.allocate(6*stride).order(ByteOrder.LITTLE_ENDIAN);
+            for(int i=0;i<6;i++){
+                narrow.putInt(-1).putFloat(i).putFloat(.25f);
+                wide.putInt(0x12345678);
+                for(int k=0;k<stride/8;k++)wide.putFloat(i+k*8).putFloat(.125f*k);
+            }
+            GimiPatternsTest.put(src,"narrow.buf",narrow.array());
+            GimiPatternsTest.put(src,"channels.buf",wide.array());
+            ModelConverter.Options opt=new ModelConverter.Options();
+            opt.resourceOnly=true;opt.indexedVulkan=true;
+            ModelConverter.convert(src,null,out,10000107,opt,DECODE,new StringBuilder());
+            Map<String,Object> data=Json.obj(Fixtures.part(out,0).get("data"),"data");
+            ByteBuffer pos=Fixtures.data(out,0,"positions"),color=Fixtures.data(out,0,"colors");
+            ok(pos.remaining()==72,"one packed group, two layouts");
+            for(int k=0;k<4;k++){
+                String key=k==0?"uv":"uv"+(k+1);
+                ok(data.containsKey(key)==(k<stride/8),"channel count for stride "+stride+" "+key);
+                if(k>=stride/8)continue;
+                ByteBuffer uv=Fixtures.data(out,0,key);
+                for(int i=0;i<6;i++){
+                    int index=(int)pos.getFloat(i*12);
+                    boolean small=(index<3)!=wideFirst;
+                    ok(color.getInt(i*4)==(small?-1:0x12345678),"vertex color preserved");
+                    float u=small?(k==0?index:0):index+k*8;
+                    float v=small?(k==0?.75f:0):1-.125f*k;
+                    ok(uv.getFloat(i*8)==u&&uv.getFloat(i*8+4)==v,"UV width or remap changed "+key+" at "+i);
+                }
+            }
+        }
+    }
     // The 3DMigoto backend: the logic core runs the INI and its draws are converted (a static model, an outfit model, a
     // frame animation). A standard GIMI
     // mod gives the same model as the converter's own evaluation; with an IB-level drawindexed = auto and a part's own
@@ -1034,7 +1074,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

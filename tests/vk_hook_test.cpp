@@ -3266,9 +3266,16 @@ static void vertexLayoutTrial(){
  for(unsigned b=0;b<40;b++)mesh.attributes.push_back(uint8_t(b+1));
  auto repacked=packSkinAttributes(mesh,packed.attributes);
  assert(repacked.size()==24&&repacked[0]==1&&repacked[11]==12&&repacked[12]==21&&repacked[23]==32);
+ vertex.vertexAttributeDescriptionCount=2;
+ auto colorOnly=skinDrawLayout(pipeline,nullptr);
+ assert(colorOnly.attributes.bytes!=packed.attributes.bytes);
+ assert(colorOnly.storage(20).bytes==packed.storage(20).bytes);
+ assert(packSkinAttributes(mesh,colorOnly.storage(20))==repacked);
+ vertex.vertexAttributeDescriptionCount=attributes.size();
  bindings[1].stride=24;
  auto padded=skinDrawLayout(pipeline,nullptr);
  assert(padded.bindings==3&&padded.attributes.stride==24&&packSkinAttributes(mesh,padded.attributes)[23]==0);
+ assert(padded.storage(20).fits(mesh)&&padded.storage(20).bytes==padded.attributes.bytes);
  bindings[1].stride=8;attributes[1]={2,1,VK_FORMAT_R32G32_SFLOAT,0};vertex.vertexAttributeDescriptionCount=2;
  std::array<uint8_t,32> semantics{};semantics[2]=5;
  auto uvOnly=skinDrawLayout(pipeline,&semantics);
@@ -3299,6 +3306,7 @@ static void vertexLayoutTrial(){
   vertex.pVertexAttributeDescriptions=compact.data();vertex.vertexAttributeDescriptionCount=4;
   bindings[1].stride=16;semantics[2]=7;semantics[3]=5;
   auto mapped=skinDrawLayout(pipeline,&semantics);
+  assert(mapped.storage(28).bytes==mapped.attributes.bytes);
   auto pairs=packSkinAttributes(wide,mapped.attributes);
   assert(pairs.size()==32&&pairs[0]==21&&pairs[8]==5&&pairs[16]==49&&pairs[24]==33);
   assert(!skinDrawLayout(pipeline,nullptr).bindings);

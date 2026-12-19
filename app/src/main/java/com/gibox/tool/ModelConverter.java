@@ -280,14 +280,13 @@ public final class ModelConverter {
     }
     private static String streamKey(int kind){return "vertex-stream:"+kind;}
     private static String streamName(int kind){return new String[]{"Position","Blend","Texcoord","Packed28"}[kind];}
-    private static int streamKind(Resource r){
-        String n=lower(r.file.getName());
-        if(n.contains("texcoord"))return 2;
-        if(n.contains("blend"))return 1;
-        if(n.contains("position"))return 0;
+    private static int streamKind(Resource r,String slot){
+        // In the supported layouts VB0 can be a single interleaved static mesh.
+        // A 28-byte auxiliary stream instead contains color and three float2 UVs.
+        // Bindings are per draw: the same file can be used by different views.
+        if(r.stride==28&&(slot.equals("vb0")||slot.equals(streamKey(3))))return 3;
         if(r.stride>=40)return 0;
         if(r.stride==32)return 1;
-        if(r.stride==28)return 3;
         if(texcoordStride(r.stride))return 2;
         return -1;
     }
@@ -296,9 +295,9 @@ public final class ModelConverter {
         if(key.matches("vb[0-9]+")){
             String previous=bindings.get(key);
             if(unbound(value)){
-                if(!unbound(previous)){int kind=streamKind(resource(rs,previous));if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
+                if(!unbound(previous)){int kind=streamKind(resource(rs,previous),key);if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
             }else{
-                int kind=streamKind(resource(rs,value));
+                int kind=streamKind(resource(rs,value),key);
                 // One physical slot can carry different logical data in separate stages.
                 if(kind>=0)bindings.put(streamKey(kind),value);
             }
@@ -399,7 +398,7 @@ public final class ModelConverter {
     private static Resource localStream(Map<String,Resource> rs,Map<String,String> bindings,int kind){
         LinkedHashMap<String,Resource> hits=new LinkedHashMap<>();
         for(Map.Entry<String,String> a:bindings.entrySet())if((a.getKey().matches("vb[0-9]+")||a.getKey().equals(streamKey(kind)))&&!unbound(a.getValue())){
-            Resource r=resource(rs,a.getValue());if(streamKind(r)==kind)hits.put(identity(r),r);
+            Resource r=resource(rs,a.getValue());if(streamKind(r,a.getKey())==kind)hits.put(identity(r),r);
         }
         check(hits.size()<=1,"局部 "+streamName(kind)+" 顶点流有歧义："+hits.keySet());
         return hits.isEmpty()?null:hits.values().iterator().next();
@@ -888,7 +887,7 @@ public final class ModelConverter {
     }
     /** Packed records keep retained vertex data out of thousands of Java objects and tiny arrays. */
     static final class PackedVertices {
-        static final int STRIDE=112,CHUNK=4096;final List<byte[]> chunks=new ArrayList<>();int count,trimmed,requiredBones=1,extras=3;
+        static final int STRIDE=112,CHUNK=4096;final List<byte[]> chunks=new ArrayList<>();int count,trimmed,requiredBones=1,extras=0;
         int size(){return count;}byte[] chunk(int i){return chunks.get(i/CHUNK);}int offset(int i){return i%CHUNK*STRIDE;}
         boolean unweighted(int i){return chunk(i)[offset(i)+108]!=0;}
         float position(int i,int axis){return buf(chunk(i)).getFloat(offset(i)+axis*4);}
@@ -1308,7 +1307,9 @@ public final class ModelConverter {
             throw new IllegalArgumentException(reasons[err]+detail);
         }
         while(vertices.chunks.size()*PackedVertices.CHUNK<args[10])vertices.chunks.add(chunks[vertices.chunks.size()]);
-        if(args[10]>vertices.count)vertices.extras=Math.min(vertices.extras,pos.stride==28?1:tex.stride/8-1);
+        // Rust zero-initializes missing channels per vertex. Keep the union of
+        // all streams, including wider streams selected by later INI draws.
+        if(args[10]>vertices.count)vertices.extras=Math.max(vertices.extras,pos.stride==28?1:tex.stride/8-1);
         vertices.count=args[10];vertices.requiredBones=Math.max(vertices.requiredBones,args[11]);vertices.trimmed+=args[12];
         if(limit>0)review.links+=args[13];
         g.indices.size+=count;
@@ -1966,7 +1967,7 @@ public final class ModelConverter {
             if(unbound(name))continue;
             Resource resource=layout.probeResources.get(lower(name));
             if(resource==null)continue;
-            int kind=streamKind(resource);
+            int kind=streamKind(resource,slot);
             if(kind<0||kind>=found.length)continue;
             check(found[kind]==null,part+" 的 "+streamName(kind)+" 顶点流有多个运行时绑定");
             found[kind]=slot;
@@ -2316,7 +2317,6 @@ public final class ModelConverter {
         List<LogicSection> sections=logicSections(ini,why);if(sections==null)return null;
         for(LogicSection x:sections)L.byName.put(x.name,x);
         Map<String,Integer> vars0=assignments.get(0);Map<String,Resource> rs0=resources(ini,src,vars0);
-        for(Resource resource:rs0.values())if(streamKind(resource)==3){why.append("合并静态顶点流使用内置转换器");return null;}
         // The vertex-buffer sections that serve every part (no draw, no IB): their hash and the slot they bind.
         String[] hash=L.providerHashes,slot=L.providerSlots;
         List<Evaluated> providers=new ArrayList<>();
@@ -2332,9 +2332,26 @@ public final class ModelConverter {
         // Every assignment's draws; the parts are the sections that draw in any of them.
         // The draws converted: the 3DMigoto backend's once it ran (the logic data then records what the core in the game
         // will select), else the converter's own.
-        for(Map<String,Integer> vars:assignments){List<Draw> ds=new ArrayList<>();List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping))if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part)))){ds.add(d);L.firstDraw.putIfAbsent(d.part,d);}L.drawn.add(ds);}
-        for(Draw draw:ini.runtimeDraws)L.firstDraw.putIfAbsent(draw.part,draw);
-        ini.transparencyPasses.forEach(L.firstDraw::putIfAbsent);
+        boolean packed=false;
+        for(Map<String,Integer> vars:assignments){
+            List<Draw> ds=new ArrayList<>();
+            List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);
+            for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping)){
+                if("skip".equalsIgnoreCase(mapping.get(lower(d.part))))continue;
+                packed|=d.bindings.containsKey(streamKey(3));
+                ds.add(d);L.firstDraw.putIfAbsent(d.part,d);
+            }
+            L.drawn.add(ds);
+        }
+        for(Draw draw:ini.runtimeDraws){
+            packed|=draw.bindings.containsKey(streamKey(3));
+            L.firstDraw.putIfAbsent(draw.part,draw);
+        }
+        for(Map.Entry<String,Draw> pass:ini.transparencyPasses.entrySet()){
+            packed|=pass.getValue().bindings.containsKey(streamKey(3));
+            L.firstDraw.putIfAbsent(pass.getKey(),pass.getValue());
+        }
+        if(packed){why.append("合并静态顶点流使用内置转换器");return null;}
         Set<String> keys=new HashSet<>();
         // A model can contain independent skinned meshes. Resolve the provider
         // for each actual draw by its selected resource, never by INI order.
@@ -2814,7 +2831,7 @@ public final class ModelConverter {
                     if(command.startsWith("vb")){
                         if(unbound(pair[1]))return null;
                         if(assets==null)assets=resources(ini,src,ini.vars);
-                        int kind=streamKind(resource(assets,pair[1]));
+                        int kind=streamKind(resource(assets,pair[1]),command);
                         if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
                         vertexKinds.put(command,kind);
                     }

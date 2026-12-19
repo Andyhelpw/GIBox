@@ -562,6 +562,7 @@ struct Runtime::Impl {
  std::mutex sm;std::optional<ControlState> pendingControl;std::string controlError;std::vector<ModelInfo> scanned;bool scannedFresh=false;
  struct BoneResult {unsigned id;bool library;long long request;std::string error;long long refresh=0;std::string outfit;bool preview=false;};std::deque<BoneResult> boneResults;
  // ---- worker only
+ bool fadeReported=false;
  std::string controlRaw,controlBad;uint64_t controlAt=0,scanAt=0;std::map<std::string,ModelInfo> scanCache;
  // ---- game thread only
  struct Owned {std::vector<uint32_t> handles;};
@@ -627,8 +628,15 @@ struct Runtime::Impl {
      // A file caught while the App replaces it reads cut short ("JSON EOF", 0.7.52 log): read again next time, and
      // report only the same text failing twice.
      try{auto c=parseControl(raw);
-      controlBad.clear();logLevel.store(c.logLevel);uid::on.store(c.hideUid);cameraFade::mode.store(c.cameraFadeMode);std::lock_guard<std::mutex> l(sm);pendingControl=c;controlError.clear();}
+      controlBad.clear();logLevel.store(c.logLevel);uid::on.store(c.hideUid);
+      if(cameraFade::mode.load()!=c.cameraFadeMode){
+       fadeReported=false;cameraFade::intercepted.store(false);cameraFade::mode.store(c.cameraFadeMode);
+      }
+      std::lock_guard<std::mutex> l(sm);pendingControl=c;controlError.clear();}
      catch(const std::exception& ex){if(raw!=controlBad){controlBad=raw;controlRaw.clear();}else{std::lock_guard<std::mutex> l(sm);controlError=ex.what();}}}}}catch(const std::exception&){}}
+  if(!fadeReported&&cameraFade::mode.load()==cameraFade::Mode::Disabled&&cameraFade::intercepted.load()){
+   fadeReported=true;log("camera-fade-applied","已拦截角色渐隐请求，透明度保持为 1");
+  }
   if(now>=scanAt){scanAt=now+1000;try{auto list=scanModels(modelRoot,scanCache);std::lock_guard<std::mutex> l(sm);scanned=std::move(list);scannedFresh=true;}catch(const std::exception&){}}
   if(now>=texDiagScanAt){texDiagScanAt=now+2000;textureDiagScan();
    try{auto file=shared+"/skeleton-policy.json";auto st=exists(file)?stampOf(file):std::string();if(st!=bonePolicyStamp){

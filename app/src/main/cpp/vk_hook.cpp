@@ -513,6 +513,10 @@ struct SkinAttributeLayout {
 struct SkinDrawLayout {
  unsigned bindings=0; // bitmask for streams that need rebinding, excluding the game's constant streams
  SkinAttributeLayout attributes;
+ SkinAttributeLayout prefix{};
+ const SkinAttributeLayout& storage(unsigned sourceStride)const{
+  return prefix.stride&&prefix.stride<sourceStride?prefix:attributes;
+ }
 };
 struct VertexFormat {
  unsigned stride=0;
@@ -1806,6 +1810,7 @@ struct SharedGpuSkin {
  std::array<SkinBuffer,SkinStreamCount> input{};VkDescriptorSet count{};bool ready=false;
  uint64_t resourceVersion=0;
  std::map<SkinAttributeLayout,SkinBuffer> attributeBuffers;
+ std::map<SkinAttributeLayout,uint64_t> attributeRetry;
  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;ms::Assignment assignment;
  std::array<uint64_t,ms::VulkanSkinPayload::maxAttributeStride+1> reportedRanges{};
  std::optional<ms::Assignment> vertexAssignment;
@@ -2771,10 +2776,17 @@ VkBuffer skinAttributes(VkDevice device,const TextureUpload& upload,SharedGpuSki
  if(layout.packed(mesh.attributeStride))return gpu.input[Attributes].buffer;
  auto found=gpu.attributeBuffers.find(layout);
  if(found!=gpu.attributeBuffers.end())return found->second.buffer;
- if(gpu.attributeBuffers.size()>=8)return {};
+ auto retry=gpu.attributeRetry.find(layout);
+ if(retry!=gpu.attributeRetry.end()&&upload.clock<retry->second)return {};
+ if(!T().hotReload&&gpu.attributeBuffers.size()>=8)return {}; // no geometry budget in standalone mode
  auto bytes=packSkinAttributes(mesh,layout);if(bytes.empty())return {};
  auto& b=gpu.attributeBuffers[layout];
- makeSkinBuffer(device,upload,b,bytes.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,bytes.data());
+ if(!makeSkinBuffer(device,upload,b,bytes.size(),VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,bytes.data())){
+  gpu.attributeBuffers.erase(layout);
+  gpu.attributeRetry[layout]=upload.clock+8;
+  return {};
+ }
+ if(retry!=gpu.attributeRetry.end())gpu.attributeRetry.erase(retry);
  return b.buffer;
 }
 void releaseSkin(VkDevice d,SkinAllocations& s){
@@ -5963,6 +5975,12 @@ SkinDrawLayout skinDrawLayout(const VkGraphicsPipelineCreateInfo& p,const std::a
    }
   }else return {};
   layout.bindings|=1u<<a.binding;
+ }
+ // Different passes can read different subsets of the same leading bytes.
+ // Share their repack only when every referenced offset is identical.
+ if(layout.attributes.packed(layout.attributes.stride)){
+  layout.prefix.stride=layout.attributes.stride;
+  for(unsigned i=0;i<layout.prefix.stride;i++)layout.prefix.bytes[i]=uint8_t(i+1);
  }
  return position?layout:SkinDrawLayout{};
 }
@@ -14716,7 +14734,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     miss(SkinMiss::Pose);return;
    }
    if(needsPacked&&(plan.bindings&2)){
-    const auto& attributes=layout->second.attributes;
+    const auto& attributes=layout->second.storage(profile.mesh->attributeStride);
     plan.attributeStride=uint8_t(attributes.stride);
     if(!attributes.packed(profile.mesh->attributeStride)&&!buffers.attributeBuffers.count(attributes)){
      if(!attributes.fits(*profile.mesh)){

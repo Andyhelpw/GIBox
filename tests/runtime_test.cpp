@@ -1,5 +1,6 @@
 // Fake managed objects exercise runtime state transitions without a game process.
 #include "runtime.hpp"
+#include "camera_fade.hpp"
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
 #include "texture_diag.hpp"
@@ -192,7 +193,7 @@ int main(){
  std::string temp=(std::filesystem::temp_directory_path()/"gibox-observe-XXXXXX").string();
  assert(mkdtemp(temp.data()));
  const std::string root=temp,pkg="com.miHoYo.Yuanshen";
- // One possible ID assignment per 7.4 client. Exercise calibration, the renderer
+ // One possible ID assignment per 7.3 client. Exercise calibration, the renderer
  // chain and a real skeleton export with the former Mesh data slot left empty.
  for(bool global:{false,true}){
   const char* id=global?"fb64838841d8e283d2746dda269ef9269838a17f":"4747e8f0e2caf1134bc77e435e18a0580ca09b51";
@@ -206,12 +207,22 @@ int main(){
   f->world(f->renderer(mesh));
   Engine engine(f->base);
   engine.resolver=[](abi::Offset o){assert(abi::found(abi::at(o)));return resolve(o);};
-  std::string media=root+(global?"/global74":"/cn74"),package=global?"com.miHoYo.GenshinImpact":pkg;
+  std::string media=root+(global?"/global73":"/cn73"),package=global?"com.miHoYo.GenshinImpact":pkg;
   auto shared=media+"/"+package+"/GIBox";
   std::filesystem::create_directories(shared);
-  write(shared+"/control.json",R"({"enabled":false,"selected":[]})");
+  write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"disabled"})");
   Runtime runtime(engine,package,media+"/private",media,false);
-  runtime.tick(1000);runtime.tick(1600);runtime.tick(2200);
+  runtime.tick(1000);
+  assert(cameraFade::adjust(0,1.f)==1.f&&!cameraFade::intercepted.load());
+  assert(cameraFade::adjust(0,.35f)==1.f&&cameraFade::intercepted.load());
+  runtime.tick(1600);
+  assert(cameraFade::adjust(0,0.f)==1.f);
+  runtime.tick(2200);
+  write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"original"})");
+  runtime.tick(2800);
+  assert(cameraFade::adjust(0,.35f)==.35f&&!cameraFade::intercepted.load());
+  auto events=text(shared+"/GIBox Log.txt");
+  assert(events.find("camera-fade-applied")!=std::string::npos&&events.find("camera-fade-applied")==events.rfind("camera-fade-applied"));
   auto skeleton=text(shared+"/skeletons/10000107/skeleton.json");
   assert(skeleton.find(id)!=std::string::npos&&skeleton.find("\"vertices\":123")!=std::string::npos);
   runtime.shutdown();assert(f->handles.empty());

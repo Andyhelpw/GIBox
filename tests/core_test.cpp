@@ -465,7 +465,8 @@ int main(int argc,char**argv){
    assert(abi::at(abi::lodApply)==(global?0x1142c940:0x115b897c));
    assert(abi::at(abi::getMesh)==(global?0x94edaec:0x8dba1a8));
    assert(abi::at(abi::uiTextSet)==(global?0x9e2bb40:0xfb53dd0));
-   assert(abi::at(abi::cameraFadeSet)==(global?0x86f084c:0xbdbe264));
+   assert(abi::at(abi::cameraFadeSet)==(global?0x86ec740:0xbdcade8));
+   assert(std::string(abi::cameraFadeCheck.hex)=="ffc300d1e80b00fdfe0f00f9f44f02a9");
    assert(abi::synthesisHud==(global?0x340:0x368));
    assert(std::string(abi::synthesisChecks[0].hex)==(global?"fe4fbfa928fd0290087978391f050071":"fe4fbfa9482003f0085963391f050071"));
    assert(std::string(abi::synthesisChecks[2].hex)=="ffc307d1fd7b19a9fc6f1aa9fa671ba9");

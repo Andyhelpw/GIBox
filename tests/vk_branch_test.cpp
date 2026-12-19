@@ -51,6 +51,7 @@ int main(){
    auto& mesh=*frame.mesh;mesh.vertices=vertices;
    mesh.rest.assign(vertices*40,uint8_t(i));mesh.weights.assign(vertices*32,1);
    mesh.attributes.resize(vertices*20);mesh.indices.resize(6);
+   if(!i)for(size_t j=0;j<mesh.attributes.size();j++)mesh.attributes[j]=uint8_t(j);
    if(i)assert(ms::vkhook::shareAnimationWeights(frame,sharedSkins.front(),0)==vertices*32);
   }
   assert(ensureSkinInputs(device,player,0));
@@ -70,6 +71,23 @@ int main(){
   assert(skinLayouts(device,player.skin,false));
   const VkDescriptorBufferInfo palette{base[Rest].buffer,0,48};
   assert(writeSkinSet(device,player.skin,last,palette,base[Rest],{},&base[Weights]));
+  auto& profile=player.skin.profiles.front();
+  auto& source=*sharedSkins.front().mesh;
+  SkinAttributeLayout narrow;narrow.stride=12;
+  for(unsigned i=0;i<narrow.stride;i++)narrow.bytes[i]=uint8_t(i+1);
+  auto bindNarrow=[&]{return skinAttributes(device,player.upload,profile,source,narrow);};
+  player.upload.memory.memoryTypeCount=0;
+  assert(!bindNarrow()&&profile.attributeBuffers.empty());
+  player.upload.memory=dev.upload.memory;
+  assert(!bindNarrow()&&skinBytes(player)==total);
+  player.upload.clock+=8;
+  auto recovered=bindNarrow();
+  assert(recovered&&bindNarrow()==recovered&&profile.attributeBuffers.size()==1&&profile.attributeRetry.empty());
+  const auto& attr=profile.attributeBuffers.at(narrow);
+  assert(attr.size==vertices*12&&upMapMemory.load()(device,attr.memory,0,attr.size,0,&bytes)==VK_SUCCESS);
+  for(size_t v=0;v<vertices;v++)assert(!std::memcmp(static_cast<uint8_t*>(bytes)+12*v,source.attributes.data()+20*v,12));
+  upUnmapMemory.load()(device,attr.memory);
+  std::cout<<"Vulkan attribute repack retry and reuse PASS: vertices="<<vertices<<std::endl;
   std::cout<<"Vulkan animation residency PASS: frames="<<frames<<" requested=2 bytes="<<total
            <<" shared_blend_bytes="<<base[Weights].allocation<<std::endl;
   releaseSkin(device,player.skin);sharedSkins.clear();
