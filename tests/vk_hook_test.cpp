@@ -6078,34 +6078,64 @@ static void islandWindowTrial(){
   std::ostringstream data;data<<std::hex<<base<<"-"<<base+page<<" r-xp\n"
    <<base+2*page<<"-"<<base+5*page<<" r--p\n"<<base+6*page<<"-"<<base+8*page<<" rw-p\n";
   std::istringstream maps(data.str());std::vector<uintptr_t> visited;
-  InstallTrace found;
+  WindowStats found;
   assert(visitIslandGaps(maps,base,base+7*page,page,found,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
   assert((visited==std::vector<uintptr_t>{base+page,base+5*page}));
   assert(found.gaps==2&&found.largestPages==1&&found.parsed==3);
-  std::istringstream full("40000000-40100000 r-xp\n");
-  InstallTrace t;t.pageSize=page;t.stage="page-allocation";
-  assert(!visitIslandGaps(full,base,base+7*page,page,t,[](uintptr_t){assert(false);return false;}));
+  std::istringstream full("40000000-40100000 r-xp 00000000 00:00 0 /system/lib64/example.so\n");
+  InstallTrace t;t.pageSize=page;t.windowPages=8;t.stage="page-allocation";
+  assert(!visitIslandGaps(full,base,base+7*page,page,t.window,[](uintptr_t){assert(false);return false;},true));
   t.probe.attempts=128;t.probe.above=128;
   const auto line=t.describe();
   assert(line.find("maps=ok parsed=1 malformed=0 gaps=0")!=line.npos);
+  assert(line.find("complete=1 free_pages=0 mapped_pages=8")!=line.npos);
   assert(line.find("scan[attempts=0")!=line.npos&&line.find("probe[attempts=128 below=0 above=128 null=0 failed=0]")!=line.npos);
   assert(line.find("errno")==line.npos&&line.find("40000000")==line.npos);
   InstallTrace tail;tail.pageSize=page;
-  std::istringstream partial("invalid\n40000000-40001000 r-xp /private/path\n");
-  assert(!visitIslandGaps(partial,base,base+7*page,page,tail,[&](uintptr_t){
+  std::istringstream partial("invalid\n40000000-40001000 r-xp 00000000 00:00 0 /private/path\n");
+  assert(!visitIslandGaps(partial,base,base+7*page,page,tail.window,[&](uintptr_t){
    ++tail.scan.attempts;tail.scan.failure(ENOMEM);return false;
-  }));
-  assert(tail.gaps==1&&tail.largestPages==7&&tail.malformed==1);
+  },true));
+  assert(tail.window.gaps==1&&tail.window.largestPages==7&&tail.window.malformed==1);
   const auto failure=tail.describe();
   assert(failure.find("maps=partial")!=failure.npos&&failure.find("/private")==failure.npos);
   assert(failure.find("failed=1 last_errno="+std::to_string(ENOMEM))!=failure.npos);
   for(bool broken:{false,true}){
-   InstallTrace unread;std::istringstream empty;
+   WindowStats unread;std::istringstream empty;
    if(broken)empty.setstate(std::ios::badbit);
    unsigned tries=0;
    assert(!visitIslandGaps(empty,base,base+7*page,page,unread,[&](uintptr_t){++tries;return false;}));
    assert(tries==1&&unread.gaps==0&&std::string(unread.mapsState)==(broken?"read-failed":"empty"));
   }
+  // The real search succeeds at the first gap. The debug snapshot must
+  // still cover the later mappings and gaps, clipped on both sides.
+  std::ostringstream rows;
+  auto row=[&](uintptr_t begin,uintptr_t end,const char* mode,const char* path){
+   rows<<std::hex<<begin<<"-"<<end<<" "<<mode<<" 00000000 00:00 0   "<<path<<"\n";
+  };
+  row(base-page,base+page,"r-xp","/apex/example.so");
+  row(base+2*page,base+4*page,"r-xp","/vendor/lib64/example.so");
+  row(base+4*page,base+7*page,"---p","[anon:reserved]");
+  row(base+7*page,base+8*page,"rw-s","/dev/mali0");
+  row(base+8*page,base+9*page,"rw-s","/dev/kgsl-3d0");
+  row(base+9*page,base+10*page,"rw-p","");
+  row(base+13*page,base+18*page,"r--p","/data/private app.apk");
+  std::istringstream snapshot(rows.str()),allocation(rows.str());
+  InstallTrace success;success.pageSize=page;success.windowPages=16;
+  auto& usage=success.window;
+  assert(!visitIslandGaps(snapshot,base,base+15*page,page,usage,[](uintptr_t){return false;},true));
+  WindowStats search;
+  assert(visitIslandGaps(allocation,base,base+15*page,page,search,[&](uintptr_t hint){
+   ++success.scan.attempts;return hint==base+page;
+  }));
+  assert(search.parsed==2&&success.scan.attempts==1&&usage.parsed==7);
+  assert(usage.gaps==2&&usage.freePages==4&&usage.largestPages==3);
+  assert(usage.system==1&&usage.vendor==2&&usage.anon==4&&usage.gpu==2&&usage.other==3&&usage.noAccess==3);
+  const auto summary=success.describe(true);
+  assert(summary.find("stage=ready ")==0&&summary.find("result=success")!=summary.npos);
+  assert(summary.find("complete=1 free_pages=4 mapped_pages=12")!=summary.npos);
+  assert(summary.find("private")==summary.npos&&summary.find("example.so")==summary.npos);
+  assert(failure.find("complete=0")!=failure.npos);
  }
 }
 int main(){
@@ -6113,7 +6143,7 @@ int main(){
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
- islandWindowTrial();InstallTrace trace;std::string why;uint32_t* island=islandNear(stub,plain,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
+ islandWindowTrial();InstallTrace trace;trace.debug=true;std::string why;uint32_t* island=islandNear(stub,plain,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
  assert(trace.pageSize==long(page)&&trace.windowPages>0&&trace.scan.attempts+trace.probe.attempts>0);
  assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
  assert(patch(island,{&a,&b},why,trace)&&patches==2&&a.original==island+4&&b.original==island+12);
@@ -6127,7 +6157,7 @@ int main(){
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
  InstallTrace failed;failPatchAt=patches+1;
  assert(!patch(island,{&a,&b},why,failed));
- assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7");
+ assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7 result=failure");
  failPatchAt=-1;
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT

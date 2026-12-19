@@ -10,6 +10,9 @@
 #include <link.h>
 #include <iterator>
 #include <thread>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 #include "dobby.h"
 #include "vk_capture.hpp"
@@ -128,9 +131,20 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
   std::string loadingFit;std::vector<std::string> compatibility;
   auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false,debugInstall=false;
   auto install=[&](){
-   std::string failure;
-   try{installed=ms::vkhook::install(detail,debugInstall?&failure:nullptr);}catch(const std::exception& e){detail=e.what();}
-   if(!installed&&!failure.empty())bootLog(pkg,"vulkan-install-diag",failure);
+   std::string diagnostic;
+   try{installed=ms::vkhook::install(detail,debugInstall?&diagnostic:nullptr);}catch(const std::exception& e){detail=e.what();}
+   if(!diagnostic.empty())try{
+#if defined(__ANDROID__)
+    auto property=[](const char* name){
+     char value[PROP_VALUE_MAX]={};
+     if(__system_property_get(name,value)<=0)return std::string("unknown");
+     for(char& c:value)if(c&&c<=' ')c='_';
+     return std::string(value);
+    };
+    diagnostic+=" android="+property("ro.build.version.release")+" soc="+property("ro.soc.model");
+#endif
+    bootLog(pkg,"vulkan-install-diag",diagnostic);
+   }catch(const std::exception&){}
   };
   try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
    debugInstall=ms::logThreshold(c)==int(ms::Level::Debug);

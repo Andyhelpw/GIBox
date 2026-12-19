@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 #include <map>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -15361,7 +15362,7 @@ struct IslandWindow {
   intersect(site,bTarget(insn,site),slot);
  }
 };
-// One summary per failed install. Do not retain map lines, paths or process addresses.
+// One debug summary per install. Do not retain map lines, paths or process addresses.
 struct PageAttempts {
  unsigned attempts=0,below=0,above=0,nulls=0,failed=0;
  int lastError=0;
@@ -15374,34 +15375,74 @@ struct PageAttempts {
   out<<"]";
  }
 };
+struct WindowStats {
+ size_t gaps=0,largestPages=0,freePages=0,parsed=0,malformed=0;
+ const char* mapsState="not-read";
+ int mapsError=0;
+ size_t system=0,vendor=0,anon=0,gpu=0,other=0,noAccess=0;
+ void gap(size_t pages){++gaps;freePages+=pages;largestPages=std::max(largestPages,pages);}
+ void mapping(std::string_view line,size_t pages){
+  // Permissions are independent of backing. In particular, ---p is still occupied.
+  auto field=[&](){
+   line.remove_prefix(std::min(line.size(),line.find_first_not_of(" \t")));
+   const auto word=line.substr(0,line.find_first_of(" \t"));
+   line.remove_prefix(word.size());return word;
+  };
+  field();
+  const auto perms=field();
+  if(perms.substr(0,3)=="---")noAccess+=pages;
+  field();field();
+  if(field().empty()||perms.size()!=4){++malformed;mapsState="partial";other+=pages;return;}
+  line.remove_prefix(std::min(line.size(),line.find_first_not_of(" \t")));
+  auto starts=[&](std::string_view prefix){return line.substr(0,prefix.size())==prefix;};
+  if(starts("/dev/kgsl")||starts("/dev/mali")||starts("/dev/dri/"))gpu+=pages;
+  else if(starts("/vendor/")||starts("/odm/")||starts("/system/vendor/"))vendor+=pages;
+  else if(starts("/system/")||starts("/system_ext/")||starts("/apex/")||starts("/product/"))system+=pages;
+  else if(line.empty()||starts("[anon:")||starts("[anon_shmem:")||starts("[heap]")||starts("[stack"))anon+=pages;
+  else other+=pages;
+ }
+ void describe(std::ostream& out,size_t pages)const{
+  out<<" maps="<<mapsState;
+  if(mapsError)out<<" open_errno="<<mapsError;
+  out<<" parsed="<<parsed<<" malformed="<<malformed<<" gaps="<<gaps<<" largest_pages="<<largestPages;
+  const size_t mapped=system+vendor+anon+gpu+other;
+  const bool complete=std::string_view(mapsState)=="ok"&&mapped+freePages==pages;
+  out<<" complete="<<complete<<" free_pages="<<freePages<<" mapped_pages="<<mapped
+     <<" system_pages="<<system<<" vendor_pages="<<vendor<<" anon_pages="<<anon
+     <<" gpu_device_pages="<<gpu<<" other_pages="<<other<<" no_access_pages="<<noAccess;
+ }
+};
 struct InstallTrace {
  const char* stage="dlopen";
  const char* gipa="pending";
  const char* gdpa="pending";
  long pageSize=0;
- size_t windowPages=0,gaps=0,largestPages=0,parsed=0,malformed=0;
- const char* mapsState="not-read";
- int mapsError=0,protectError=0,patchResult=0;
+ size_t windowPages=0;
+ bool debug=false;
+ WindowStats window;
+ const char* scanState="not-read";
+ int scanError=0,protectError=0,patchResult=0;
  PageAttempts scan,probe;
- void gap(size_t pages){++gaps;largestPages=std::max(largestPages,pages);}
- std::string describe()const{
+ std::string describe(bool installed=false)const{
   std::ostringstream out;
-  out<<"stage="<<stage<<" gipa="<<gipa<<" gdpa="<<gdpa;
+  out<<"stage="<<(installed?"ready":stage)<<" gipa="<<gipa<<" gdpa="<<gdpa;
   if(pageSize){
-   out<<" page="<<pageSize<<" window_pages="<<windowPages<<" maps="<<mapsState;
-   if(mapsError)out<<" open_errno="<<mapsError;
-   out<<" parsed="<<parsed<<" malformed="<<malformed<<" gaps="<<gaps<<" largest_pages="<<largestPages;
+   out<<" page="<<pageSize<<" window_pages="<<windowPages;
+   window.describe(out,windowPages);
+   out<<" scan_maps="<<scanState;
+   if(scanError)out<<" scan_errno="<<scanError;
    scan.describe(out,"scan");probe.describe(out,"probe");
   }
   if(protectError)out<<" mprotect_errno="<<protectError;
   if(patchResult)out<<" patch_rc="<<patchResult;
+  out<<" result="<<(installed?"success":"failure");
   return out.str();
  }
 };
 // The map is only a hint. A concurrent mapping may occupy a gap before
 // mmap runs. Never replace a mapping, and always check the returned address.
 template<class TryPage>
-bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,InstallTrace& trace,TryPage tryPage){
+bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,WindowStats& trace,TryPage tryPage,bool measure=false){
  uintptr_t cursor=first;
  std::string line;
  trace.mapsState="ok";
@@ -15412,6 +15453,11 @@ bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t pa
   }
   ++trace.parsed;
   if(end<=cursor)continue;
+  if(measure&&start<=last){
+   const uintptr_t begin=std::max(cursor,uintptr_t(start)&~uintptr_t(page-1));
+   const uintptr_t finish=std::min(last,uintptr_t(end-1)&~uintptr_t(page-1));
+   trace.mapping(line,(finish-begin)/page+1);
+  }
   if(start>cursor&&start-cursor>=page){
    const uintptr_t back=std::min(last,uintptr_t(start-page)&~uintptr_t(page-1));
    trace.gap((back-cursor)/page+1);
@@ -15424,6 +15470,15 @@ bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t pa
  else if(!trace.parsed)trace.mapsState=trace.malformed?"unparsed":"empty";
  else if(cursor<=last)trace.gap((last-cursor)/page+1);
  return cursor<=last&&tryPage(cursor);
+}
+// The allocator stops at the first successful hint. Measure the entire window
+// independently before allocation so the new mapping cannot distort the totals.
+void measureWindow(uintptr_t first,uintptr_t last,size_t page,WindowStats& stats){
+ try{
+  std::ifstream maps("/proc/self/maps");
+  if(!maps){stats.mapsError=errno;stats.mapsState="open-failed";return;}
+  visitIslandGaps(maps,first,last,page,stats,[](uintptr_t){return false;},true);
+ }catch(const std::exception&){stats.mapsState="read-failed";}
 }
 uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& trace){
  trace.stage="page-size";
@@ -15452,9 +15507,15 @@ uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& t
   }
   result=static_cast<uint32_t*>(p);return true;
  };
+ if(trace.debug)measureWindow(first,last,page,trace.window);
+ WindowStats scan;
  std::ifstream maps("/proc/self/maps");
- if(!maps){trace.mapsError=errno;trace.mapsState="open-failed";}
- else if(visitIslandGaps(maps,first,last,page,trace,tryPage))return result;
+ if(!maps){trace.scanError=errno;trace.scanState="open-failed";}
+ else{
+  const bool found=visitIslandGaps(maps,first,last,page,scan,tryPage);
+  trace.scanState=scan.mapsState;
+  if(found)return result;
+ }
  // Retain bounded probes when maps is unavailable or the snapshot raced.
  pass=&trace.probe;
  const uintptr_t center=gi&~uintptr_t(page-1);
@@ -18417,15 +18478,15 @@ static bool installLoader(std::string& detail,InstallTrace& trace){
  vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
  if(!patch(island,{&gi,&gd},why,trace)){detail=why;vkcap::tracker().installed(false,detail);return false;}
  detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
-bool install(std::string& detail,std::string* failureDebug){
- InstallTrace trace;
- if(failureDebug)failureDebug->clear();
- auto report=[&](){
-  if(failureDebug)try{*failureDebug=trace.describe();}catch(const std::exception&){}
+bool install(std::string& detail,std::string* installDebug){
+ InstallTrace trace;trace.debug=installDebug!=nullptr;
+ if(installDebug)installDebug->clear();
+ auto report=[&](bool success){
+  if(installDebug)try{*installDebug=trace.describe(success);}catch(const std::exception&){}
  };
  bool installed;
- try{installed=installLoader(detail,trace);}catch(const std::exception&){report();throw;}
- if(!installed)report();
+ try{installed=installLoader(detail,trace);}catch(const std::exception&){report(false);throw;}
+ report(installed);
  return installed;
 }
 }
