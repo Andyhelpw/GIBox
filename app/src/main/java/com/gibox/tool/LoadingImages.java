@@ -48,6 +48,7 @@ final class LoadingImages {
         File parent=dest.getAbsoluteFile().getParentFile();Json.check(parent.isDirectory()||parent.mkdirs(),"无法创建模型目录");File tmp=Files.createTempDirectory(parent.toPath(),".loading-import-").toFile();
         try{new File(tmp,"images").mkdirs();List<Object> rows=new ArrayList<>();long total=0;
             for(File f:images.values()){
+                ConversionProgress.at("正在处理加载图片 "+(rows.size()+1)+"/"+images.size(),25+60*rows.size()/images.size());
                 String file="images/"+rows.size()+".rgba";
                 float ratio=vulkan!=null&&vulkan.get("aspect") instanceof Number?((Number)vulkan.get("aspect")).floatValue():0;
                 Map<String,Object> row=writeImage(f,tmp,file,decoder,log,null,ratio);
@@ -64,6 +65,19 @@ final class LoadingImages {
     private static Map<String,Object> writeImage(File image,File dir,String file,ModelConverter.TextureDecoder decoder,StringBuilder log,String avatarColorSpace,float aspect)throws Exception {
         Json.check(image.isFile()&&image.length()<=64L<<20,"图片不存在或过大："+image.getName());
         String ext=image.getName().toLowerCase(Locale.ROOT);Json.check(ext.endsWith(".dds")||ext.endsWith(".png"),"图片仅支持 DDS / PNG");
+        if(decoder.cacheRoot()!=null){
+            boolean linear=avatarColorSpace!=null&&avatarLinear(ConversionTextures.header(image),avatarColorSpace);
+            int color="linear".equalsIgnoreCase(avatarColorSpace)?1:"srgb".equalsIgnoreCase(avatarColorSpace)?2:0;
+            if(aspect<.25f||aspect>4.f||!Float.isFinite(aspect))aspect=0;
+            ConversionTextures.Entry entry=new ConversionTextures.Plan(image,ConversionTextures.UI,linear,color,GpuTextures.UI,true,avatarColorSpace!=null,aspect,null)
+                .prepare(decoder,ConversionProgress.current.get(),45);
+            entry.copy(0,new File(dir,file));
+            Map<String,Object> row=Json.of("file",file,"width",entry.m[2],"height",entry.m[3]);
+            if(avatarColorSpace!=null)row.put("linear",linear);
+            entry.variants(dir,row,false);
+            log.append("图片：").append(image.getName()).append(entry.hit?" 缓存命中 ":" 已转换 ").append(entry.m[2]).append('x').append(entry.m[3]).append('\n');
+            return row;
+        }
         byte[] source=Files.readAllBytes(image.toPath());
         byte[] raw=decoder.decode(source);Json.check(raw.length>=8,"图片解码返回值无效");
         ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);int w=b.getInt(),h=b.getInt();

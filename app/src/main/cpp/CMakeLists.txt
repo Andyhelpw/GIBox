@@ -60,3 +60,19 @@ FetchContent_Declare(spirv_reflect
 FetchContent_MakeAvailable(spirv_reflect)
 target_sources(gibox PRIVATE "${spirv_reflect_SOURCE_DIR}/spirv_reflect.c")
 target_include_directories(gibox PRIVATE "${spirv_reflect_SOURCE_DIR}")
+
+# Conversion uses only Rust std. Build an archive per ABI/build directory and
+# let the NDK linker produce the final 16 KiB-aligned shared object.
+find_program(GIBOX_RUSTC rustc REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+set(RS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust")
+set(RS_ARCHIVE "${CMAKE_CURRENT_BINARY_DIR}/libgibox_conversion.a")
+add_custom_command(OUTPUT "${RS_ARCHIVE}"
+    COMMAND "${GIBOX_RUSTC}" --edition=2021 --crate-type=staticlib --crate-name gibox_conversion
+            --target=aarch64-linux-android -C panic=abort -C opt-level=3 -C relocation-model=pic
+            "${RS_DIR}/lib.rs" -o "${RS_ARCHIVE}"
+    DEPENDS "${RS_DIR}/lib.rs" "${RS_DIR}/mesh.rs" VERBATIM)
+add_custom_target(gibox_conversion DEPENDS "${RS_ARCHIVE}")
+add_dependencies(gibox gibox_conversion)
+target_sources(gibox PRIVATE conversion_jni.cpp)
+target_link_libraries(gibox PRIVATE "${RS_ARCHIVE}" z jnigraphics)
+target_link_options(gibox PRIVATE -Wl,--exclude-libs,libgibox_conversion.a)

@@ -1,6 +1,8 @@
 package com.gibox.tool;
 
 import java.io.File;
+import java.io.InputStream;
+import java.io.DataInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -48,13 +50,35 @@ public final class Control {
     }
     /** A file GIBox ships for the game (pc-hashes.json): written to the shared folder when it is missing or differs. */
     public static synchronized boolean installShared(String pkg, String name, byte[] content) throws Exception {
+        return installSharedStream(pkg, name, () -> new java.io.ByteArrayInputStream(content));
+    }
+    interface AssetSource { InputStream open() throws Exception; }
+    static boolean sameAsset(File out, AssetSource source) throws Exception {
+        if (!out.isFile()) return false;
+        try (InputStream src = source.open(); DataInputStream old = new DataInputStream(Files.newInputStream(out.toPath()))) {
+            byte[] a = new byte[65536], b = new byte[a.length];
+            for (int n; (n = src.read(a)) != -1;) {
+                try {old.readFully(b, 0, n);} catch (java.io.EOFException ex) {return false;}
+                if (n == a.length) {if (!java.util.Arrays.equals(a,b)) return false;}
+                else for (int i=0;i<n;i++) if (a[i]!=b[i]) return false;
+            }
+            return old.read() == -1;
+        }
+    }
+    static synchronized boolean installSharedStream(String pkg, String name, AssetSource source) throws Exception {
         File dir = shared(pkg), out = new File(dir, name);
-        if (out.isFile() && out.length() == content.length && java.util.Arrays.equals(Files.readAllBytes(out.toPath()), content)) return false;
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("无法创建控制目录：" + dir);
+        if (sameAsset(out, source)) return false;
+        Files.createDirectories(dir.toPath());
         File tmp = new File(dir, name + ".tmp");
-        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(content); o.getFD().sync(); }
-        Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-        return true;
+        try {
+            try (InputStream src=source.open(); FileOutputStream o=new FileOutputStream(tmp)) {
+                byte[] block=new byte[65536];
+                for(int n;(n=src.read(block))!=-1;)o.write(block,0,n);
+                o.getFD().sync();
+            }
+            Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            return true;
+        } finally { Files.deleteIfExists(tmp.toPath()); }
     }
     /** A newly imported model is selected and replacement is switched on, so the import shows up without further steps. */
     public static synchronized void enable(String pkg, String model) throws Exception {

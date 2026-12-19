@@ -18,7 +18,7 @@ final class GpuTextures {
         return EXACT;
     }
 
-    private static int pngColor(byte[] input,int fallback) {
+    static int pngColor(byte[] input,int fallback) {
         if(input.length<8)return fallback;
         ByteBuffer png=ByteBuffer.wrap(input);
         if(png.getLong()!=0x89504e470d0a1a0aL)return fallback;

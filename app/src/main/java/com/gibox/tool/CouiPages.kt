@@ -582,7 +582,28 @@ internal fun AppDialogs(state: AppState) {
     val busyMessage = if (question == null) state.busy else null
     var lastBusyMessage by remember { mutableStateOf("正在处理…") }
     SideEffect { if (busyMessage != null) lastBusyMessage = busyMessage }
-    if (hasBeenShown(busyMessage != null)) LoadingDialog(visible = busyMessage != null, material = dialogMaterial(), message = busyMessage ?: lastBusyMessage)
+    val message = busyMessage ?: lastBusyMessage
+    if (hasBeenShown(busyMessage != null)) {
+        if ('\n' in message && message.endsWith("%")) {
+            // LoadingDialog limits its message to one line. Use its COUI window
+            // for two centered labels, retaining the same material and modality.
+            @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+            com.itos.coui.dialog.CouiDialogWindow(
+                visible = busyMessage != null, placement = CouiDialogPlacement.Center, material = dialogMaterial(),
+                colors = CouiDialogDefaults.themeColors(), dark = CouiTheme.isDark, onDismissRequest = {},
+                maxWidth = 180.dp, properties = androidx.compose.ui.window.DialogProperties(
+                    dismissOnBackPress = false, dismissOnClickOutside = false),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        factory = { android.widget.ProgressBar(it) }, modifier = Modifier.size(36.dp))
+                    Text(text = message.substringBeforeLast('\n'), kind = CouiTextKind.ItemSummary, textAlign = TextAlign.Center)
+                    Text(text = message.substringAfterLast('\n'), kind = CouiTextKind.ItemValue, textAlign = TextAlign.Center)
+                }
+            }
+        } else LoadingDialog(visible = busyMessage != null, material = dialogMaterial(), message = message)
+    }
     val notice = state.notice
     var lastNotice by remember { mutableStateOf("") }
     SideEffect { if (notice != null) lastNotice = notice }
