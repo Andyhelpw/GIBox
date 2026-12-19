@@ -236,8 +236,7 @@ OpFunctionEnd
   }
  };
  patch(fragment,Bloom,cutoutChannel);
- // Both material branches store sqrt(clamp(linear * 0.05)). Visibility
- // may change the contribution, but never its units at either store.
+ // Native bloom stays linear. Opaque TexFx green is added after encoding.
  auto deferred=fragment;
  deferred.insert(deferred.find("OpExecutionMode")-1," %albedo");
  deferred.insert(deferred.find("OpDecorate"),R"spv(
@@ -293,12 +292,62 @@ OpBranch %finish
   assert((channels&(emissiveChannel|bloomChannel))==(emissiveChannel|bloomChannel)&&validator.Validate(patched));
   const Patch parsed(patched,"main");
   std::set<uint32_t> normalized;
-  unsigned stores=0;
+  unsigned stores=0,encodedAdds=0;
+  std::set<uint32_t> roots;
   for(const auto& op:parsed.instructions){
    if(op.is(SpvOpFMul,5)&&parsed.constant(op[4],0x3d4ccccd,parsed.floatType)){normalized.insert(op[2]);}
    if(op.is(SpvOpFAdd,5)&&normalized.count(op[4])){++stores;}
+   if(op.is(SpvOpExtInst,6)&&op[4]==sqrtOp)roots.insert(op[2]);
+   if(op.is(SpvOpFAdd,5)&&roots.count(op[3]))++encodedAdds;
   }
-  assert(stores==2);
+  assert(stores==2&&encodedAdds==(effect==Bloom?2u:0u));
+ }
+ constexpr unsigned litChannels=emissiveChannel|bloomChannel|hsvChannel|cutoutChannel;
+ auto recycled=deferred;
+ recycled.insert(recycled.find("%onPtr ="),"%old = OpAccessChain %channelPtr %packed %c3\nOpStore %old %zero\n");
+ patch(recycled,Bloom,litChannels);
+ recycled.insert(recycled.find("%lit ="),"OpStore %old %zero\n");
+ patch(recycled,Bloom,cutoutChannel);
+ for(const bool scalar:{false,true}){
+  auto packed=deferred;
+  packed.insert(packed.find("%main ="),R"spv(
+%result = OpVariable %channelPtr Private
+%selected = OpVariable %channelPtr Private
+%outChannel = OpTypePointer Output %float
+)spv");
+  for(const char suffix:{'A','B'}){
+   const auto first=packed.find(std::string("%ptr")+suffix+" =");
+   const auto end=packed.find("OpBranch %finish",first);
+   if(scalar)packed.replace(first,end-first,std::string("OpStore %result %encoded")+suffix+"\n");
+   else packed.replace(packed.find("%c3",first),3,"%c0");
+  }
+  auto tail=std::string(R"spv(
+OpSelectionMerge %join None
+OpBranchConditional %enabled %alternate %regular
+%alternate = OpLabel
+%other = OpAccessChain %channelPtr %pixel %c1
+%special = OpLoad %float %other
+OpStore %selected %special
+OpBranch %join
+%regular = OpLabel
+)spv");
+  tail+=scalar?"%raw = OpLoad %float %result\n":
+                "%lane = OpAccessChain %channelPtr %packed %c0\n%raw = OpLoad %float %lane\n";
+  tail+=R"spv(
+OpStore %selected %raw
+OpBranch %join
+%join = OpLabel
+%chosen = OpLoad %float %selected
+%target = OpAccessChain %outChannel %albedo %c3
+OpStore %target %chosen
+%partial = OpLoad %v4 %albedo
+%merged = OpVectorShuffle %v4 %partial %sample 4 5 6 3
+OpStore %albedo %merged
+)spv";
+  packed.replace(packed.find("%lit ="),packed.find("OpReturn")-packed.find("%lit ="),tail);
+  patch(packed,Bloom,litChannels);
+  packed.replace(packed.find("4 5 6 3"),7,"4 5 6 7");
+  patch(packed,Bloom,cutoutChannel);
  }
  auto forwarded=fragment;
  const std::string load="%tex = OpLoad %sampled %texture";
@@ -3496,6 +3545,57 @@ static void tintTrial(){
  assert(!tintDraw(c,0,{1,0}).replacement); // Default keeps the game's draw.
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
  auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
+ {
+  // A split IB can have an authored slot with no packed replacement row.
+  // Its live decision is independent of the adjacent material's geometry.
+  auto spec=std::make_shared<ms::LogicSpec>();
+  const uint32_t hash=0x12345678;
+  spec->files.push_back({"","",R"ini(
+[TextureOverrideAll]
+hash = 12345678
+match_priority = 1
+handling = skip
+drawindexed = auto
+[TextureOverrideSurface]
+hash = 12345678
+match_first_index = 0
+ib = ResourceMesh
+[TextureOverrideEmpty]
+hash = 12345678
+match_first_index = 18
+if index_count == 9
+ ib = null
+endif
+ps-t0 = ResourcePaint
+[TextureOverrideUnsafe]
+hash = 12345678
+match_first_index = 27
+ib = ResourceMesh
+drawindexed = 3,0,0
+ib = null
+[ResourceMesh]
+[ResourcePaint]
+)ini"});
+  spec->parts["Surface"]={{"ib","Surface","ib"}};
+  spec->passes.push_back({"Surface",{{"ib",hash}},{"ib"},{{"first_index",0}}});
+  migoto::Engine definitions;
+  definitions.load({{"",spec->files[0].text}},true);
+  auto starts=ms::vkhook::unpackedSkinSegments(definitions,hash);
+  assert(starts.erase(0)&&starts==std::set<uint32_t>({18,27}));
+  profile.logic=spec;profile.logicPasses.resize(1);
+  profile.logicPasses[0].pass=&spec->passes.front();
+  ms::vkcap::SkinHit missing{1,0,18,9,hash,false,true};
+  const auto suppressed=tintDraw(c,0,missing);
+  assert(suppressed.skip&&!suppressed.replacement&&suppressed.draws.empty());
+  assert(!tintDraw(c,0,missing,0,nullptr,1,{},false).skip);
+  missing.count=6;
+  assert(!tintDraw(c,0,missing).skip);
+  missing.first=27;
+  assert(!tintDraw(c,0,missing).skip);
+  dev.logic.erase(profile.logic.get());
+  profile.logic.reset();profile.logicPasses.clear();
+  std::cout<<"Vulkan split IB: PASS (live null, conditional fallback, earlier draw preserved)\n";
+ }
  {
   auto shifted=[&]{return tintDraw(c,0,{1,0},0,nullptr,1,{},true,&position);};
   auto rows=shifted();assert(rows.draws.size()==2);

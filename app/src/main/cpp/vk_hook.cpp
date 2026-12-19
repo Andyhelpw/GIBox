@@ -14307,7 +14307,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  draw.call={{"first_index",float(hit.first)},{"index_count",float(hit.count)},{"instance_count",float(instanceCount)},{"first_instance",float(firstInstance)}};
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
- auto result=driver.drawLive(match.pass->name,draw,&undo);
+ auto result=driver.drawLive(match.pass->name,draw,&undo,hit.nullIndexOnly);
  if(deferredPose&&!result.dispatches.empty()&&!gpuCmdDispatchIndirect.load()){
   T().noteSkinBranch(skinBranchBit(SkinBranch::Compute));return {};
  }
@@ -14484,6 +14484,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
+   if(shared.nullIndexOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
    if(profile.logic&&profile.logic->driven&&!live)return;
    if(!T().skinActive(shared.profile)&&profile.rigid)return;
    if(shared.slot>=profile.mesh->slots.size()||!state.index||(!state.vertex[0]&&!(live&&profile.rigid))){miss(SkinMiss::Resources);return;}
@@ -17111,6 +17112,19 @@ std::vector<SourceDraw> legacyIniDraws(const ModelFile& model){
  for(const auto& row:model.parts.front().draws)if(row.sub.count&&!used.count(row.row.slot))return {};
  return out;
 }
+// Empty IB segments have no geometry row in model.json. Index their exact
+// starts once, then let the original INI decide whether to suppress the call.
+// A packed segment with a different count must never fall through here.
+std::set<uint32_t> unpackedSkinSegments(const migoto::Engine& engine,uint32_t hash){
+ std::set<uint32_t> starts;
+ const auto at=engine.overrides.find(hash);
+ if(at!=engine.overrides.end())for(const auto& rule:at->second){
+  if(!rule.list||!rule.drawMatch||!rule.vulkanMatch.empty())continue;
+  const auto first=rule.match.find("first_index");
+  if(first!=rule.match.end()&&first->second.op==migoto::FuzzyNumber::Eq)starts.insert(first->second.value);
+ }
+ return starts;
+}
 // A packed model owns its IB, so the texture backend deliberately ignores it.
 // Compile only the side-effect-free complement of an unconditional skip. Every
 // explicit segment (including unconverted segments) belongs to normal INI execution.
@@ -17210,6 +17224,7 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
  std::vector<SharedSkin> skins;std::vector<SkinImage> pendingImages;
  std::map<uint32_t,std::vector<vkcap::IniSkinRule>> rules;
  std::map<uint32_t,std::shared_ptr<const std::set<uint32_t>>> skipRemainders;
+ std::map<uint32_t,std::set<uint32_t>> unpackedSegments;
  std::vector<vkcap::ResourceRule> gpuRules;
  std::map<std::pair<uint64_t,bool>,unsigned> uniqueImages;
  auto& images=animationImages?*animationImages:uniqueImages;
@@ -17318,7 +17333,11 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    for(const auto& part:summary.parts)for(const auto& rule:part.sourceDraws){
     if(rule.gpu.empty()&&rule.first>=0&&!rule.texFxOnly){
      const auto h=vkcap::drawHash(rule.ib);
-     if(h&&!skipRemainders.count(*h))skipRemainders.emplace(*h,skinSkipRemainder(definitions,*h));
+     if(h&&!skipRemainders.count(*h)){
+      skipRemainders.emplace(*h,skinSkipRemainder(definitions,*h));
+      unpackedSegments.emplace(*h,unpackedSkinSegments(definitions,*h));
+     }
+     if(h)unpackedSegments.at(*h).erase(uint32_t(rule.first));
     }
    }
   }
@@ -17471,7 +17490,18 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
  require(bytes<=budget,"超过 Vulkan 网格预加载预算");
  budget-=bytes;
  for(auto& rule:gpuRules)catalog.resourceRules.push_back(std::move(rule));
- for(const auto& r:rules){
+ for(auto& r:rules){
+  auto missing=unpackedSegments.find(r.first);
+  if(missing!=unpackedSegments.end()&&!missing->second.empty()&&!r.second.empty()){
+   auto& anchor=r.second.front();
+   const auto& owner=skins.at(anchor.profile-catalog.skins.size());
+   if(owner.logic&&anchor.first>=0&&owner.logicPasses.at(anchor.slot).pass&&
+      std::all_of(r.second.begin(),r.second.end(),[&](const auto& route){
+       return route.profile==anchor.profile&&route.first>=0;
+      })){
+    anchor.unpackedFirst=std::make_shared<const std::set<uint32_t>>(std::move(missing->second));
+   }
+  }
   if(std::find(probes.begin(),probes.end(),r.first)==probes.end())probes.push_back(r.first);
   auto& dst=catalog.iniSkinRules[r.first];dst.insert(dst.end(),r.second.begin(),r.second.end());
  }

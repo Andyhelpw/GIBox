@@ -1,24 +1,24 @@
 {
   "format": 1,
   "upstream": "https://github.com/SilentNightSound/GIMI-Package",
-  "commit": "5c5328968d189726660337d1a00cbef895bd8120",
+  "commit": "b4a065fda53c0d81343863c948d19ef67ee2e466",
   "upstreamPath": "GIMI/Core/GIMI",
   "components": [
     {
       "name": "GIMIv8",
-      "version": "8.94",
+      "version": "8.95",
       "license": "GPL-3.0",
       "licenseFile": "GIMI-LICENSE"
     },
     {
       "name": "ORFix",
-      "version": "0.9.21",
+      "version": "0.9.22",
       "license": "GPL-3.0",
       "licenseFile": "GIMI-LICENSE"
     },
     {
       "name": "ORFixAPI",
-      "version": "5c5328968d189726660337d1a00cbef895bd8120",
+      "version": "b4a065fda53c0d81343863c948d19ef67ee2e466",
       "license": "GPL-3.0",
       "licenseFile": "GIMI-LICENSE"
     },
@@ -41,7 +41,7 @@
     "Libraries/Help.ini": "c380332d4d70911396d90180aac1d88a09405a48cd9729c3b9cc1e4596a859cd",
     "Libraries/Includes.ini": "e672b8aefab517b241a9324ada78a9cfe4a9561d8620000124b6c3013a6b2b8a",
     "Libraries/Mouse.ini": "6d2bbe29885022cf3f73028c249041b431ac4b5ddbbcd02d84bdaab7ada8e8fe",
-    "Libraries/ORFix.ini": "b0944df0e572ef597a70d9bd6ec77865c58ebc8623554e50cfb99f2d2c44868d",
+    "Libraries/ORFix.ini": "bd0f9b783b7bf873c724d2986706fd470561b55ec92d2dbb18e756e17a4fc329",
     "Libraries/ORFixAPI.ini": "2444b2b1dd71babac39999e32ee254e04dda553c1a4c8c73147e3fd0d2b14661",
     "Libraries/Offset.ini": "a8ee7556a0d94b537f6cf1e3e50bf6d279c2395afb15e656bf0534cb9f1bb56a",
     "Libraries/Region.ini": "9628f085518d5b7566ce128c435b53b9c02932199b026de148f39f29acc2cd69",
@@ -64,7 +64,7 @@
     "Notifications/UserGuide.md": "ca298020d1fbdfcf21a5bdb5a7b75d5f17c6fb100515feed8648712c5560c997",
     "Shaders/TextPrinter.hlsl": "47a69014c994413b1d66faf1827a860da8b55a8830abc4bdcc324692c593d9f0",
     "d3dx_patch.ini": "0ff77d77880149db54c448f8a1d092b33452ef6077dca69b73049e1d6d57d437",
-    "main.ini": "49136767e9f797a45c9f57157292c4295b8a2fd64731669a6ba92f1a478c9f3a"
+    "main.ini": "40f6fbc4543a0591aea5934ca80ba73a30085f7645b700e6b794f0eefe878d3b"
   },
   "notices": [
     {
