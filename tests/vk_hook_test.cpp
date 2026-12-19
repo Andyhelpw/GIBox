@@ -4772,6 +4772,41 @@ static void partialTextureTrial(){
  assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
         texturePrograms[0].original->staticTextures.at(0x98765432u)==0&&
         std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
+ // A model and a texture companion share the same source INI. Recreating
+ // material overrides as stand-alone routes would block deferred skin draws.
+ write(dir+"/source.ini",R"ini([TextureOverrideMesh]
+hash = aabbccdd
+handling = skip
+drawindexed = auto
+[TextureOverrideFirst]
+hash = aabbccdd
+match_first_index = 0
+ps-t0 = ResourceColor
+[TextureOverrideNext]
+hash = aabbccdd
+match_first_index = 12
+ps-t0 = ResourceColor
+[TextureOverrideIndependent]
+hash = 98765432
+this = ResourceColor
+[ResourceColor]
+filename = Color.dds
+)ini");
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g5b","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
+  "diag":{"format":"gibox-texture-diag","version":1,"packedHashes":["AABBCCDD"],"rules":[
+   {"section":"TextureOverrideFirst","kind":"segment","hash":"aabbccdd","first":0,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideNext","kind":"segment","hash":"aabbccdd","first":12,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideIndependent","kind":"hash-unknown","hash":"98765432","textures":[{"slot":"this","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"OtherIB","kind":"whole-ib","hash":"10203040","textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]}
+  ]}})json");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ vkhook::publishVulkanRegistry(true,{name},{}, "original");
+ assert(texturePrograms.size()==1&&texturePrograms[0].original);
+ const auto& companion=texturePrograms[0];
+ assert(companion.original->hashes.count(0x98765432u)&&!companion.original->hashes.count(0xaabbccddu));
+ assert(companion.rules.size()==1&&companion.rules[0].ib==0x10203040u);
+ assert(!textureIBPrograms.count(0xaabbccddu)&&textureIBPrograms.count(0x10203040u));
  const std::string geometry=R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g6","character":{"id":1},
   "gpuIni":"source.ini","variants":{},"textures":[],
   "gpuBuffers":[{"resource":"resourcegeometry","file":"buffers/0.bin","bytes":6}],

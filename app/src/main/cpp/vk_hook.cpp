@@ -16426,7 +16426,8 @@ struct TextureImport {
   route.total=uint32_t(end);
   return route;
  }
- void originalIni(const Json& doc,const texdiag::TextureMod& parsed,const LibraryPacks& libraries){
+ void originalIni(const Json& doc,const texdiag::TextureMod& parsed,const LibraryPacks& libraries,
+                  const std::set<std::string>& packedHashes){
   if(doc.at("gpuIni").type==Json::Null)return;
   importRule("原始 INI",[&]{
    require(jstr(doc,"gpuIni",32)=="source.ini","INI 路径无效");
@@ -16581,11 +16582,6 @@ struct TextureImport {
      if(skipped.size()>=32)break;
      skipped.push_back(diagnostic.where+"："+diagnostic.message);
     }
-   }
-   std::set<std::string> packedHashes;
-   const auto& packed=doc.at("diag").at("packedHashes");
-   if(packed.type==Json::Array){
-    for(const auto& row:packed.array){if(row.type==Json::String)packedHashes.insert(row.string);}
    }
    size_t unmappedShaderOverrides=0;
    for(const auto& source:verifier.ini.sections){
@@ -16883,7 +16879,14 @@ struct TextureImport {
    }
   }
   const auto constants=program.ini;
-  originalIni(doc,parsed,libraries);
+  // The mesh owns these overrides, including their material bindings. Neither
+  // the live INI nor a compatibility route may put those materials on the
+  // native mesh while the skin submission gate is waiting for its producer.
+  std::set<std::string> packedHashes;
+  for(const auto& row:doc.at("diag").at("packedHashes").array){
+   if(row.type==Json::String&&!row.string.empty())packedHashes.insert(migoto::lower(row.string));
+  }
+  originalIni(doc,parsed,libraries,packedHashes);
   auto rules=parsed.doc.rules;
   std::stable_sort(rules.begin(),rules.end(),[](const auto& a,const auto& b){return std::tie(a.priority,a.section)<std::tie(b.priority,b.section);});
   auto append=[&](const texdiag::Rule& rule,TextureRoute route,const std::string& semanticRole){
@@ -16930,7 +16933,7 @@ struct TextureImport {
   };
   const auto& descriptors=doc.at("diag").at("rules").array;
   for(const auto& rule:rules){
-   if(rule.textures.empty())continue;
+   if(rule.textures.empty()||packedHashes.count(migoto::lower(rule.hash)))continue;
    if(!rule.draws.empty()){
     skipped.push_back(rule.section+"：纯贴图段含几何绘制");continue;
    }
