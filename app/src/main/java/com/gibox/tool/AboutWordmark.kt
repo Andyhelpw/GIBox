@@ -77,6 +77,9 @@ private fun StickerRows(config: AboutCardConfig, atlas: Bitmap, modifier: Modifi
     LaunchedEffect(period, animate) {
         if (!animate) return@LaunchedEffect
         val durationScale = coroutineContext[MotionDurationScale]
+        // Android Compose starts its observer on the first read and may write the
+        // system scale into MutableFloatState. Initialize it outside snapshotFlow's read-only snapshot.
+        durationScale?.scaleFactor
         snapshotFlow { durationScale?.scaleFactor ?: 1f }.collectLatest { scale ->
             if (scale <= 0f) return@collectLatest
             var previous = withFrameNanos { it }
