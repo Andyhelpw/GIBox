@@ -314,6 +314,7 @@ inline MaterialCalls materialCallsOf(const Json& j){
 struct LogicSpec {
  unsigned sampledSlots=0;
  std::map<std::string,std::string> slotMaterials;
+ std::map<std::string,unsigned> slotRoles; // file identity -> unique packed material channel
  struct Selector {std::string variable;int value;};
  std::optional<Selector> geometrySelector{};
  MaterialCalls materialCalls;
@@ -543,7 +544,16 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
   out->swaps.push_back(x);}
  out->blobSize=size;out->blobCrc=crc;
  if(animationFrame<0){
-  try{out->logic=logicOf(m,dir,animation,out->variants);}
+  try{
+   out->logic=logicOf(m,dir,animation,out->variants);
+   for(const auto& [key,id]:out->logic.slotMaterials){
+    const auto it=out->materials.find(id);
+    if(it==out->materials.end())continue;
+    const auto& mat=it->second;
+    const unsigned channels=mat.mainRef.present()+2u*mat.lightRef.present()+4u*mat.normalRef.present();
+    if(channels==1||channels==2||channels==4)out->logic.slotRoles.emplace(key,channels/2);
+   }
+  }
   catch(const std::exception& e){
    if(!allowIncompleteLogic||m.at("logic").at("geometrySelector").type!=Json::Null)throw;
    out->logic.driven=m.at("logic").at("driven").boolean;

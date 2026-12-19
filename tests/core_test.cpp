@@ -157,8 +157,60 @@ endif
   assert(unsafe.drawLive("Mesh",d).signature.empty());
  }
 }
+static void reflectedSkinMaterials(){
+ LogicSpec spec;
+ spec.sampledSlots=3;
+ spec.resources={{"resourceindices","file:i"},{"resourcea","file:a"},{"resourceb","file:b"}};
+ spec.slotMaterials={{"file:a","light"},{"file:b","color"}};
+ spec.slotRoles={{"file:a",1},{"file:b",0}};
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"ps-t0","Mesh","ps-t0"},{"ps-t1","Mesh","ps-t1"}};
+ spec.files={{"","filters.ini",R"ini(
+[ResourceIndices]
+[ResourceA]
+[ResourceB]
+[TextureOverrideA]
+hash = 000000ab
+filter_index = 17
+[TextureOverrideB]
+hash = 000000ba
+filter_index = 91
+[TextureOverridePart]
+hash = 1234abcd
+handling = skip
+ib = ResourceIndices
+local $a = ps-t0
+local $b = ps-t1
+drawindexed = 3,0,0
+if $a == 17
+ ps-t0 = ResourceA
+elif $a == 91
+ ps-t0 = ResourceB
+endif
+if $b == 17
+ ps-t1 = ResourceA
+elif $b == 91
+ ps-t1 = ResourceB
+endif
+drawindexed = 3,3,0
+)ini"}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.live=d.packedMaterials=true;d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+ assert(driver.drawLive("Mesh",d).slotMaterials.empty());
+ d.reflectedMaterials=3;
+ const auto fallback=driver.drawLive("Mesh",d);
+ assert(fallback.reflectedMaterial&&fallback.slotMaterials.size()==1);
+ assert(fallback.slotMaterials.at(1)[0]=="color"&&fallback.slotMaterials.at(1)[1]=="light");
+ d.bindings["ps-t0"]=migoto::Ref::game(0xab);d.bindings["ps-t1"]=migoto::Ref::game(0xba);
+ const auto direct=driver.drawLive("Mesh",d);
+ assert(!direct.reflectedMaterial&&direct.slotMaterials.at(1)[0]=="light"&&direct.slotMaterials.at(1)[1]=="color");
+ d.bindings.erase("ps-t0");d.bindings.erase("ps-t1");
+ auto& text=spec.files[0].text;
+ text.replace(text.find("ps-t1 = ResourceB"),17,"ps-t1 = ResourceA");
+ LogicDriver asymmetric(spec,{},LogicDriver::Source::VulkanModel);
+ assert(asymmetric.drawLive("Mesh",d).slotMaterials.empty());
+}
 int main(int argc,char**argv){
- if(argc==1){vulkanUvPacking();packedSkinFallback();}
+ if(argc==1){vulkanUvPacking();packedSkinFallback();reflectedSkinMaterials();}
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}

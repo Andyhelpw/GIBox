@@ -1385,8 +1385,9 @@ public:
  // Resolve only requested element-zero slots. Ambiguous PC identities stay
  // unknown rather than changing the result according to candidate order.
  template<class Index>
- std::array<std::optional<uint32_t>,3> skinSamples(uintptr_t command,unsigned mask,const Index& rules){
+ std::array<std::optional<uint32_t>,3> skinSamples(uintptr_t command,unsigned mask,const Index& rules,bool* matched=nullptr){
   std::array<std::optional<uint32_t>,3> raw{},selected{};
+  if(matched)*matched=false;
   std::lock_guard<std::mutex> lock(m);
   const auto* state=drawResourcesLocked(command);if(!state)return raw;
   unsigned ambiguous=0;
@@ -1395,6 +1396,7 @@ public:
    if(slot.kind!=ResourceKind::Texture||slot.set||slot.element||i>=raw.size()||!(mask&(1u<<i)))continue;
    if(!hit.raw)raw[i]=hit.hash;
    if(!rules.count(hit.hash))continue;
+   if(matched)*matched=true; // Conflicting matches also exclude a semantic fallback.
    if(selected[i]&&selected[i]!=hit.hash)ambiguous|=1u<<i;
    selected[i]=hit.hash;
   }

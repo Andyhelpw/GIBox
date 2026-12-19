@@ -98,7 +98,7 @@ public:
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
                   std::map<size_t,std::array<std::string,3>> slotMaterials{};
-                  std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false;migoto::Ref deformed{};};
+                  std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false,reflectedMaterial=false;migoto::Ref deformed{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -398,6 +398,7 @@ public:
    for(const auto& clear:plan.clears)if(storage(clear.buffer)==storage(plan.deformed))return {};
   }
   plan.missingMaterial=result.missingMaterial;
+  plan.reflectedMaterial=result.reflectedMaterial;
   if(result.baseSkin||result.missingMaterial){
    if(!plan.packed||!result.skip||emptySegmentOnly)return {};
    plan.baseSkin=result.baseSkin;
@@ -608,9 +609,17 @@ private:
   const auto& next=branch.falsePre.commands.front();
   return next->kind()==Kind::If&&materialGuard(static_cast<const If&>(*next),local);
  }
- void indexMaterialLocals(const std::vector<const migoto::Command*>& commands){
+ void indexMaterialLocals(const std::vector<const migoto::Command*>& commands,const std::set<float>& tags){
   using namespace migoto;
   if(!spec.sampledSlots)return;
+  // Some authors repeat the same tag -> resource table for every possible
+  // PS slot. Only these permutation-independent tables can use reflection
+  // when the mobile texture has no matching PC hash.
+  using Table=std::vector<std::pair<float,std::string>>;
+  std::array<Table,3> tables;
+  std::array<const Command*,3> locals{};
+  std::map<unsigned,float> selectors;
+  bool symmetric=!tags.empty()&&!spec.slotRoles.empty();
   for(const auto* cmd:commands){
    if(cmd->kind()!=Kind::Assign)continue;
    const auto& local=static_cast<const Assign&>(*cmd);
@@ -621,13 +630,49 @@ private:
    for(const auto* use:commands){
     if(use==cmd||lower(use->line).find(local.var->name)==std::string::npos)continue;
     if(use->kind()!=Kind::If||!materialGuard(static_cast<const If&>(*use),local)){safe=false;break;}
+    if(symmetric){
+     const auto& guard=static_cast<const If&>(*use);
+     const float tag=guard.cond.root->rhs->value;
+     const auto& write=static_cast<const Bind&>(*guard.truePre.commands.front());
+     const auto file=spec.resources.find(write.src);
+     if(file==spec.resources.end()||!tags.count(tag)){symmetric=false;continue;}
+     const auto role=spec.slotRoles.find(file->second);
+     if(role==spec.slotRoles.end()){symmetric=false;continue;}
+     const auto [at,added]=selectors.emplace(role->second,tag);
+     if(!added&&at->second!=tag)symmetric=false;
+     tables[slot[4]-'0'].emplace_back(tag,file->second);
+    }
     used=true;
    }
-   if(safe&&used)skinPolicy.optionalFilters.insert(cmd);
+   if(safe&&used){
+    skinPolicy.optionalFilters.insert(cmd);
+    auto& entry=locals[slot[4]-'0'];
+    if(entry)symmetric=false;
+    entry=cmd;
+   }else symmetric=false;
   }
+  if(!symmetric||selectors.size()<2)return;
+  const Table* first=nullptr;
+  std::set<float> unique;
+  for(const auto& [role,tag]:selectors){
+   if(role>=locals.size()||!locals[role]||!unique.insert(tag).second)return;
+   if(first&&*first!=tables[role])return;
+   first=&tables[role];
+  }
+  if(size_t(std::count_if(locals.begin(),locals.end(),[](auto p){return p!=nullptr;}))!=selectors.size())return;
+  for(const auto& [role,tag]:selectors)skinPolicy.materialSelectors.emplace(locals[role],std::make_pair(role,tag));
  }
  void indexSkinEffects(){
   using namespace migoto;
+  std::set<float> tags;
+  if(!spec.slotRoles.empty())for(const auto& entry:engine.overrides){
+   for(const auto& rule:entry.second){
+    if(rule.filterIndex>0&&rule.filterIndex!=FLT_MAX&&!rule.drawMatch&&rule.match.empty()&&
+       rule.vulkanMatch.empty()&&rule.list&&rule.list->pre.commands.empty()&&rule.list->post.commands.empty()){
+     tags.insert(rule.filterIndex);
+    }
+   }
+  }
   for(const auto& entry:engine.lists){
    if(!startsWith(entry.first,"textureoverride")&&!startsWith(entry.first,"commandlist"))continue;
    const auto& section=*entry.second;
@@ -642,7 +687,7 @@ private:
     }
    };
    visit(visit,section.pre);
-   indexMaterialLocals(commands);
+   indexMaterialLocals(commands,tags);
    std::map<const Command*,SkinCompute> effects;
    std::map<std::string,std::vector<const Command*>> rebind;
    for(const auto* cmd:commands){

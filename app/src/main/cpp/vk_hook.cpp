@@ -14664,11 +14664,26 @@ void recordSkinLayer(VkCommandBuffer command,const TintDraw::Pass& pass,VkPipeli
 }
 // Mirror the original INI texture backend's set-zero ps-tN namespace. Only
 // actual bound image identities participate in filter_index evaluation.
-void observeSkinSlots(migoto::DrawInfo& draw,uintptr_t command,unsigned mask,const migoto::Engine& engine){
- const auto slots=T().skinSamples(command,mask,engine.overrides);
+void observeSkinSlots(migoto::DrawInfo& draw,uintptr_t command,unsigned mask,const migoto::Engine& engine,
+                      const ms::vkcap::MaterialTextureSlots* reflected=nullptr,const TintSet* material=nullptr){
+ bool matched=false;
+ const auto slots=T().skinSamples(command,mask,engine.overrides,&matched);
  for(unsigned i=0;i<slots.size();i++){
-  if(slots[i])draw.bindings.emplace("ps-t"+std::to_string(i),migoto::Ref::game(*slots[i]));
+  if(!slots[i])continue;
+  draw.bindings.emplace("ps-t"+std::to_string(i),migoto::Ref::game(*slots[i]));
  }
+ if(matched||!reflected||!material)return;
+ const auto sampled=imageMask(*material)&material->written;
+ unsigned mapped=0,used=0;
+ for(unsigned role=0;role<slots.size();++role){
+  const auto& binding=(*reflected)[role];
+  if(!binding||binding->set||binding->element||binding->binding>=tintBindings)continue;
+  const auto bit=1u<<binding->binding;
+  if(used&bit)return;
+  used|=bit;
+  if((sampled&bit)&&material->images[binding->binding].imageView)mapped|=1u<<role;
+ }
+ draw.reflectedMaterials=mapped;
 }
 bool bindSkinMaterials(const SharedSkin& skin,const ms::LogicDriver::LiveDraw& selection,std::vector<SharedSkinDraw>& rows){
  for(const auto& [row,slots]:selection.slotMaterials){
@@ -14747,7 +14762,11 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  describeDrawBuffers(draw,device,bind,command,driver.core(),profile.shaderAssets?&profile.shaderAssets->buffers:nullptr);
  if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
- if(profile.logic->sampledSlots)observeSkinSlots(draw,in,profile.logic->sampledSlots,driver.core());
+ if(profile.logic->sampledSlots){
+  const auto reflected=device.textureSlots.find(bind.pipeline);
+  observeSkinSlots(draw,in,profile.logic->sampledSlots,driver.core(),
+                   reflected==device.textureSlots.end()?nullptr:&reflected->second,boundTintSet(device,bind));
+ }
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
   // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
   if(source&&(binding==0||binding==2))continue;
@@ -15129,7 +15148,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      pendingLogic->reportedFallbacks|=1;
      T().noteTextureEvent("vulkan-skin-base",T().skinMods[shared.profile]+"：动态顶点的索引及权重使用已验证的基础网格，变形是否接入见 morph / deform 记录");
     }
-    if(selection.missingMaterial&&!(pendingLogic->reportedFallbacks&2)){
+    if(selection.reflectedMaterial&&!(pendingLogic->reportedFallbacks&16)){
+     pendingLogic->reportedFallbacks|=16;
+     T().noteTextureEvent("vulkan-skin-material",T().skinMods[shared.profile]+"：按着色器用途和 INI 对称材质分支绑定已确认的贴图");
+    }
+    if(selection.missingMaterial&&!selection.reflectedMaterial&&!(pendingLogic->reportedFallbacks&2)){
      pendingLogic->reportedFallbacks|=2;
      T().noteTextureEvent("vulkan-skin-material",T().skinMods[shared.profile]+"：部分贴图槽位未识别，保留该槽位材质，继续执行几何绘制");
     }

@@ -231,6 +231,7 @@ struct DrawInfo {
  // Device-proven equivalents of public API lists. Author lists retain their original identity.
  const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
  bool packedMaterials=false;
+ unsigned reflectedMaterials=0;
  bool packedSkinInputs=false;
  bool deformSkin=false;
  BufferRef priorDeformation{};
@@ -368,7 +369,7 @@ struct AttachmentBinding {
  std::string where;
 };
 struct DrawResult {
- bool baseSkin=false,missingMaterial=false;
+ bool baseSkin=false,missingMaterial=false,reflectedMaterial=false;
  struct TransparencyRequest {
   IssuedDraw draw;
   size_t beforeDraw;
@@ -567,6 +568,7 @@ struct KeySection {
 
 struct PackedDrawPolicy {
  std::set<const Command*> omit,optionalFilters;
+ std::map<const Command*,std::pair<unsigned,float>> materialSelectors;
 };
 struct RunState:Context {
  const PackedDrawPolicy* packedPolicy=nullptr;
@@ -1185,7 +1187,15 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
  void run(RunState& s)override{
   s.optionalFilter=s.packedPolicy&&s.packedPolicy->optionalFilters.count(this);
-  float v=value(s);s.optionalFilter=false;
+  float v=value(s);
+  if(s.optionalFilter&&s.draw&&s.draw->reflectedMaterials&&s.result&&v==0){
+   const auto use=s.packedPolicy->materialSelectors.find(this);
+   if(use!=s.packedPolicy->materialSelectors.end()&&(s.draw->reflectedMaterials&(1u<<use->second.first))){
+    v=use->second.second;
+    s.result->reflectedMaterial=true;
+   }
+  }
+  s.optionalFilter=false;
   if(param){auto k=std::make_pair(index,comp);
   const auto old=s.e.params.find(k);
   if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}

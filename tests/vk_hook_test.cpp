@@ -2876,7 +2876,23 @@ static void publicResourcesTrial(){
   input.bindings["ps-t0"]=migoto::Ref::game(android);
   auto miss=driver.drawLive("Part",input);
   assert(miss.slotMaterials.empty()&&miss.signature==plan.signature);
-  assert(!tracker.skinSamples(id,1,std::set<uint32_t>{rgba,raw})[0]);
+  bool matched=false;
+  assert(!tracker.skinSamples(id,1,std::set<uint32_t>{rgba,raw},&matched)[0]&&matched);
+  MaterialTextureSlots reflected{};
+  reflected[0]=ResourceSlot{ResourceKind::Texture,0,5};
+  reflected[1]=ResourceSlot{ResourceKind::Texture,0,3};
+  TintSet set{};set.shape=6;set.written=1u<<5;
+  set.images[5].imageView=fake<VkImageView>(9818);
+  set.images[3].imageView=fake<VkImageView>(9819);
+  migoto::DrawInfo direct,unmatched,ambiguous;
+  observeSkinSlots(direct,id,1,driver.core(),&reflected,&set);
+  assert(!direct.reflectedMaterials);
+  migoto::Engine empty;
+  observeSkinSlots(unmatched,id,1,empty,&reflected,&set);
+  assert(unmatched.reflectedMaterials==1);
+  reflected[1]=reflected[0];
+  observeSkinSlots(ambiguous,id,1,empty,&reflected,&set);
+  assert(!ambiguous.reflectedMaterials);
  }
  static unsigned native;
  native=0;
