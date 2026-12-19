@@ -10,7 +10,32 @@ final class GpuTextures {
     static final int VERSION=1;
     static final int MODEL_VERSION=2;
     static final int COLOR=0,NORMAL=1,EXACT=2,UI=3;
+    static final int DEFAULT_COMPRESSION=50;
+    static final List<Integer> COMPRESSION_LEVELS=Collections.unmodifiableList(
+        Arrays.asList(0,10,30,DEFAULT_COMPRESSION,70,80,90,100));
     private GpuTextures() {}
+
+    // Old preferences stored arbitrary percentages. Match both footprints, not the nearest label.
+    static int compressionStep(int rate) {
+        int color=astcBlock(COLOR,rate),detail=astcBlock(NORMAL,rate);
+        for(int i=0;i<COMPRESSION_LEVELS.size();i++){
+            int level=COMPRESSION_LEVELS.get(i);
+            if(astcBlock(COLOR,level)==color&&astcBlock(NORMAL,level)==detail)return i;
+        }
+        throw new IllegalStateException("缺少对应的贴图压缩档位");
+    }
+
+    // ASTC bitrate is selected by block footprint. Preserve the old 6/4 defaults,
+    // keep data maps exact and limit the coarser footprints to colour images.
+    static int astcBlock(int use,int compression) {
+        if(compression<=0||use==EXACT)return 0;
+        if(use!=COLOR)return compression<=60?4:compression<=80?5:6;
+        if(compression<=20)return 4;
+        if(compression<=40)return 5;
+        if(compression<=60)return 6;
+        if(compression<=75)return 8;
+        return compression<=90?10:12;
+    }
 
     static int use(String role) {
         if("diffuse".equals(role))return COLOR;
@@ -133,7 +158,7 @@ final class GpuTextures {
         int w=head.getInt(),h=head.getInt(),mips=head.getInt(),color=head.getInt(),format=head.getInt();
         if(colorOverride!=0&&(format<=3||format==8))color=colorOverride;
         Json.check(w>0&&h>0&&w<=8192&&h<=8192&&mips>0&&mips<=32-Integer.numberOfLeadingZeros(Math.max(w,h))&&
-                   color>=0&&color<=2&&format>=0&&format<=10&&result.length==20+bytes(w,h,mips,format),"GPU 贴图数据不完整");
+                   color>=0&&color<=2&&format>=0&&format<=14&&result.length==20+bytes(w,h,mips,format),"GPU 贴图数据不完整");
         if(format==0&&fit<0&&w==((Number)row.get("width")).intValue()&&h==((Number)row.get("height")).intValue()&&
            mips==(row.get("mips") instanceof Number?((Number)row.get("mips")).intValue():1)&&
            (ddColor(row.get("colorSpace"))==color||!row.containsKey("colorSpace"))&&
@@ -158,7 +183,7 @@ final class GpuTextures {
     }
 
     private static long bytes(int w,int h,int mips,int format) {
-        int side=format==10?6:4;
+        int side=format==10?6:format==11?5:format==12?8:format==13?10:format==14?12:4;
         long result=0;
         for(int i=0;i<mips;i++,w=Math.max(1,w/2),h=Math.max(1,h/2)){
             result+=format==0?4L*w*h:(long)((w+side-1)/side)*((h+side-1)/side)*(format==1||format==4?8:16);

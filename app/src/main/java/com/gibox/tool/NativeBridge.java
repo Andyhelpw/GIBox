@@ -25,9 +25,9 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return packDdsBlocks(image);
     }
-    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) {
+    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int block) {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
-        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
+        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit,block);
     }
     static synchronized byte[] graphicsShader(String root,String source,String bundled,String managed,String libraries,int stage) {
         System.loadLibrary("gibox_shader");
@@ -79,7 +79,8 @@ public final class NativeBridge {
         return new String(drawsUtf8(request.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.nio.charset.StandardCharsets.UTF_8);
     }
     private static native byte[] drawsUtf8(byte[] request);
-    public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
+    static native void reserveVulkanPage(String packageName);
+    public static native void start(String packageName,String privateDir,byte[] synthesisIcon,boolean duringCreation);
     static boolean inputReady() { return loaded; }
     static native void inputKey(int code, boolean down);
     static native void inputWindow(int width, int height, int dpi, int left, int top, int right, int bottom);
@@ -89,5 +90,5 @@ public final class NativeBridge {
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
     private static native byte[] packDdsBlocks(byte[] dds);
-    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit);
+    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int block);
 }

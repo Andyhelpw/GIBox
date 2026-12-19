@@ -322,27 +322,79 @@ struct Patch : Module {
          input[next+1][1]==condition?field+next+1:0;
  }
 
- // Both native branches clamp bloom and square-root encode it into the same stored alpha.
- // Identify that alpha by the final store to location 1, then verify the native uniform branch.
- std::vector<std::pair<size_t,size_t>> deferredEmissionSites(uint32_t& normalization)const{
-  if(!output)return {};
-  uint32_t packed=0;size_t final=0;
-  for(size_t i=sample+1;i+1<instructions.size();i++){
-   const auto& load=instructions[i];const auto& store=instructions[i+1];
-   if(load.is(SpvOpLoad,4)&&load[1]==vec4&&store.is(SpvOpStore,3)&&store[1]==output&&store[2]==load[2]){
-    if(packed)return {};
-    packed=load[3];final=i;
-   }
-  }
-  if(!packed||valueType(packed,SpvStorageClassPrivate)!=vec4)return {};
-  size_t enabled=0,scale=0;
-  std::vector<std::pair<size_t,size_t>> sites;
-  std::vector<uint32_t> alphaPointers;
-  for(size_t i=sample+1;i<final;i++){
+ // Trace location 1 alpha back to either a packed vector or the unquantized
+ // arm of a material-dependent packing branch. Never patch the packed bits.
+ struct EmissionTarget {
+  uint32_t base=0,lane=0;
+  size_t use=0;
+  bool scalar=false;
+ };
+ bool preservesAlpha(size_t at,uint32_t variable)const{
+  if(at<2)return false;
+  const auto& v=instructions[at-2];const auto& shuffle=instructions[at-1];
+  return load(v,vec4,variable)&&shuffle.is(SpvOpVectorShuffle,9)&&shuffle[1]==vec4&&
+         shuffle[3]==v[2]&&shuffle[8]==3&&store(instructions[at],variable,shuffle[2]);
+ }
+ EmissionTarget emissionTarget()const{
+  size_t final=0,alpha=0;
+  for(size_t i=function+1;i<instructions.size();++i){
    const auto& x=instructions[i];
+   if(x.is(SpvOpFunctionEnd,1))break;
+   if(x.is(SpvOpAccessChain,5)&&x[3]==output){
+    if(!constant(x[4],3)||alpha)return {};
+    alpha=i;
+   }
+   if(alpha&&i!=alpha+1&&x.is(SpvOpStore,3)&&x[1]==instructions[alpha][2])return {};
+   if(!x.is(SpvOpStore,3)||x[1]!=output)continue;
+   if(final)return {};
+   final=i;
+  }
+  if(!final)return {};
+  const auto& v=instructions[final-1];
+  if(!alpha&&v.is(SpvOpLoad,4)&&v[1]==vec4&&v[2]==instructions[final][2]&&valueType(v[3],SpvStorageClassPrivate)==vec4)
+   return {v[3],3,final-1,false};
+  if(!preservesAlpha(final,output))return {};
+  // The true arm supplies the game's alternate packing. The false arm
+  // forwards the same scalar written by both native emission branches.
+  if(alpha<14||alpha+1>=final-2)return {};
+  const auto* a=instructions.data()+alpha;
+  if(!a[-1].is(SpvOpLoad,4)||a[-1][1]!=floatType||!store(a[1],a[0][2],a[-1][2])||
+     !a[-2].is(SpvOpLabel,2)||!a[-3].is(SpvOpBranch,2)||a[-3][1]!=a[-2][1]||
+     !a[-5].is(SpvOpLoad,4)||a[-5][1]!=floatType||!store(a[-4],a[-1][3],a[-5][2]))return {};
+  const bool scalar=valueType(a[-5][3],SpvStorageClassPrivate)==floatType;
+  const auto* alt=a-(scalar?6:7);
+  if(!alt[0].is(SpvOpLabel,2)||!alt[-1].is(SpvOpBranch,2)||alt[-1][1]!=a[-2][1]||
+     !alt[-4].is(SpvOpAccessChain,5)||!load(alt[-3],floatType,alt[-4][2])||
+     !store(alt[-2],a[-1][3],alt[-3][2])||
+     !alt[-5].is(SpvOpLabel,2)||!alt[-6].is(SpvOpBranchConditional,4)||
+     alt[-6][2]!=alt[-5][1]||alt[-6][3]!=alt[0][1]||
+     !alt[-7].is(SpvOpSelectionMerge,3)||alt[-7][1]!=a[-2][1])return {};
+  if(scalar)return {a[-5][3],0,alpha-5,true};
+  if(!a[-6].is(SpvOpAccessChain,5)||a[-6][2]!=a[-5][3]||!constant(a[-6][4],0))return {};
+  const auto type=valueType(a[-6][3],SpvStorageClassPrivate);
+  if(type!=vec4&&type!=vec3&&type!=vec2)return {};
+  return {a[-6][3],0,alpha-5,false};
+ }
+
+ struct DeferredSite {size_t clamp,save,root,write;};
+ std::vector<DeferredSite> deferredEmissionSites(uint32_t& normalization)const{
+  if(!output)return {};
+  const auto target=emissionTarget();
+  if(!target.base)return {};
+  const size_t final=target.use;
+  size_t enabled=0,scale=0;
+  std::vector<DeferredSite> sites;
+  std::set<uint32_t> aliases;
+  if(target.scalar)aliases.insert(target.base);
+  for(size_t i=function+1;i<final;i++){
+   const auto& x=instructions[i];
+   if(x.is(SpvOpAccessChain,5)&&x[3]==target.base){
+    if(!constants.count(x[4]))return {};
+    if(constant(x[4],target.lane))aliases.insert(x[2]);
+   }
+   if(i<=sample)continue;
    if(member(x,"_EnableEmissionBloom",1)){if(enabled)return {};enabled=i;}
    if(member(x,"_EmissionBloomScale",1)){if(scale)return {};scale=i;}
-   if(x.is(SpvOpAccessChain,5)&&x[3]==packed&&constant(x[4],3)){alphaPointers.push_back(x[2]);}
   }
   if(!enabled||scale<=enabled||final-scale>350)return {};
   const auto branch=enabledBranch(enabled);
@@ -370,12 +422,16 @@ struct Patch : Module {
    }
    if(instructions[next].is(SpvOpAccessChain,5))++next;
    const auto& load=instructions[next++];const auto& sqrt=instructions[next++];
-   const auto& ptr=instructions[next++];const auto& store=instructions[next];
+   const size_t root=next-1;
+   if(!target.scalar){
+    if(!instructions[next].is(SpvOpAccessChain,5)||instructions[next][2]!=instructions[next+1][1])continue;
+    ++next;
+   }
+   const auto& store=instructions[next];
    if(!load.is(SpvOpLoad,4)||!sqrt.is(SpvOpExtInst,6)||sqrt[3]!=glsl||sqrt[4]!=sqrtOp||sqrt[5]!=load[2]||
-      !ptr.is(SpvOpAccessChain,5)||ptr[3]!=packed||!constant(ptr[4],3)||
-      !store.is(SpvOpStore,3)||store[1]!=ptr[2]||store[2]!=sqrt[2])continue;
+      !store.is(SpvOpStore,3)||!aliases.count(store[1])||store[2]!=sqrt[2])continue;
    if(load[3]!=save[1]){
-    const auto& from=instructions[next-4];const auto& dest=instructions[i+1];
+    const auto& from=instructions[root-2];const auto& dest=instructions[i+1];
     if(!dest.is(SpvOpAccessChain,5)||!from.is(SpvOpAccessChain,5)||from[2]!=load[3]||
        from[3]!=dest[3]||from[4]!=dest[4])continue;
    }
@@ -394,9 +450,27 @@ struct Patch : Module {
    if(i<split&&(previous!=scale+2||!instructions[scale+1].is(SpvOpLoad,4)||
       instructions[scale+1][3]!=instructions[scale][2]||normalize[3]!=instructions[scale+1][2]))continue;
    normalization=normalize[4];
-   sites.emplace_back(i,saveAt);
+   sites.push_back({i,saveAt,root,next});
   }
-  if(alphaPointers.size()!=2||sites.size()!=2||sites[0].first>=split||sites[1].first<=split)return {};
+  if(sites.size()!=2||sites[0].write>=split||sites[1].clamp<=split)return {};
+  const auto merge=instructions[branch-1][1];
+  for(const auto& site:sites){
+   size_t end=site.write+1;
+   while(end<final&&!instructions[end].is(SpvOpBranch,2)){
+    if(instructions[end].is(SpvOpLabel,2))return {};
+    ++end;
+   }
+   if(end>=final||instructions[end][1]!=merge)return {};
+  }
+  // Ignore dead uses of a recycled register before each assignment, but
+  // reject overwrites through any pointer, including ones made earlier.
+  for(size_t i=sites[0].write+1;i<final;++i){
+   if(i>=split&&i<=sites[1].write)continue;
+   const auto& x=instructions[i];
+   if((x[0]&0xffff)!=SpvOpStore)continue;
+   if(aliases.count(x[1]))return {};
+   if(x[1]==target.base&&(target.lane!=3||!preservesAlpha(i,target.base)))return {};
+  }
   return sites;
  }
 
@@ -919,7 +993,7 @@ struct Patch : Module {
   if(fallback&&!guardedCoverage)return {};
   const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
   uint32_t normalization=0;
-  const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites(normalization):std::vector<std::pair<size_t,size_t>>{};
+  const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites(normalization):std::vector<DeferredSite>{};
   const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
   const bool hsv=materialMask&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
                  sample+1<instructions.size()&&instructions[sample+1].is(SpvOpStore,3)&&
@@ -1005,14 +1079,17 @@ struct Patch : Module {
     emit(sampling,SpvOpAccessChain,{vecPointer,ptr,params,zero});
     emit(sampling,SpvOpLoad,{vec4,tune,ptr});
    }
-   uint32_t coverageScale=0;
+   uint32_t coverageScale=0,opacity=0;
    const bool covered=lighting&&!layer&&cutout;
    if(hsv||covered){
     const auto hsvPtr=id(),hsvTune=id();
     emit(sampling,SpvOpAccessChain,{vecPointer,hsvPtr,params,one});
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
     if(hsv){patchHsv(pixel,hsvTune);}
-    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune);}
+    if(covered){
+     opacity=effectiveOpacity(sampling,pixel,tune);
+     coverageScale=materialCoverage(sampling,opacity,hsvTune);
+    }
    }
    if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,coverageScale);}
    uint32_t compositionReady=0;
@@ -1026,10 +1103,11 @@ struct Patch : Module {
    }
    if(cutout){patchCutout(pixel,tune,bool(outline.at),sites,layerOutput,effect==FrontLayer||effect==FrontScalarLayer,
                           compositionReady,coverageRange,fallback);}
-   uint32_t delta=0;
+   uint32_t delta=0,outputGlow=0;
    if(lighting&&!deferred.empty()){
-    // Deferred lighting decodes albedo alpha as 20 * alpha². Apply the TexFx
-    // green (o1.w) and blue contributions in linear space before the native sqrt.
+    // TexFx applies green to the encoded o1.w. Mobile has no separate
+    // o4.x, so keep blue in the native linear bloom path. Fractional
+    // coverage and transparency layers retain their linear blend units.
     const auto glow=id(),glowScale=id(),glowDelta=id(),bloomMask=id(),bloomScale=id(),bloomDelta=id();
     const auto combined=id();
     emit(sampling,SpvOpCompositeExtract,{floatType,glow,pixel,1});
@@ -1038,19 +1116,32 @@ struct Patch : Module {
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomMask,pixel,2});
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
     emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
-    emit(sampling,SpvOpFAdd,{floatType,combined,glowDelta,bloomDelta});
-    // Visibility and storage encoding are independent. Both native branches
-    // normalize linear emission, including opaque pixels and layer draws.
+    uint32_t linearGlow=glowDelta;
+    if(opacity){
+     const auto opaque=id();
+     outputGlow=id();linearGlow=id();
+     emit(sampling,SpvOpFOrdEqual,{boolType,opaque,opacity,zeroFloat});
+     emit(sampling,SpvOpSelect,{floatType,outputGlow,opaque,glowDelta,zeroFloat});
+     emit(sampling,SpvOpSelect,{floatType,linearGlow,opaque,zeroFloat,glowDelta});
+    }
+    emit(sampling,SpvOpFAdd,{floatType,combined,linearGlow,bloomDelta});
     const auto visible=applyCoverage(sampling,combined,coverageScale);
     delta=id();
     emit(sampling,SpvOpFMul,{floatType,delta,visible,normalization});
    }
-   for(const auto& [clamp,store]:deferred)if(lighting){
+   for(const auto& site:deferred)if(lighting){
+    const auto clamp=site.clamp,store=site.save;
     const auto sum=id(),clamped=id();
     const auto& original=instructions[clamp];
     emit(after[clamp],SpvOpFAdd,{floatType,sum,original[2],delta});
     emit(after[clamp],SpvOpExtInst,{floatType,clamped,glsl,clampOp,sum,original[6],original[7]});
     replaceAt(store,2,clamped);
+    if(outputGlow){
+     const auto lit=id(),saturated=id();
+     emit(after[site.root],SpvOpFAdd,{floatType,lit,instructions[site.root][2],outputGlow});
+     emit(after[site.root],SpvOpExtInst,{floatType,saturated,glsl,clampOp,lit,original[6],original[7]});
+     replaceAt(site.write,2,saturated);
+    }
    }
   }
   auto code=rewrite(annotations,declarations,functions,after,replace,layerOutput);

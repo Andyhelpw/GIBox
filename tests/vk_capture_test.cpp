@@ -438,6 +438,19 @@ int main(){
   probe.setSkinReplacement(true,true,{});
   probe.drawIndexed(1,3,1,0,0,0,&inactive);
   assert(!inactive);
+  probe.setSkinReplacement(true,true,{"Synthetic"});
+  auto& rule=probe.iniSkinRules[pc][0];
+  rule.excludedFirst.reset();
+  rule.unpackedFirst=std::make_shared<const std::set<uint32_t>>(std::set<uint32_t>{0});
+  SkinHit missing,packed,multi;
+  probe.drawIndexed(1,3,1,0,0,0,&missing);
+  probe.drawIndexed(1,3,1,3,0,0,&packed);
+  probe.drawIndexed(1,3,2,0,0,0,&multi);
+  assert(missing&&missing.emptySegmentOnly&&!missing.skipRemainder&&missing.first==0&&missing.iniHash==pc);
+  assert(packed&&!packed.emptySegmentOnly&&packed.first==3&&!multi);
+  probe.setSkinReplacement(true,true,{});
+  probe.drawIndexed(1,3,1,0,0,0,&inactive);
+  assert(!inactive);
  }
  {Tracker gpu;gpu.allSkins=true;gpu.inspectResources=true;gpu.probeOnly=true;gpu.skinMods={"GPU"};gpu.setSkinReplacement(true,true,{"GPU"});
   const std::array<uint8_t,64> stagingBytes=[](){std::array<uint8_t,64> b{};for(unsigned i=0;i<b.size();i++)b[i]=uint8_t(i+19);return b;}();

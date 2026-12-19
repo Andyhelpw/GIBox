@@ -99,7 +99,13 @@ struct IniSet {
    Line l;l.raw=line;l.ns=ns;l.file=path;l.number=int(n+1);
    if(eq!=std::string::npos){l.hasEquals=true;l.key=trim(line.substr(0,eq));l.val=trim(line.substr(eq+1));
     if(l.val.empty()){warn(path,"条目没有值：\""+line+"\"（["+current->name+"]）");continue;}}
-   else if(!noEquals){warn(path,"格式错误的行：\""+line+"\"（["+current->name+"]）");continue;}
+   else if(!noEquals){
+    // XXMI ignores malformed key entries before inserting them in the section.
+    // Keep the line diagnostic without rejecting independent texture overrides.
+    if(istarts(current->name,"Key"))notice("已忽略没有等号的按键条目：\""+line+"\"（["+current->name+"]）");
+    else warn(path,"格式错误的行：\""+line+"\"（["+current->name+"]）");
+    continue;
+   }
    current->lines.push_back(l);}
  }
  // Sections whose name starts with a prefix, sorted the way the std::map in 3DMigoto iterates them.

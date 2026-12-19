@@ -43,9 +43,16 @@ public final class ModernEntry extends XposedModule {
         try {
             Method create = Instrumentation.class.getDeclaredMethod("callApplicationOnCreate", Application.class);
             hook(create).intercept(chain -> {
-                Object result = chain.proceed();
+                Loader.Creation creation = new Loader.Creation();
+                try { Loader.install((Application) chain.getArg(0), apk, log, creation); }
+                catch (Throwable error) { step("early preparation failed", error); }
+                boolean ready = false;
+                Object result;
+                try {
+                    result = chain.proceed();
+                    ready = true;
+                } finally { creation.finish(ready); }
                 step("Application created", null);
-                Loader.install((Application) chain.getArg(0), apk, log);
                 return result;
             });
             Method resume = Activity.class.getDeclaredMethod("onResume");

@@ -29,7 +29,7 @@ inline std::vector<GpuTextureVariant> gpuTextureVariants(const Json& row){
            path.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-",4)==path.size()-4,"GPU 贴图路径无效");
    const auto w=number("width",1,8192),h=number("height",1,8192);
    result.push_back({path,w,h,number("mips",1,textureMipCount(w,h)),TextureColor(number("colorSpace",0,2)),
-                    TextureStorage(number("format",0,unsigned(TextureStorage::Astc6x6))),
+                    TextureStorage(number("format",0,unsigned(TextureStorage::Astc12x12))),
                     entry.at("fit").type==Json::Null?-1:int(number("fit",0,2))});
   }catch(const std::exception&){}
  }

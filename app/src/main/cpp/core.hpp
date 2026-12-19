@@ -41,7 +41,18 @@ struct Material {std::string name;unsigned slot;};
 struct Skin {Bytes data;std::set<unsigned> used;};
 struct Submesh {unsigned start,count;};
 enum class TextureColor : unsigned {Role,Linear,Srgb};
-enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7,Astc4x4,Astc6x6};
+// Serialized in GPU manifests. Keep existing IDs stable.
+enum class TextureStorage : unsigned {Rgba8,BC1,BC2,BC3,BC4,BC5,BC6U,BC6S,BC7,Astc4x4,Astc6x6,Astc5x5,Astc8x8,Astc10x10,Astc12x12};
+inline unsigned textureBlockSide(TextureStorage storage){
+ switch(storage){
+  case TextureStorage::Astc5x5:return 5;
+  case TextureStorage::Astc6x6:return 6;
+  case TextureStorage::Astc8x8:return 8;
+  case TextureStorage::Astc10x10:return 10;
+  case TextureStorage::Astc12x12:return 12;
+  default:return 4;
+ }
+}
 enum class TextureUse : unsigned {Color,Normal,Exact,Ui};
 struct Texture {
  unsigned w,h;Bytes pixels;unsigned mips=1;TextureColor color=TextureColor::Role;
@@ -52,7 +63,7 @@ inline unsigned textureMipCount(unsigned w,unsigned h){unsigned n=0;for(auto sid
 inline uint64_t textureLevelBytes(unsigned w,unsigned h,TextureStorage storage){
  if(storage==TextureStorage::Rgba8)return 4ull*w*h;
  const unsigned blockBytes=storage==TextureStorage::BC1||storage==TextureStorage::BC4?8:16;
- const unsigned side=storage==TextureStorage::Astc6x6?6:4;
+ const unsigned side=textureBlockSide(storage);
  return uint64_t((w+side-1)/side)*((h+side-1)/side)*blockBytes;
 }
 inline uint64_t textureBytes(unsigned w,unsigned h,unsigned mips,TextureStorage storage=TextureStorage::Rgba8){uint64_t bytes=0;
@@ -126,7 +137,7 @@ inline void remap(Skin& s,const std::vector<int>& map){
   for(int j=0;j<4;j++){float w=j<n&&sum>0?slot[j].first/sum:0.f;std::memcpy(v+4*j,&w,4);put32(v+16+4*j,j<n?slot[j].second:0);}}}
 Texture decodeDds(const Bytes& b);
 std::optional<Texture> decodeGpuDds(const Bytes& b,TextureColor overrideColor);
-std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit);
+std::optional<Texture> encodeAstc(Texture input,bool linear,TextureUse use,bool flip,bool circle,float aspect,int fit,int block=-1);
 Texture decodeModelDds(const Bytes& b,bool roleLinear,TextureColor overrideColor=TextureColor::Role);
 std::optional<Texture> packBlockDds(const Bytes& b);
 void buildTextureMips(Texture& texture,bool roleLinear);

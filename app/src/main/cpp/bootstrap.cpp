@@ -10,6 +10,9 @@
 #include <link.h>
 #include <iterator>
 #include <thread>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 #include "dobby.h"
 #include "vk_capture.hpp"
@@ -121,16 +124,41 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLib
   return env->NewStringUTF(result.c_str());
  }catch(const std::exception& error){if(!env->ExceptionCheck()){exception(env,error);}return nullptr;}
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData){try{
- auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;
+static bool gamePackage(const std::string& pkg){
+ return pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact";
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_reserveVulkanPage(JNIEnv* env,jclass,jstring jp){
+ try{
+  auto pkg=jstringValue(env,jp);
+  if(!env->ExceptionCheck()&&gamePackage(pkg)&&!started.load())
+   ms::vkhook::reservePage(ms::logThresholdOf(sharedDir(pkg))==int(ms::Level::Debug));
+ }catch(const std::exception&){} // Optional reservation, normal installation can still allocate.
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData,jboolean duringCreation){try{
+ auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(gamePackage(pkg),"不支持的包名");if(started.exchange(true))return;
  bool vulkanInstalled=false;
  {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
   std::string loadingFit;std::vector<std::string> compatibility;
-  auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false;
+  auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false,debugInstall=false;
   auto install=[&](){
-   try{installed=ms::vkhook::install(detail);}catch(const std::exception& e){detail=e.what();}
+   std::string diagnostic;
+   try{installed=ms::vkhook::install(detail,debugInstall?&diagnostic:nullptr);}catch(const std::exception& e){detail=e.what();}
+   if(!diagnostic.empty())try{
+    diagnostic+=duringCreation?" during_creation=1":" during_creation=0";
+#if defined(__ANDROID__)
+    auto property=[](const char* name){
+     char value[PROP_VALUE_MAX]={};
+     if(__system_property_get(name,value)<=0)return std::string("unknown");
+     for(char& c:value)if(c&&c<=' ')c='_';
+     return std::string(value);
+    };
+    diagnostic+=" android="+property("ro.build.version.release")+" soc="+property("ro.soc.model");
+#endif
+    bootLog(pkg,"vulkan-install-diag",diagnostic);
+   }catch(const std::exception&){}
   };
   try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
+   debugInstall=ms::logThreshold(c)==int(ms::Level::Debug);
    if(t.type==ms::Json::Object||t.type==ms::Json::Null){auto flag=[&](const char* k){return t.at(k).type==ms::Json::Bool&&t.at(k).boolean;};
     mode=ms::vkcap::modeFrom(t.at("hashMode").type==ms::Json::String?t.at("hashMode").string:std::string(),flag("ibHash"),flag("capture"));
     master=c.at("enabled").type==ms::Json::Bool&&c.at("enabled").boolean;
@@ -293,7 +321,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDds
  return gpuTexturePayload(env,*packed);
  }catch(const std::exception& e){exception(env,e);return nullptr;}}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
- JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit,jint block){try{
  if(started.load(std::memory_order_acquire))return nullptr;
  ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
              (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
@@ -321,6 +349,6 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeG
   }
  }
  if(!pixels)return nullptr;
- auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);
+ auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit,block);
  return result?gpuTexturePayload(env,*result):nullptr;
  }catch(const std::exception& e){exception(env,e);return nullptr;}}

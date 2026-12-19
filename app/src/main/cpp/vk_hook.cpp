@@ -10,9 +10,8 @@
 // mapped with branch target checks, so an indirect branch may only land on a "bti" / "paciasp" instruction. Dobby
 // relocated the exported stub's direct "b" into the loader's internal GetInstanceProcAddr as "br x17", which lands on a
 // function only ever reached by direct branches: SIGILL ILL_ILLOPC at its first instruction, x17 = pc. Here exactly one
-// instruction of each stub is rewritten: its direct "b" becomes a direct "b" into a page of ours within 128 MiB, which
-// goes on to the wrapper; the original target is reached from that page by a direct "b" too. A stub of another shape is
-// left alone and its first words are logged.
+// instruction of each stub is rewritten. Preserve a tail branch as B or a framed call as BL so the loader still
+// restores its own frame. The original target is reached from the shared page by a direct B in both cases.
 #include "vk_capture.hpp"
 #include "dobby.h"
 #include <algorithm>
@@ -32,7 +31,9 @@
 #include <initializer_list>
 #include <dlfcn.h>
 #include <map>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -2959,7 +2960,11 @@ VkFormat uploadFormat(ms::TextureStorage storage,bool linear){
   case Format::BC6S:return VK_FORMAT_BC6H_SFLOAT_BLOCK;
   case Format::BC7:return linear?VK_FORMAT_BC7_UNORM_BLOCK:VK_FORMAT_BC7_SRGB_BLOCK;
   case Format::Astc4x4:return linear?VK_FORMAT_ASTC_4x4_UNORM_BLOCK:VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+  case Format::Astc5x5:return linear?VK_FORMAT_ASTC_5x5_UNORM_BLOCK:VK_FORMAT_ASTC_5x5_SRGB_BLOCK;
   case Format::Astc6x6:return linear?VK_FORMAT_ASTC_6x6_UNORM_BLOCK:VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+  case Format::Astc8x8:return linear?VK_FORMAT_ASTC_8x8_UNORM_BLOCK:VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
+  case Format::Astc10x10:return linear?VK_FORMAT_ASTC_10x10_UNORM_BLOCK:VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
+  case Format::Astc12x12:return linear?VK_FORMAT_ASTC_12x12_UNORM_BLOCK:VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
  }
  return VK_FORMAT_UNDEFINED;
 }
@@ -2974,7 +2979,11 @@ const char* uploadFormatName(VkFormat format){
   GIBOX_TEXTURE_FORMAT(BC6H_UFLOAT_BLOCK) GIBOX_TEXTURE_FORMAT(BC6H_SFLOAT_BLOCK)
   GIBOX_TEXTURE_FORMAT(BC7_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(BC7_SRGB_BLOCK)
   GIBOX_TEXTURE_FORMAT(ASTC_4x4_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_4x4_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_5x5_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_5x5_SRGB_BLOCK)
   GIBOX_TEXTURE_FORMAT(ASTC_6x6_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_6x6_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_8x8_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_8x8_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_10x10_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_10x10_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_12x12_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_12x12_SRGB_BLOCK)
   default:return "UNDEFINED";
  }
 #undef GIBOX_TEXTURE_FORMAT
@@ -3022,7 +3031,9 @@ struct SampledUpload {
  VkImageType type=VK_IMAGE_TYPE_2D;
  unsigned texelBytes=4,blockBytes=0;
  uint64_t levelBytes(unsigned width,unsigned height)const{
-  return blockBytes?uint64_t((width+3)/4)*((height+3)/4)*blockBytes:uint64_t(width)*height*texelBytes;
+  if(!blockBytes)return uint64_t(width)*height*texelBytes;
+  const auto block=imageBlock(format);
+  return uint64_t((width+block[0]-1)/block[0])*((height+block[1]-1)/block[1])*blockBytes;
  }
 };
 bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& u,
@@ -3056,6 +3067,7 @@ bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& 
    VkBufferImageCopy copy{};copy.bufferOffset=size;copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,level,0,1};copy.imageExtent={w,h,1};
    regions[i].push_back(copy);size+=p.levelBytes(w,h);w=std::max(w/2,1u);h=std::max(h/2,1u);
   }
+  if(size-regions[i].front().bufferOffset!=p.pixels.size())return false;
  }
  const ::VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,size,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_SHARING_MODE_EXCLUSIVE,0,nullptr};
  if(upCreateBuffer.load()(d,&b,nullptr,&u.staging)!=VK_SUCCESS){u.staging={};return false;}
@@ -4530,7 +4542,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
    }
   };
   if(bc){formats(ms::TextureStorage::BC1,ms::TextureStorage::BC7);}
-  if(astc){formats(ms::TextureStorage::Astc4x4,ms::TextureStorage::Astc6x6);}
+  if(astc){formats(ms::TextureStorage::Astc4x4,ms::TextureStorage::Astc12x12);}
   upGetPhysicalDeviceMemoryProperties.load()(p,&u.memory);
   device.budget.heap=uploadHeap(u.memory);
   device.budget.driver=supportsMemoryBudget(p,properties.apiVersion);
@@ -14296,7 +14308,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  draw.call={{"first_index",float(hit.first)},{"index_count",float(hit.count)},{"instance_count",float(instanceCount)},{"first_instance",float(firstInstance)}};
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
- auto result=driver.drawLive(match.pass->name,draw,&undo);
+ auto result=driver.drawLive(match.pass->name,draw,&undo,hit.emptySegmentOnly);
  if(deferredPose&&!result.dispatches.empty()&&!gpuCmdDispatchIndirect.load()){
   T().noteSkinBranch(skinBranchBit(SkinBranch::Compute));return {};
  }
@@ -14473,6 +14485,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
+   if(shared.emptySegmentOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
    if(profile.logic&&profile.logic->driven&&!live)return;
    if(!T().skinActive(shared.profile)&&profile.rigid)return;
    if(shared.slot>=profile.mesh->slots.size()||!state.index||(!state.vertex[0]&&!(live&&profile.rigid))){miss(SkinMiss::Resources);return;}
@@ -15332,7 +15345,55 @@ bool isB(uint32_t w){return (w&0xFC000000u)==kB;}
 bool isLanding(uint32_t w){return w==0xD503245Fu||w==0xD503249Fu||w==0xD50324DFu||w==0xD503233Fu;}   // bti c / j / jc, paciasp
 uintptr_t bTarget(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000){imm-=0x04000000;}return uintptr_t(int64_t(at)+imm*4);}
 bool bTo(uintptr_t from,uintptr_t to,uint32_t& out){int64_t d=int64_t(to)-int64_t(from);if(d%4||d<-(int64_t(1)<<27)||d>=(int64_t(1)<<27))return false;out=kB|(uint32_t(d/4)&0x03FFFFFFu);return true;}
-std::string instructionWords(uintptr_t at){char b[64];uint32_t w[3];std::memcpy(w,reinterpret_cast<const void*>(at),12);std::snprintf(b,sizeof b,"%08x %08x %08x",w[0],w[1],w[2]);return b;}
+// The two Vulkan lookups are forwarding functions. Accept a call only when
+// the entire frame is balanced and the return value passes through untouched.
+struct LoaderEntry {
+ uintptr_t address=0,site=0,target=0;
+ std::array<uint32_t,5> words{};
+ size_t count=0;
+ bool framed=false;
+ const char* layout="unsupported";
+ explicit LoaderEntry(const void* entry=nullptr){
+  address=reinterpret_cast<uintptr_t>(entry);
+  if(!address||address%4)return;
+  const long page=sysconf(_SC_PAGESIZE);
+  if(page<=0)return;
+  // Never read through a page boundary on an unknown or truncated entry.
+  const size_t available=(size_t(page)-address%size_t(page))/4;
+  count=std::min<size_t>(3,available);
+  std::memcpy(words.data(),entry,count*4);
+  size_t index=0;
+  if(isB(words[0]))layout="b";
+  else if(isLanding(words[0])&&isB(words[1])){layout="landing-b";index=1;}
+  else if(words[0]==0xa9bf7bfdu&&words[1]==0x910003fdu){
+   // stp x29,x30,[sp,#-16]! / mov x29,sp / bl / ldp x29,x30,[sp],#16 / ret
+   if(available<words.size()){layout="frame-truncated";return;}
+   count=words.size();
+   std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,8);
+   if((words[2]&0xfc000000u)!=0x94000000u){layout="frame-call-mismatch";return;}
+   if(words[3]!=0xa8c17bfdu||words[4]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+   index=2;framed=true;layout="frame-bl";
+  }else return;
+  const uintptr_t branch=address+4*index;
+  target=bTarget(words[index],branch);
+  if(!target||(target>=address&&target<address+4*(framed?count:index+1))){
+   layout="invalid-target";return;
+  }
+  site=branch;
+ }
+ bool unchanged()const{
+  return site&&std::memcmp(words.data(),reinterpret_cast<const void*>(address),count*4)==0;
+ }
+ std::string describe()const{
+  std::string result;
+  for(size_t i=0;i<count;i++){
+   char word[12];std::snprintf(word,sizeof word,"%08x",words[i]);
+   if(i)result+=' ';
+   result+=word;
+  }
+  return result;
+ }
+};
 // The two loader stubs share one page. Both entry branches and both returns
 // must fit a signed imm26 scaled by four, including each slot's offset.
 struct IslandWindow {
@@ -15342,76 +15403,278 @@ struct IslandWindow {
   low=std::max({low,site-reach-slot,target-reach+4-slot-16});
   high=std::min({high,site+reach-4-slot,target+reach-slot-16});
  }
- void includeStub(uintptr_t at,unsigned slot){
-  uint32_t first;std::memcpy(&first,reinterpret_cast<void*>(at),4);
-  const uintptr_t site=isB(first)?at:at+4;
-  uint32_t insn;std::memcpy(&insn,reinterpret_cast<void*>(site),4);
-  intersect(site,bTarget(insn,site),slot);
+};
+// One debug summary per install. Do not retain map lines, paths or process addresses.
+struct PageAttempts {
+ unsigned attempts=0,below=0,above=0,nulls=0,failed=0;
+ int lastError=0;
+ void failure(int error){++failed;lastError=error;}
+ unsigned outside()const{return below+above+nulls;}
+ void describe(std::ostream& out,const char* source)const{
+  out<<" "<<source<<"[attempts="<<attempts<<" below="<<below<<" above="<<above
+     <<" null="<<nulls<<" failed="<<failed;
+  if(failed)out<<" last_errno="<<lastError;
+  out<<"]";
+ }
+};
+struct WindowStats {
+ size_t gaps=0,largestPages=0,freePages=0,parsed=0,malformed=0;
+ const char* mapsState="not-read";
+ int mapsError=0;
+ size_t system=0,vendor=0,anon=0,gpu=0,other=0,noAccess=0;
+ void gap(size_t pages){++gaps;freePages+=pages;largestPages=std::max(largestPages,pages);}
+ void mapping(std::string_view line,size_t pages){
+  // Permissions are independent of backing. In particular, ---p is still occupied.
+  auto field=[&](){
+   line.remove_prefix(std::min(line.size(),line.find_first_not_of(" \t")));
+   const auto word=line.substr(0,line.find_first_of(" \t"));
+   line.remove_prefix(word.size());return word;
+  };
+  field();
+  const auto perms=field();
+  if(perms.substr(0,3)=="---")noAccess+=pages;
+  field();field();
+  if(field().empty()||perms.size()!=4){++malformed;mapsState="partial";other+=pages;return;}
+  line.remove_prefix(std::min(line.size(),line.find_first_not_of(" \t")));
+  auto starts=[&](std::string_view prefix){return line.substr(0,prefix.size())==prefix;};
+  if(starts("/dev/kgsl")||starts("/dev/mali")||starts("/dev/dri/"))gpu+=pages;
+  else if(starts("/vendor/")||starts("/odm/")||starts("/system/vendor/"))vendor+=pages;
+  else if(starts("/system/")||starts("/system_ext/")||starts("/apex/")||starts("/product/"))system+=pages;
+  else if(line.empty()||starts("[anon:")||starts("[anon_shmem:")||starts("[heap]")||starts("[stack"))anon+=pages;
+  else other+=pages;
+ }
+ size_t mappedPages()const{return system+vendor+anon+gpu+other;}
+ bool complete(size_t pages)const{return std::string_view(mapsState)=="ok"&&mappedPages()+freePages==pages;}
+ void describe(std::ostream& out,size_t pages)const{
+  out<<" maps="<<mapsState;
+  if(mapsError)out<<" open_errno="<<mapsError;
+  out<<" parsed="<<parsed<<" malformed="<<malformed<<" gaps="<<gaps<<" largest_pages="<<largestPages;
+  out<<" complete="<<complete(pages)<<" free_pages="<<freePages<<" mapped_pages="<<mappedPages()
+     <<" system_pages="<<system<<" vendor_pages="<<vendor<<" anon_pages="<<anon
+     <<" gpu_device_pages="<<gpu<<" other_pages="<<other<<" no_access_pages="<<noAccess;
+ }
+};
+struct InstallTrace {
+ const char* stage="dlopen";
+ const char* gipa="pending";
+ const char* gdpa="pending";
+ const char *instanceLayout=nullptr,*deviceLayout=nullptr;
+ long pageSize=0;
+ size_t windowPages=0;
+ bool debug=false;
+ WindowStats window;
+ const char* scanState="not-read";
+ int scanError=0,protectError=0,patchResult=0;
+ PageAttempts scan,probe;
+ const char* reservation=nullptr;
+ size_t earlyFree=0;
+ bool earlyComplete=false;
+ int64_t leadUs=0;
+ std::string describe(bool installed=false)const{
+  std::ostringstream out;
+  out<<"stage="<<(installed?"ready":stage)<<" gipa="<<gipa<<" gdpa="<<gdpa;
+  if(instanceLayout&&deviceLayout)out<<" gipa_layout="<<instanceLayout<<" gdpa_layout="<<deviceLayout;
+  if(pageSize){
+   out<<" page="<<pageSize<<" window_pages="<<windowPages;
+   window.describe(out,windowPages);
+   out<<" scan_maps="<<scanState;
+   if(scanError)out<<" scan_errno="<<scanError;
+   scan.describe(out,"scan");probe.describe(out,"probe");
+  }
+  if(protectError)out<<" mprotect_errno="<<protectError;
+  if(patchResult)out<<" patch_rc="<<patchResult;
+  if(reservation){
+   out<<" reservation="<<reservation<<" lead_us="<<leadUs;
+   if(earlyComplete)out<<" early_free_pages="<<earlyFree;
+  }
+  out<<" result="<<(installed?"success":"failure");
+  return out.str();
  }
 };
 // The map is only a hint. A concurrent mapping may occupy a gap before
 // mmap runs. Never replace a mapping, and always check the returned address.
 template<class TryPage>
-bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,TryPage tryPage){
+bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,WindowStats& trace,TryPage tryPage,bool measure=false){
  uintptr_t cursor=first;
  std::string line;
+ trace.mapsState="ok";
  while(cursor<=last&&std::getline(maps,line)){
   unsigned long start,end;
-  if(std::sscanf(line.c_str(),"%lx-%lx",&start,&end)!=2||start>=end||end<=cursor)continue;
+  if(std::sscanf(line.c_str(),"%lx-%lx",&start,&end)!=2||start>=end){
+   ++trace.malformed;trace.mapsState="partial";continue;
+  }
+  ++trace.parsed;
+  if(end<=cursor)continue;
+  if(measure&&start<=last){
+   const uintptr_t begin=std::max(cursor,uintptr_t(start)&~uintptr_t(page-1));
+   const uintptr_t finish=std::min(last,uintptr_t(end-1)&~uintptr_t(page-1));
+   trace.mapping(line,(finish-begin)/page+1);
+  }
   if(start>cursor&&start-cursor>=page){
    const uintptr_t back=std::min(last,uintptr_t(start-page)&~uintptr_t(page-1));
+   trace.gap((back-cursor)/page+1);
    if(tryPage(cursor)||(back>cursor&&tryPage(back)))return true;
   }
   if(end>last)return false;
   cursor=(end+page-1)&~uintptr_t(page-1);
  }
+ if(maps.bad()||(maps.fail()&&!maps.eof()))trace.mapsState="read-failed";
+ else if(!trace.parsed)trace.mapsState=trace.malformed?"unparsed":"empty";
+ else if(cursor<=last)trace.gap((last-cursor)/page+1);
  return cursor<=last&&tryPage(cursor);
 }
-uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note){
+// The allocator stops at the first successful hint. Measure the entire window
+// independently before allocation so the new mapping cannot distort the totals.
+void measureWindow(uintptr_t first,uintptr_t last,size_t page,WindowStats& stats){
+ try{
+  std::ifstream maps("/proc/self/maps");
+  if(!maps){stats.mapsError=errno;stats.mapsState="open-failed";return;}
+  visitIslandGaps(maps,first,last,page,stats,[](uintptr_t){return false;},true);
+ }catch(const std::exception&){stats.mapsState="read-failed";}
+}
+uint32_t* islandNear(const LoaderEntry& gi,const LoaderEntry& gd,std::string& note,InstallTrace& trace,bool reserveOnly=false){
+ if(!gi.site||!gd.site){note="Vulkan 查询入口结构不支持";return nullptr;}
+ trace.stage="page-size";
  const long size=sysconf(_SC_PAGESIZE);
+ trace.pageSize=size;
  if(size<64||(size&(size-1))){note="系统页大小无效 "+std::to_string(size);return nullptr;}
  const size_t page=size;
- IslandWindow window;window.includeStub(gi,0);window.includeStub(gd,32);
+ trace.stage="common-window";
+ IslandWindow window;window.intersect(gi.site,gi.target,0);window.intersect(gd.site,gd.target,32);
  const uintptr_t first=(uintptr_t(window.low)+page-1)&~uintptr_t(page-1);
  note="页大小 "+std::to_string(page);
  if(window.high<int64_t(first)){note+="，两个入口没有共同可达页";return nullptr;}
  const uintptr_t last=uintptr_t(window.high)&~uintptr_t(page-1);
+ trace.windowPages=(last-first)/page+1;
+ trace.stage="page-allocation";
  uint32_t* result=nullptr;
- unsigned attempts=0,outside=0;int error=0;
+ PageAttempts* pass=&trace.scan;
  auto tryPage=[&](uintptr_t hint){
-  ++attempts;
+  ++pass->attempts;
   void* p=mmap(reinterpret_cast<void*>(hint),page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-  if(p==MAP_FAILED){error=errno;return false;}
+  if(p==MAP_FAILED){pass->failure(errno);return false;}
   const uintptr_t address=reinterpret_cast<uintptr_t>(p);
-  if(!address||address<first||address>last){++outside;munmap(p,page);return false;}
+  if(!address||address<first||address>last){
+   if(!address)++pass->nulls;else if(address<first)++pass->below;else ++pass->above;
+   munmap(p,page);return false;
+  }
   result=static_cast<uint32_t*>(p);return true;
  };
+ if(trace.debug)measureWindow(first,last,page,trace.window);
+ WindowStats scan;
  std::ifstream maps("/proc/self/maps");
- if(maps&&visitIslandGaps(maps,first,last,page,tryPage))return result;
- // Retain bounded probes when maps is unavailable or the snapshot raced.
- const uintptr_t center=gi&~uintptr_t(page-1);
+ if(!maps){trace.scanError=errno;trace.scanState="open-failed";}
+ else{
+  const bool found=visitIslandGaps(maps,first,last,page,scan,tryPage);
+  trace.scanState=scan.mapsState;
+  if(found)return result;
+ }
+ // Only the normal installation runs the fallback probes.
+ if(reserveOnly)return nullptr;
+ pass=&trace.probe;
+ const uintptr_t center=gi.address&~uintptr_t(page-1);
  for(uintptr_t delta=page;delta<(1u<<27);delta+=2u<<20){
   if(center>=delta&&center-delta>=first&&center-delta<=last&&tryPage(center-delta))return result;
   if(center+delta>=first&&center+delta<=last&&tryPage(center+delta))return result;
  }
+ const unsigned attempts=trace.scan.attempts+trace.probe.attempts,outside=trace.scan.outside()+trace.probe.outside();
+ const int error=trace.probe.failed?trace.probe.lastError:trace.scan.lastError;
  note+="，尝试 "+std::to_string(attempts)+"，返回范围外 "+std::to_string(outside)+"，最后 mmap errno "+std::to_string(error);
  return nullptr;
 }
-// The stub at `at`: [landing pad] b target. Fills island[0..4]: ldr x17, #8; br x17; .quad hook (where the stub's "b"
-// will go), then "b target" (the original, returned). The page must be writable; nothing in the stub is written here:
-// `site` and `jump` are the stub's branch and its new encoding, written by patch() once every entry is ready.
-struct Redirect {uintptr_t site=0;uint32_t jump=0;void* original=nullptr;std::string what;};
-bool prepare(uintptr_t at,void* hook,uint32_t* island,Redirect& r,std::string& why){uint32_t w0,w1;std::memcpy(&w0,reinterpret_cast<const void*>(at),4);std::memcpy(&w1,reinterpret_cast<const void*>(at+4),4);
- uintptr_t site=0;if(isB(w0))site=at;else if(isLanding(w0)&&isB(w1))site=at+4;const std::string before=instructionWords(at);
- if(!site){why="不是 [bti] + b 形式的入口，开头为 "+before;return false;}uint32_t insn;std::memcpy(&insn,reinterpret_cast<const void*>(site),4);uintptr_t target=bTarget(insn,site);
- uint32_t back,jump;if(!bTo(reinterpret_cast<uintptr_t>(island+4),target,back)||!bTo(site,reinterpret_cast<uintptr_t>(island),jump)){why="GIBox 的页超出跳转范围";return false;}
+// Loader runs both JNI calls on the same worker. Keep the library alive and
+// reserve only a writable page. No dispatch state or code is changed here.
+struct PageReservation {
+ using Clock=std::chrono::steady_clock;
+ void* library=nullptr;
+ LoaderEntry instance,device;
+ uint32_t* page=nullptr;
+ InstallTrace snapshot;
+ std::string note;
+ const char* outcome="load-failed";
+ Clock::time_point finished=Clock::now();
+ PageReservation()=default;
+ PageReservation(const PageReservation&)=delete;
+ PageReservation& operator=(const PageReservation&)=delete;
+ ~PageReservation(){
+  discard();
+  if(library)dlclose(library);
+ }
+ void discard(){
+  if(page){munmap(page,size_t(snapshot.pageSize));page=nullptr;}
+ }
+ void reserve(void* gi,void* gd,bool debug){
+  if(!gi||!gd){outcome="lookup-failed";return;}
+  instance=LoaderEntry(gi);device=LoaderEntry(gd);
+  if(!instance.site||!device.site){outcome="unsupported";return;}
+  snapshot.instanceLayout=instance.layout;snapshot.deviceLayout=device.layout;
+  snapshot.debug=debug;
+  page=islandNear(instance,device,note,snapshot,true);
+  outcome=page?"reserved":"miss";
+  finished=Clock::now();
+ }
+ uint32_t* take(void* gi,void* gd,std::string& info,InstallTrace& trace){
+  const bool same=page&&reinterpret_cast<uintptr_t>(gi)==instance.address&&reinterpret_cast<uintptr_t>(gd)==device.address&&
+   instance.unchanged()&&device.unchanged();
+  if(same){
+   info=note;
+   const bool debug=trace.debug;
+   trace=snapshot;trace.debug=debug;
+   trace.gipa=trace.gdpa="checked";
+  }else if(page){
+   discard();outcome="changed";
+  }
+  trace.reservation=same?"reused":outcome;
+  trace.leadUs=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-finished).count();
+  trace.earlyComplete=snapshot.window.complete(snapshot.windowPages);
+  trace.earlyFree=snapshot.window.freePages;
+  return std::exchange(page,nullptr);
+ }
+};
+thread_local std::unique_ptr<PageReservation> pendingPage;
+// The original call path always tail-branches to the saved callee. A framed
+// wrapper must retain BL at its call site to return through its own epilogue.
+struct Redirect {
+ LoaderEntry entry;
+ uint32_t jump=0;
+ void* original=nullptr;
+ std::string what;
+};
+bool prepare(const LoaderEntry& entry,void* hook,uint32_t* island,Redirect& r,std::string& why){
+ if(!entry.site){why="不支持的 Vulkan 入口 "+entry.describe();return false;}
+ uint32_t back,jump;
+ if(!bTo(reinterpret_cast<uintptr_t>(island+4),entry.target,back)||
+    !bTo(entry.site,reinterpret_cast<uintptr_t>(island),jump)){why="GIBox 的页超出跳转范围";return false;}
+ if(entry.framed)jump|=0x80000000u;
  island[0]=kLdrX17;island[1]=kBrX17;uint64_t h=reinterpret_cast<uint64_t>(hook);std::memcpy(island+2,&h,8);island[4]=back;
- char b[128];std::snprintf(b,sizeof b,"入口 %s，+%u 处的 b 改经 0x%lx",before.c_str(),unsigned(site-at),static_cast<unsigned long>(reinterpret_cast<uintptr_t>(island)));
- r.site=site;r.jump=jump;r.original=island+4;r.what=b;return true;}
+ char b[160];std::snprintf(b,sizeof b,"入口 %s，+%u 处的 %s 改经 0x%lx",entry.describe().c_str(),
+  unsigned(entry.site-entry.address),entry.framed?"bl":"b",static_cast<unsigned long>(reinterpret_cast<uintptr_t>(island)));
+ r.entry=entry;r.jump=jump;r.original=island+4;r.what=b;return true;
+}
 // Our page executable, then each stub's branch rewritten (4 bytes, one aligned store).
-bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why){const size_t page=size_t(sysconf(_SC_PAGESIZE));void* p=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(island)&~uintptr_t(page-1));
- if(mprotect(p,page,PROT_READ|PROT_EXEC)!=0){why="GIBox 页的 mprotect 失败";return false;}__builtin___clear_cache(static_cast<char*>(p),static_cast<char*>(p)+page);
- for(auto* r:rs){if(DobbyCodePatch(reinterpret_cast<void*>(r->site),reinterpret_cast<uint8_t*>(&r->jump),4)!=0){why="写入入口跳转失败";return false;}}return true;}
+bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why,InstallTrace& trace,
+           const std::function<void()>& publish={}){
+ const size_t page=size_t(sysconf(_SC_PAGESIZE));void* p=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(island)&~uintptr_t(page-1));
+ trace.stage="recheck";
+ for(auto* r:rs){
+  if(!r->entry.unchanged()){
+   (r==*rs.begin()?trace.gipa:trace.gdpa)="changed";
+   why="Vulkan 查询入口发生变化，未写入";return false;
+  }
+ }
+ trace.stage="mprotect";
+ if(mprotect(p,page,PROT_READ|PROT_EXEC)!=0){trace.protectError=errno;why="GIBox 页的 mprotect 失败";return false;}
+ __builtin___clear_cache(static_cast<char*>(p),static_cast<char*>(p)+page);
+ if(publish)publish();
+ trace.stage="patch";
+ for(auto* r:rs){
+  auto& status=(r==*rs.begin()?trace.gipa:trace.gdpa);
+  trace.patchResult=DobbyCodePatch(reinterpret_cast<void*>(r->entry.site),reinterpret_cast<uint8_t*>(&r->jump),4);
+  if(trace.patchResult!=0){status="failed";why="写入入口跳转失败";return false;}
+  status="patched";
+ }
+ return true;
+}
 }
 
 namespace ms::vkhook {
@@ -17100,6 +17363,19 @@ std::vector<SourceDraw> legacyIniDraws(const ModelFile& model){
  for(const auto& row:model.parts.front().draws)if(row.sub.count&&!used.count(row.row.slot))return {};
  return out;
 }
+// Empty IB segments have no geometry row in model.json. Index their exact
+// starts once, then let the original INI decide whether to suppress the call.
+// A packed segment with a different count must never fall through here.
+std::set<uint32_t> unpackedSkinSegments(const migoto::Engine& engine,uint32_t hash){
+ std::set<uint32_t> starts;
+ const auto at=engine.overrides.find(hash);
+ if(at!=engine.overrides.end())for(const auto& rule:at->second){
+  if(!rule.list||!rule.drawMatch||!rule.vulkanMatch.empty())continue;
+  const auto first=rule.match.find("first_index");
+  if(first!=rule.match.end()&&first->second.op==migoto::FuzzyNumber::Eq)starts.insert(first->second.value);
+ }
+ return starts;
+}
 // A packed model owns its IB, so the texture backend deliberately ignores it.
 // Compile only the side-effect-free complement of an unconditional skip. Every
 // explicit segment (including unconverted segments) belongs to normal INI execution.
@@ -17199,6 +17475,7 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
  std::vector<SharedSkin> skins;std::vector<SkinImage> pendingImages;
  std::map<uint32_t,std::vector<vkcap::IniSkinRule>> rules;
  std::map<uint32_t,std::shared_ptr<const std::set<uint32_t>>> skipRemainders;
+ std::map<uint32_t,std::set<uint32_t>> unpackedSegments;
  std::vector<vkcap::ResourceRule> gpuRules;
  std::map<std::pair<uint64_t,bool>,unsigned> uniqueImages;
  auto& images=animationImages?*animationImages:uniqueImages;
@@ -17307,7 +17584,11 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    for(const auto& part:summary.parts)for(const auto& rule:part.sourceDraws){
     if(rule.gpu.empty()&&rule.first>=0&&!rule.texFxOnly){
      const auto h=vkcap::drawHash(rule.ib);
-     if(h&&!skipRemainders.count(*h))skipRemainders.emplace(*h,skinSkipRemainder(definitions,*h));
+     if(h&&!skipRemainders.count(*h)){
+      skipRemainders.emplace(*h,skinSkipRemainder(definitions,*h));
+      unpackedSegments.emplace(*h,unpackedSkinSegments(definitions,*h));
+     }
+     if(h)unpackedSegments.at(*h).erase(uint32_t(rule.first));
     }
    }
   }
@@ -17460,7 +17741,18 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
  require(bytes<=budget,"超过 Vulkan 网格预加载预算");
  budget-=bytes;
  for(auto& rule:gpuRules)catalog.resourceRules.push_back(std::move(rule));
- for(const auto& r:rules){
+ for(auto& r:rules){
+  auto missing=unpackedSegments.find(r.first);
+  if(missing!=unpackedSegments.end()&&!missing->second.empty()&&!r.second.empty()){
+   auto& anchor=r.second.front();
+   const auto& owner=skins.at(anchor.profile-catalog.skins.size());
+   if(owner.logic&&anchor.first>=0&&owner.logicPasses.at(anchor.slot).pass&&
+      std::all_of(r.second.begin(),r.second.end(),[&](const auto& route){
+       return route.profile==anchor.profile&&route.first>=0;
+      })){
+    anchor.unpackedFirst=std::make_shared<const std::set<uint32_t>>(std::move(missing->second));
+   }
+  }
   if(std::find(probes.begin(),probes.end(),r.first)==probes.end())probes.push_back(r.first);
   auto& dst=catalog.iniSkinRules[r.first];dst.insert(dst.end(),r.second.begin(),r.second.end());
  }
@@ -18199,12 +18491,28 @@ void preparePaimonTextures(const std::string& modelDir,bool skin){
  (void)modelDir;(void)skin;
 #endif
 }
+void reservePage(bool debug) noexcept{
+ if(pendingPage)return;
+ try{
+  auto early=std::make_unique<PageReservation>();
+  early->library=dlopen("libvulkan.so",RTLD_NOW);
+  if(early->library){
+   void* gi=dlsym(early->library,"vkGetInstanceProcAddr");
+   void* gd=dlsym(early->library,"vkGetDeviceProcAddr");
+   early->reserve(gi,gd,debug);
+  }
+  pendingPage=std::move(early);
+ }catch(const std::exception&){} // The original installation remains available.
+}
 // Hooks the loader's two lookup functions; the result and the reason when it cannot are kept in the tracker's stats.
-bool install(std::string& detail){
+static bool installLoader(std::string& detail,InstallTrace& trace,PageReservation* early){
  void* lib=dlopen("libvulkan.so",RTLD_NOW);if(!lib){detail="无法加载 libvulkan.so";vkcap::tracker().installed(false,detail);return false;}
+ trace.stage="lookup";
  void* gipa=dlsym(lib,"vkGetInstanceProcAddr");void* gdpa=dlsym(lib,"vkGetDeviceProcAddr");
+ trace.gipa=gipa?"resolved":"missing";trace.gdpa=gdpa?"resolved":"missing";
  if(!gipa||!gdpa){detail="libvulkan.so 没有导出 vkGetInstanceProcAddr / vkGetDeviceProcAddr";vkcap::tracker().installed(false,detail);return false;}
  // The loader's trampolines the wrappers call (see wrap).
+ trace.stage="exports";
  auto get=[lib](auto& slot,const char* name){slot.store(reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name)));};
  get(createBuffer,"vkCreateBuffer");get(destroyBuffer,"vkDestroyBuffer");get(bindBufferMemory,"vkBindBufferMemory");get(bindBufferMemory2,"vkBindBufferMemory2");get(bindBufferMemory2KHR,"vkBindBufferMemory2KHR");
  get(mapMemory,"vkMapMemory");get(unmapMemory,"vkUnmapMemory");get(freeMemory,"vkFreeMemory");get(cmdCopyBuffer,"vkCmdCopyBuffer");get(cmdBindIndexBuffer,"vkCmdBindIndexBuffer");
@@ -18283,17 +18591,47 @@ bool install(std::string& detail){
 #undef ATTACHMENT_HOOKS
 #endif
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
- auto shape=[](void* at){uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);return isB(w0)||(isLanding(w0)&&isB(w1));};
- if(!shape(gipa)||!shape(gdpa)){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
+ trace.stage="shape";
+ const LoaderEntry instance(gipa),device(gdpa);
+ trace.instanceLayout=instance.layout;trace.deviceLayout=device.layout;
+ trace.gipa=instance.site?"checked":"unsupported";trace.gdpa=device.site?"checked":"unsupported";
+ if(!instance.site||!device.site||instance.site==device.site){
+  detail="libvulkan.so 查询入口不兼容（vkGetInstanceProcAddr "+instance.describe()+"，vkGetDeviceProcAddr "+device.describe()+"），未写入";
+  vkcap::tracker().installed(false,detail);return false;
+ }
  std::string pageInfo;
- uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo);
+ uint32_t* island=early?early->take(gipa,gdpa,pageInfo,trace):nullptr;
+ if(!island)island=islandNear(instance,device,pageInfo,trace);
  if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，"+pageInfo+"，未写入";vkcap::tracker().installed(false,detail);return false;}
+ auto releasePage=[size=size_t(trace.pageSize)](uint32_t* p){munmap(p,size);};
+ std::unique_ptr<uint32_t,decltype(releasePage)> unused(island,releasePage);
  Redirect gi,gd;std::string why;
- if(!prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why)||!prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why)){
-  munmap(island,size_t(sysconf(_SC_PAGESIZE)));
+ trace.stage="prepare";
+ const bool giReady=prepare(instance,reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why);
+ trace.gipa=giReady?"prepared":"failed";
+ const bool gdReady=giReady&&prepare(device,reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why);
+ if(giReady)trace.gdpa=gdReady?"prepared":"failed";
+ if(!gdReady){
   detail=why+"，未写入";vkcap::tracker().installed(false,detail);return false;}
- instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
- vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
- if(!patch(island,{&gi,&gd},why)){detail=why;vkcap::tracker().installed(false,detail);return false;}
+ auto publish=[&](){
+  // After both checks and RX permission, but before either lookup can reach the wrapper.
+  instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
+  vkcap::tracker().installed(true,"");
+  unused.release(); // A partial installation may still need this page.
+ };
+ if(!patch(island,{&gi,&gd},why,trace,publish)){detail=why;vkcap::tracker().installed(false,detail);return false;}
  detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
+bool install(std::string& detail,std::string* installDebug){
+ InstallTrace trace;trace.debug=installDebug!=nullptr;
+ auto early=std::move(pendingPage);
+ trace.reservation=early?early->outcome:"not-attempted";
+ if(installDebug)installDebug->clear();
+ auto report=[&](bool success){
+  if(installDebug)try{*installDebug=trace.describe(success);}catch(const std::exception&){}
+ };
+ bool installed;
+ try{installed=installLoader(detail,trace,early.get());}catch(const std::exception&){report(false);throw;}
+ report(installed);
+ return installed;
+}
 }

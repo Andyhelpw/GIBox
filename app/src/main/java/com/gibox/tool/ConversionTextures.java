@@ -105,7 +105,10 @@ final class ConversionTextures {
         }
         private static File directory(File root,String digest,int[] options)throws Exception{
             StringBuilder key=new StringBuilder("v1-").append(digest);
-            for(int option:options)key.append('-').append(Integer.toHexString(option));
+            // Reuse the existing cache for the default footprint and non-GPU conversions.
+            for(int i=0;i<9;i++)key.append('-').append(Integer.toHexString(options[i]));
+            if(options[7]!=0&&options[9]!=GpuTextures.astcBlock(options[3],GpuTextures.DEFAULT_COMPRESSION))
+                key.append("-astc").append(options[9]);
             byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(key.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             StringBuilder name=new StringBuilder(64);
             for(byte part:hash)name.append(Integer.toHexString(256+(part&255)).substring(1));
@@ -120,8 +123,9 @@ final class ConversionTextures {
             int w=head.length<24?0:b.getInt(16),h=head.length<24?0:b.getInt(dds?12:20);
             Json.check(w>0&&h>0&&w<=8192&&h<=8192,"贴图尺寸无效："+file.getName());
             int resolved=dds||color!=0?color:GpuTextures.pngColor(head,0);
-            boolean gpu=!(mode==MODEL&&use==GpuTextures.EXACT)&&decoder.gpuAllowed();
-            int[] options={dds?1:0,linear?1:0,resolved,use,flip?1:0,circle?1:0,Float.floatToIntBits(aspect),gpu?1:0,mode};
+            int block=GpuTextures.astcBlock(use,decoder.compression());
+            boolean gpu=(mode!=MODEL||block!=0)&&decoder.gpuAllowed();
+            int[] options={dds?1:0,linear?1:0,resolved,use,flip?1:0,circle?1:0,Float.floatToIntBits(aspect),gpu?1:0,mode,block};
             String digest=suppliedDigest!=null?suppliedDigest:TextureIni.digest(file);
             File root=Objects.requireNonNull(decoder.cacheRoot());
             File dir=directory(root,digest,options);

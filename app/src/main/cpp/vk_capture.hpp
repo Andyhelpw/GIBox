@@ -167,6 +167,7 @@ struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
  std::optional<uint32_t> iniHash{};
  bool skipRemainder=false;
+ bool emptySegmentOnly=false;
  explicit operator bool()const{return profile!=~0u;}
 };
 struct SkinRoute {uint32_t hash=0,total=0;unsigned profile=0;std::vector<std::pair<uint32_t,uint32_t>> ranges;bool pcRule=false;};
@@ -174,6 +175,8 @@ struct IniSkinRule {
  unsigned profile=0,slot=0;int64_t first=-1,count=-1;
  // A verified hash-wide skip owns only ranges without an authored segment.
  std::shared_ptr<const std::set<uint32_t>> excludedFirst{};
+ // Explicit segments without packed geometry must still run their live IB check.
+ std::shared_ptr<const std::set<uint32_t>> unpackedFirst{};
 };
 enum class ResourceKind : uint8_t {Index,Vertex,Texture,Shader,Constant,Storage,Total};
 struct ResourceSlot {
@@ -3047,7 +3050,7 @@ public:
   begin+=state.offset;
   int part=-1;
   bool conflict=false,compatConflict=false,iniChecked=false;
-  SkinHit compatibility,remainder;bool remainderConflict=false;
+  SkinHit compatibility,remainder,unpacked;bool remainderConflict=false,unpackedConflict=false;
   std::shared_ptr<const SkinFrameSelection> pinned;
   bool frameRead=false;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
@@ -3090,6 +3093,9 @@ public:
        if(rule.excludedFirst&&instances==1&&!firstInstance&&!rule.excludedFirst->count(relative)&&skinActive(rule.profile)){
         accept(remainder,rule.profile,rule.slot,relative,remainderConflict,hash);
        }
+       if(rule.unpackedFirst&&instances==1&&!firstInstance&&rule.unpackedFirst->count(relative)&&skinActive(rule.profile)){
+        accept(unpacked,rule.profile,rule.slot,relative,unpackedConflict,hash);
+       }
        if(rule.first>=0?relative!=rule.first:(relative||uint64_t(count)*state.width!=upload.bytes))continue;
        if(rule.count>=0&&count!=rule.count)continue;
        accept(*skin,rule.profile,rule.slot,relative,conflict,hash);
@@ -3120,7 +3126,8 @@ public:
   if(skin){
    if(conflict){*skin={};noteSkinMiss(SkinMiss::Ambiguous);}
    else if(!*skin){
-    if(remainderConflict)noteSkinMiss(SkinMiss::Ambiguous);
+    if(remainderConflict||unpackedConflict||(unpacked&&remainder))noteSkinMiss(SkinMiss::Ambiguous);
+    else if(unpacked&&!compatibility&&!compatConflict){*skin=unpacked;skin->emptySegmentOnly=true;}
     else if(remainder&&!compatibility&&!compatConflict){*skin=remainder;skin->skipRemainder=true;}
     else if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
     else if(compatConflict)noteSkinMiss(SkinMiss::Ambiguous);
@@ -3140,7 +3147,8 @@ inline Tracker& tracker(){static Tracker t;return t;}
 }
 // vk_hook.cpp (Android only): hooks the Vulkan loader's lookups; detail says what was hooked or why not.
 namespace ms::vkhook {
-bool install(std::string& detail);
+void reservePage(bool debug) noexcept;
+bool install(std::string& detail,std::string* installDebug=nullptr);
 void preparePaimonTextures(const std::string& modelDir,bool skin=false);
 void configureVulkanProbes(std::vector<uint32_t> probes);
 std::string missingPublicLibraries(const std::string& shared,const std::string& converted);

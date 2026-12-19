@@ -160,13 +160,22 @@ public:
  void useRelated(const std::string& name,const RelatedDraw& related){
   liveBindings[name]=related.original;
   current[name].bindings=related.selected;}
- LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr){
+ LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
   auto result=engine.draw(d,undo?undo:&local);
   if(result.unsupported){
    LiveDraw fallback;
    fallback.unsupported=std::move(result.unsupportedCommands);
    return fallback;
+  }
+  if(emptySegmentOnly){
+   // A sibling slot proves identity only. A skip with no issued draws
+   // suppresses the caller even if the INI bound a non-null IB first.
+   if(!result.skip||!result.shaderCalls.empty()||!result.customShaders.empty()||
+      !result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty())return {};
+   for(const auto& issued:result.draws){
+    if(issued.fromCaller||!issued.shaderStack.empty()||!emptyIndexed(issued))return {};
+   }
   }
   auto effectSlot=[&](const std::string& slot){return (d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))||
     (d.offsetRegex&&(slot=="vs-cb12"||slot=="vs-cb13"));};

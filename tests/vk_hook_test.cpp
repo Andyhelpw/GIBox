@@ -1,4 +1,4 @@
-// The one-instruction redirect of vk_hook.cpp, checked as bytes on the host (the code is ARM64 and is not run here):
+// The one-instruction redirect of vk_hook.cpp, checked as bytes and on ARM64 with private test functions:
 // a [bti c] + b stub keeps its landing pad, its b goes to our page, our page goes on to the hook and back to the target;
 // both entries are ready before either stub is written.
 #include <array>
@@ -7,9 +7,13 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
-static int patches=0;
-extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){std::memcpy(address,buffer,size);patches++;return 0;}
+static int patches=0,failPatchAt=-1;
+extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){
+ if(patches==failPatchAt)return -7;
+ std::memcpy(address,buffer,size);patches++;return 0;
+}
 #include "../app/src/main/cpp/vk_hook.cpp"
+#include "../app/src/main/cpp/logfmt.hpp"
 #include <cassert>
 #include <iostream>
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
@@ -236,8 +240,7 @@ OpFunctionEnd
   }
  };
  patch(fragment,Bloom,cutoutChannel);
- // Both material branches store sqrt(clamp(linear * 0.05)). Visibility
- // may change the contribution, but never its units at either store.
+ // Native bloom stays linear. Opaque TexFx green is added after encoding.
  auto deferred=fragment;
  deferred.insert(deferred.find("OpExecutionMode")-1," %albedo");
  deferred.insert(deferred.find("OpDecorate"),R"spv(
@@ -293,12 +296,62 @@ OpBranch %finish
   assert((channels&(emissiveChannel|bloomChannel))==(emissiveChannel|bloomChannel)&&validator.Validate(patched));
   const Patch parsed(patched,"main");
   std::set<uint32_t> normalized;
-  unsigned stores=0;
+  unsigned stores=0,encodedAdds=0;
+  std::set<uint32_t> roots;
   for(const auto& op:parsed.instructions){
    if(op.is(SpvOpFMul,5)&&parsed.constant(op[4],0x3d4ccccd,parsed.floatType)){normalized.insert(op[2]);}
    if(op.is(SpvOpFAdd,5)&&normalized.count(op[4])){++stores;}
+   if(op.is(SpvOpExtInst,6)&&op[4]==sqrtOp)roots.insert(op[2]);
+   if(op.is(SpvOpFAdd,5)&&roots.count(op[3]))++encodedAdds;
   }
-  assert(stores==2);
+  assert(stores==2&&encodedAdds==(effect==Bloom?2u:0u));
+ }
+ constexpr unsigned litChannels=emissiveChannel|bloomChannel|hsvChannel|cutoutChannel;
+ auto recycled=deferred;
+ recycled.insert(recycled.find("%onPtr ="),"%old = OpAccessChain %channelPtr %packed %c3\nOpStore %old %zero\n");
+ patch(recycled,Bloom,litChannels);
+ recycled.insert(recycled.find("%lit ="),"OpStore %old %zero\n");
+ patch(recycled,Bloom,cutoutChannel);
+ for(const bool scalar:{false,true}){
+  auto packed=deferred;
+  packed.insert(packed.find("%main ="),R"spv(
+%result = OpVariable %channelPtr Private
+%selected = OpVariable %channelPtr Private
+%outChannel = OpTypePointer Output %float
+)spv");
+  for(const char suffix:{'A','B'}){
+   const auto first=packed.find(std::string("%ptr")+suffix+" =");
+   const auto end=packed.find("OpBranch %finish",first);
+   if(scalar)packed.replace(first,end-first,std::string("OpStore %result %encoded")+suffix+"\n");
+   else packed.replace(packed.find("%c3",first),3,"%c0");
+  }
+  auto tail=std::string(R"spv(
+OpSelectionMerge %join None
+OpBranchConditional %enabled %alternate %regular
+%alternate = OpLabel
+%other = OpAccessChain %channelPtr %pixel %c1
+%special = OpLoad %float %other
+OpStore %selected %special
+OpBranch %join
+%regular = OpLabel
+)spv");
+  tail+=scalar?"%raw = OpLoad %float %result\n":
+                "%lane = OpAccessChain %channelPtr %packed %c0\n%raw = OpLoad %float %lane\n";
+  tail+=R"spv(
+OpStore %selected %raw
+OpBranch %join
+%join = OpLabel
+%chosen = OpLoad %float %selected
+%target = OpAccessChain %outChannel %albedo %c3
+OpStore %target %chosen
+%partial = OpLoad %v4 %albedo
+%merged = OpVectorShuffle %v4 %partial %sample 4 5 6 3
+OpStore %albedo %merged
+)spv";
+  packed.replace(packed.find("%lit ="),packed.find("OpReturn")-packed.find("%lit ="),tail);
+  patch(packed,Bloom,litChannels);
+  packed.replace(packed.find("4 5 6 3"),7,"4 5 6 7");
+  patch(packed,Bloom,cutoutChannel);
  }
  auto forwarded=fragment;
  const std::string load="%tex = OpLoad %sampled %texture";
@@ -3497,6 +3550,74 @@ static void tintTrial(){
  T().setSkinChoices({{"Beta",{{"$vision",0}}}});
  auto generic=tintDraw(c,0,{1,0});assert(generic.replacement==original&&generic.draws.size()==2&&generic.draws[0].range.start==8&&generic.draws[1].range.count==9);
  {
+  // A split IB can have an authored slot with no packed replacement row.
+  // Its live decision is independent of the adjacent material's geometry.
+  auto spec=std::make_shared<ms::LogicSpec>();
+  const uint32_t hash=0x12345678;
+  spec->files.push_back({"","",R"ini(
+[TextureOverrideAll]
+hash = 12345678
+match_priority = 1
+handling = skip
+if first_index != 36
+ drawindexed = auto
+endif
+[TextureOverrideSurface]
+hash = 12345678
+match_first_index = 0
+ib = ResourceMesh
+[TextureOverrideEmpty]
+hash = 12345678
+match_first_index = 18
+if index_count == 9
+ ib = null
+endif
+ps-t0 = ResourcePaint
+[TextureOverrideUnsafe]
+hash = 12345678
+match_first_index = 27
+ib = ResourceMesh
+drawindexed = 3,0,0
+ib = null
+[TextureOverrideConditional]
+hash = 12345678
+match_first_index = 36
+ib = ResourceMesh
+if index_count == 9
+ drawindexed = 3,0,0
+else if index_count == 6
+ drawindexed = 0,0,0
+endif
+[ResourceMesh]
+[ResourcePaint]
+)ini"});
+  spec->parts["Surface"]={{"ib","Surface","ib"}};
+  spec->passes.push_back({"Surface",{{"ib",hash}},{"ib"},{{"first_index",0}}});
+  migoto::Engine definitions;
+  definitions.load({{"",spec->files[0].text}},true);
+  auto starts=ms::vkhook::unpackedSkinSegments(definitions,hash);
+  assert(starts.erase(0)&&starts==std::set<uint32_t>({18,27,36}));
+  profile.logic=spec;profile.logicPasses.resize(1);
+  profile.logicPasses[0].pass=&spec->passes.front();
+  ms::vkcap::SkinHit missing{1,0,18,9,hash,false,true};
+  const auto suppressed=tintDraw(c,0,missing);
+  assert(suppressed.skip&&!suppressed.replacement&&suppressed.draws.empty());
+  assert(!tintDraw(c,0,missing,0,nullptr,1,{},false).skip);
+  missing.count=6;
+  assert(!tintDraw(c,0,missing).skip);
+  missing.first=27;
+  assert(!tintDraw(c,0,missing).skip);
+  missing.first=36;
+  assert(tintDraw(c,0,missing).skip);
+  missing.count=3;
+  assert(tintDraw(c,0,missing).skip);
+  missing.count=9;
+  assert(!tintDraw(c,0,missing).skip);
+  dev.logic.erase(profile.logic.get());
+  profile.logic.reset();profile.logicPasses.clear();
+  std::cout<<"Vulkan split IB: PASS (null, zero and absent draws, live conditional fallback, earlier draw preserved)\n";
+ }
+ {
   auto shifted=[&]{return tintDraw(c,0,{1,0},0,nullptr,1,{},true,&position);};
   auto rows=shifted();assert(rows.draws.size()==2);
   for(const auto& row:rows.draws)assert(row.shader.pipeline==position.pipeline);
@@ -4744,6 +4865,21 @@ static void partialTextureTrial(){
  assert(compressed&&compressed->storage==TextureStorage::BC1&&compressed->pixels==Bytes(16,uint8_t('b'))&&compressed->mips==2);
  assert(astc[0].first->storage==TextureStorage::Astc6x6&&astc[1].first->storage==TextureStorage::Astc4x4);
  assert(astc[0].first->pixels.size()==32&&astc[1].first->mips==2);
+ // Mip offsets must follow the actual ASTC footprint, including non-aligned dimensions.
+ for(auto storage:{TextureStorage::Astc4x4,TextureStorage::Astc5x5,TextureStorage::Astc6x6,
+                   TextureStorage::Astc8x8,TextureStorage::Astc10x10,TextureStorage::Astc12x12}){
+  for(bool linear:{false,true}){
+   const auto format=uploadFormat(storage,linear);
+   const Bytes data(textureBytes(113,69,7,storage));
+   const SampledUpload input{data,113,69,7,format,VK_IMAGE_TYPE_2D,4,16};
+   uint64_t offset=0;
+   for(unsigned level=0;level<7;level++){
+    offset+=input.levelBytes(113>>level,69>>level);
+    assert(offset==textureBytes(113,69,level+1,storage));
+   }
+   assert(offset==data.size());
+  }
+ }
  write(dir+"/gpu/t-0-10.bin","truncated");
  const auto invalid=readSkinImages({sharedImages[0]},{VK_FORMAT_ASTC_6x6_SRGB_BLOCK})[0].first;
  assert(invalid&&invalid->storage==TextureStorage::Rgba8&&invalid->pixels==fallback->pixels);
@@ -5927,6 +6063,8 @@ $choice = $choice + 1
 }
 #endif
 static void islandWindowTrial(){
+ assert(ms::levelOf("vulkan-install-diag")==ms::Level::Debug);
+ assert(ms::levelOf("vulkan-capture-disabled")==ms::Level::Warning);
  constexpr uintptr_t base=0x40000000,reach=1u<<27;
  IslandWindow both;both.intersect(base,base+reach-4,0);both.intersect(base+64,base+64-reach,32);
  uint32_t word;
@@ -5940,28 +6078,188 @@ static void islandWindowTrial(){
   std::ostringstream data;data<<std::hex<<base<<"-"<<base+page<<" r-xp\n"
    <<base+2*page<<"-"<<base+5*page<<" r--p\n"<<base+6*page<<"-"<<base+8*page<<" rw-p\n";
   std::istringstream maps(data.str());std::vector<uintptr_t> visited;
-  assert(visitIslandGaps(maps,base,base+7*page,page,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
+  WindowStats found;
+  assert(visitIslandGaps(maps,base,base+7*page,page,found,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
   assert((visited==std::vector<uintptr_t>{base+page,base+5*page}));
-  std::istringstream full("40000000-40100000 r-xp\n");
-  assert(!visitIslandGaps(full,base,base+7*page,page,[](uintptr_t){assert(false);return false;}));
+  assert(found.gaps==2&&found.largestPages==1&&found.parsed==3);
+  std::istringstream full("40000000-40100000 r-xp 00000000 00:00 0 /system/lib64/example.so\n");
+  InstallTrace t;t.pageSize=page;t.windowPages=8;t.stage="page-allocation";
+  assert(!visitIslandGaps(full,base,base+7*page,page,t.window,[](uintptr_t){assert(false);return false;},true));
+  t.probe.attempts=128;t.probe.above=128;
+  const auto line=t.describe();
+  assert(line.find("maps=ok parsed=1 malformed=0 gaps=0")!=line.npos);
+  assert(line.find("complete=1 free_pages=0 mapped_pages=8")!=line.npos);
+  assert(line.find("scan[attempts=0")!=line.npos&&line.find("probe[attempts=128 below=0 above=128 null=0 failed=0]")!=line.npos);
+  assert(line.find("errno")==line.npos&&line.find("40000000")==line.npos);
+  InstallTrace tail;tail.pageSize=page;
+  std::istringstream partial("invalid\n40000000-40001000 r-xp 00000000 00:00 0 /private/path\n");
+  assert(!visitIslandGaps(partial,base,base+7*page,page,tail.window,[&](uintptr_t){
+   ++tail.scan.attempts;tail.scan.failure(ENOMEM);return false;
+  },true));
+  assert(tail.window.gaps==1&&tail.window.largestPages==7&&tail.window.malformed==1);
+  const auto failure=tail.describe();
+  assert(failure.find("maps=partial")!=failure.npos&&failure.find("/private")==failure.npos);
+  assert(failure.find("failed=1 last_errno="+std::to_string(ENOMEM))!=failure.npos);
+  for(bool broken:{false,true}){
+   WindowStats unread;std::istringstream empty;
+   if(broken)empty.setstate(std::ios::badbit);
+   unsigned tries=0;
+   assert(!visitIslandGaps(empty,base,base+7*page,page,unread,[&](uintptr_t){++tries;return false;}));
+   assert(tries==1&&unread.gaps==0&&std::string(unread.mapsState)==(broken?"read-failed":"empty"));
+  }
+  // The real search succeeds at the first gap. The debug snapshot must
+  // still cover the later mappings and gaps, clipped on both sides.
+  std::ostringstream rows;
+  auto row=[&](uintptr_t begin,uintptr_t end,const char* mode,const char* path){
+   rows<<std::hex<<begin<<"-"<<end<<" "<<mode<<" 00000000 00:00 0   "<<path<<"\n";
+  };
+  row(base-page,base+page,"r-xp","/apex/example.so");
+  row(base+2*page,base+4*page,"r-xp","/vendor/lib64/example.so");
+  row(base+4*page,base+7*page,"---p","[anon:reserved]");
+  row(base+7*page,base+8*page,"rw-s","/dev/mali0");
+  row(base+8*page,base+9*page,"rw-s","/dev/kgsl-3d0");
+  row(base+9*page,base+10*page,"rw-p","");
+  row(base+13*page,base+18*page,"r--p","/data/private app.apk");
+  std::istringstream snapshot(rows.str()),allocation(rows.str());
+  InstallTrace success;success.pageSize=page;success.windowPages=16;
+  auto& usage=success.window;
+  assert(!visitIslandGaps(snapshot,base,base+15*page,page,usage,[](uintptr_t){return false;},true));
+  WindowStats search;
+  assert(visitIslandGaps(allocation,base,base+15*page,page,search,[&](uintptr_t hint){
+   ++success.scan.attempts;return hint==base+page;
+  }));
+  assert(search.parsed==2&&success.scan.attempts==1&&usage.parsed==7);
+  assert(usage.gaps==2&&usage.freePages==4&&usage.largestPages==3);
+  assert(usage.system==1&&usage.vendor==2&&usage.anon==4&&usage.gpu==2&&usage.other==3&&usage.noAccess==3);
+  const auto summary=success.describe(true);
+  assert(summary.find("stage=ready ")==0&&summary.find("result=success")!=summary.npos);
+  assert(summary.find("complete=1 free_pages=4 mapped_pages=12")!=summary.npos);
+  assert(summary.find("private")==summary.npos&&summary.find("example.so")==summary.npos);
+  assert(failure.find("complete=0")!=failure.npos);
  }
+}
+static void earlyPageTrial(uint32_t* code){
+ InstallTrace t;t.debug=true;std::string note;
+ PageReservation unsupported;
+ unsupported.reserve(code+128,code+64,true);
+ assert(!unsupported.page&&std::string(unsupported.outcome)=="unsupported");
+ assert(!unsupported.take(code+128,code+64,note,t));
+ assert(t.describe().find("reservation=unsupported")!=std::string::npos);
+ PageReservation changed;
+ changed.reserve(code,code+64,true);
+ assert(changed.page&&patches==0);
+ const uint32_t saved=code[64];
+ ++code[64]; // still valid shape, different target
+ assert(!changed.take(code,code+64,note,t)&&!changed.page);
+ assert(std::string(t.reservation)=="changed"&&patches==0);
+ code[64]=saved;
+ PageReservation early;
+ early.reserve(code,code+64,true);
+ auto* reserved=early.page;
+ assert(reserved&&patches==0&&reserved[0]==0);
+ assert(early.take(code,code+64,note,t)==reserved&&!early.page);
+ assert(t.describe().find("reservation=reused")!=std::string::npos);
+ assert(t.pageSize==sysconf(_SC_PAGESIZE)&&t.scan.attempts>0&&t.probe.attempts==0);
+ assert(!early.take(code,code+64,note,t));
+ assert(munmap(reserved,size_t(t.pageSize))==0);
+ std::cout<<"Vulkan early reservation: PASS (no writes, unsupported layout, changed target, single ownership)\n";
+}
+#if defined(__aarch64__)
+using TestLookup=uintptr_t(*)(uintptr_t,uintptr_t);
+static TestLookup originalLookup;
+static uintptr_t framedLookup(uintptr_t a,uintptr_t b){return originalLookup(a,b)+7;}
+#endif
+static void framedLookupTrial(){
+ const size_t page=size_t(sysconf(_SC_PAGESIZE));
+ auto* code=static_cast<uint32_t*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+ assert(code!=MAP_FAILED);
+ // A compiler frame with one call and no other work. Both functions here
+ // share our private test implementation of "return a+b", in opposite directions.
+ const std::array<uint32_t,5> frame={0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u};
+ std::copy(frame.begin(),frame.end(),code);
+ code[8]=0x8b010000u;code[9]=0xd65f03c0u;
+ std::copy(frame.begin(),frame.end(),code+16);code[18]=0x97fffff6u;
+ const auto targetAddress=reinterpret_cast<uintptr_t>(code+8);
+ const LoaderEntry gi(code),gd(code+16);
+ assert(gi.framed&&gd.framed&&gi.target==targetAddress&&gd.target==targetAddress);
+ assert(gi.site==reinterpret_cast<uintptr_t>(code+2)&&gd.site==reinterpret_cast<uintptr_t>(code+18));
+ for(size_t i=0;i<frame.size();++i){
+  const uint32_t before=code[i];
+  code[i]=i==2?0x14000006u:0xd503201fu;
+  assert(!LoaderEntry(code).site);
+  code[i]=before;
+ }
+ code[2]=0x94000000u;assert(!LoaderEntry(code).site);code[2]=frame[2];
+ auto* truncated=code+page/4-3;
+ std::copy_n(frame.begin(),3,truncated);
+ assert(mprotect(code+page/4,page,PROT_NONE)==0);
+ assert(!LoaderEntry(truncated).site);
+ InstallTrace trace;trace.debug=true;std::string why;
+ PageReservation stale;stale.reserve(code,code+16,true);assert(stale.page);
+ ++code[2];
+ assert(!stale.take(code,code+16,why,trace)&&std::string(trace.reservation)=="changed");
+ code[2]=frame[2];
+ PageReservation early;early.reserve(code,code+16,true);
+ auto* island=early.take(code,code+16,why,trace);assert(island);
+ assert(trace.describe().find("gipa_layout=frame-bl gdpa_layout=frame-bl")!=std::string::npos);
+ Redirect a,b;
+#if defined(__aarch64__)
+ void* replacement=reinterpret_cast<void*>(&framedLookup);
+#else
+ int dummy=0;void* replacement=&dummy;
+#endif
+ assert(prepare(gi,replacement,island,a,why)&&prepare(gd,replacement,island+8,b,why));
+ assert((a.jump&0xfc000000u)==0x94000000u&&target(a.jump,gi.site)==reinterpret_cast<uintptr_t>(island));
+ assert((b.jump&0xfc000000u)==0x94000000u&&target(b.jump,gd.site)==reinterpret_cast<uintptr_t>(island+8));
+ assert(isB(island[4])&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==targetAddress);
+ assert(isB(island[12])&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==targetAddress);
+ const int prior=patches;bool published=false;
+ code[20]=0;
+ assert(!patch(island,{&a,&b},why,trace,[&](){published=true;}));
+ assert(patches==prior&&!published&&code[2]==frame[2]);
+ code[20]=frame[4];
+ assert(patch(island,{&a,&b},why,trace,[&](){assert(patches==prior);published=true;}));
+ assert(published&&patches==prior+2);
+ for(size_t i:{0u,1u,3u,4u})assert(code[i]==frame[i]&&code[16+i]==frame[i]);
+#if defined(__aarch64__)
+ assert(mprotect(code,page,PROT_READ|PROT_EXEC)==0);
+ __builtin___clear_cache(reinterpret_cast<char*>(code),reinterpret_cast<char*>(code)+page);
+ for(auto* redirect:{&a,&b}){
+  originalLookup=reinterpret_cast<TestLookup>(redirect->original);
+  auto lookup=reinterpret_cast<TestLookup>(redirect->entry.address);
+  for(uintptr_t i=0;i<1024;i++)assert(lookup(i,3*i)==4*i+7);
+ }
+ std::cout<<"Vulkan ARM64 framed calls: PASS (2048 calls, arguments and return values)\n";
+#endif
+ assert(munmap(island,page)==0&&munmap(code,page*2)==0);
+ std::cout<<"Vulkan framed lookups: PASS (signed targets, balanced frame, truncated entry and stale reservation)\n";
 }
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
- islandWindowTrial();std::string why;uint32_t* island=islandNear(stub,plain,why);assert(island);int hook=0,hook2=0;Redirect a,b;
- assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
- assert(patch(island,{&a,&b},why)&&patches==2&&a.original==island+4&&b.original==island+12);
+ earlyPageTrial(code);
+ const LoaderEntry gi(code),gd(code+64);
+ islandWindowTrial();InstallTrace trace;trace.debug=true;std::string why;uint32_t* island=islandNear(gi,gd,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
+ assert(trace.pageSize==long(page)&&trace.windowPages>0&&trace.scan.attempts+trace.probe.attempts>0);
+ assert(prepare(gi,&hook,island,a,why)&&prepare(gd,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
+ assert(patch(island,{&a,&b},why,trace)&&patches==2&&a.original==island+4&&b.original==island+12);
  assert(code[0]==0xD503245Fu&&(code[1]&0xFC000000u)==0x14000000u&&target(code[1],stub+4)==reinterpret_cast<uintptr_t>(island));   // landing pad kept, b -> island
  uint64_t h;std::memcpy(&h,island+2,8);assert(island[0]==0x58000051u&&island[1]==0xD61F0220u&&h==reinterpret_cast<uint64_t>(&hook));   // ldr x17,#8; br x17; .quad hook
  assert((island[4]&0xFC000000u)==0x14000000u&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==internal);   // the original: b internal
  assert(a.what.find("入口 d503245f 14000400")==0&&a.what.find("+4 处的 b")!=std::string::npos);
  assert(target(code[64],plain)==reinterpret_cast<uintptr_t>(island+8)&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==plain+32&&b.what.find("+0 处的 b")!=std::string::npos);
  // Anything else is refused and left as it was.
- code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(reinterpret_cast<uintptr_t>(code+128),&hook,island+16,c,why)&&why.find("不是 [bti] + b 形式的入口，开头为 a9bf7bfd 910003fd")==0&&code[128]==0xA9BF7BFDu);
+ code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(LoaderEntry(code+128),&hook,island+16,c,why)&&why.find("a9bf7bfd 910003fd")!=why.npos&&code[128]==0xA9BF7BFDu);
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
+ code[1]=gi.words[1];code[64]=gd.words[0];
+ InstallTrace failed;failPatchAt=patches+1;
+ assert(!patch(island,{&a,&b},why,failed));
+ assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7 result=failure");
+ failPatchAt=-1;
+ framedLookupTrial();
+ std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
  publicShaderProofTrial();vertexRegexModuleTrial();
