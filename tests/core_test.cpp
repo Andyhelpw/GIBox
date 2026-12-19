@@ -41,8 +41,89 @@ static void vulkanUvPacking(){
  layer->channels.back().second.pop_back();rejects(pack);
  part.transparency.reset();part.channels.back().second.pop_back();rejects(pack);
 }
+static void packedSkinFallback(){
+ const std::string ini=R"ini(
+[Constants]
+global $extra = 1
+[ResourceIndices]
+[ResourceColor]
+[ResourceTemporary]
+type = RWBuffer
+[ResourceState]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = 6
+[TextureOverrideFilter]
+hash = abcdef01
+filter_index = 31
+[CustomShaderStep]
+cs = sim.hlsl
+cs-t3 = vb0
+cs-u2 = ResourceState
+dispatch = 1,1,1
+[CustomShaderWarp]
+cs = warp.hlsl
+cs-t2 = ResourceState
+ResourceTemporary = vb0
+cs-t4 = vb0
+cs-u6 = copy ResourceTemporary
+dispatch = 1,1,1
+vb0 = null
+ResourceTemporary = copy cs-u6
+cs-u6 = null
+[TextureOverrideMesh]
+hash = aabbccdd
+handling = skip
+local $tag = ps-t1
+ib = ResourceIndices
+run = CustomShaderStep
+run = CustomShaderWarp
+vb0 = ResourceTemporary
+if $tag == 31
+ ps-t1 = ResourceColor
+endif
+drawindexed = 3,0,0
+if $extra
+ drawindexed = 6,3,0
+endif
+)ini";
+ LogicSpec spec;
+ spec.sampledSlots=2;
+ spec.resources={{"resourceindices","file:indices"},{"resourcecolor","file:color"},{"resourceposition","file:pos"}};
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"ps-t1","Mesh","ps-t1"},{"position","Skin","vb0"}};
+ spec.slotMaterials={{"file:color","blue"}};
+ spec.files={{"","shader.ini",ini}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.live=d.packedMaterials=true;d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(0xaabbccdd);
+ driver.useRelated("Skin",{{},{{"vb0",migoto::Ref::mod("resourceposition")}}});
+ auto plan=driver.drawLive("Mesh",d);
+ assert(plan.baseSkin&&plan.missingMaterial&&!plan.original&&plan.packed==2&&plan.slotMaterials.empty());
+ assert(plan.dispatches.empty()&&plan.copies.empty()&&plan.shaderCalls.empty());
+ d.bindings["ps-t1"]=migoto::Ref::game(0xabcdef01);
+ auto colored=driver.drawLive("Mesh",d);
+ assert(!colored.missingMaterial&&colored.signature==plan.signature&&colored.slotMaterials.at(1)[1]=="blue");
+ assert(driver.set("$extra",0)&&driver.drawLive("Mesh",d).packed==1);
+ assert(driver.set("$extra",1));
+ migoto::Ref generated;generated.kind=migoto::Ref::Buffer;generated.buffer={1,2,0,160,40};
+ generated.bufferLease=std::make_shared<int>(0);
+ generated.fileSeed=std::make_shared<const std::string>("resourceposition");
+ driver.useRelated("Skin",{{},{{"vb0",generated}}});
+ assert(driver.drawLive("Mesh",d).signature==plan.signature);
+ generated.buffer.stride=32;
+ driver.useRelated("Skin",{{},{{"vb0",generated}}});
+ assert(driver.drawLive("Mesh",d).signature!=plan.signature);
+ d.bindings.erase("ps-t1");
+ for(const auto& bad:{std::make_pair("ps-t1 = ResourceColor","drawindexed = 3,9,0"),
+                      std::make_pair("ResourceTemporary = vb0","ResourceTemporary = vb1"),
+                      std::make_pair("cs-t4 = vb0","cs-t4 = vb0\n$extra = 0"),
+                      std::make_pair("drawindexed = 3,0,0","drawindexed = 0,0,0\n$extra = 0")}){
+  auto& text=spec.files[0].text;text=ini;text.replace(text.find(bad.first),std::strlen(bad.first),bad.second);
+  LogicDriver unsafe(spec,{},LogicDriver::Source::VulkanModel);
+  assert(unsafe.drawLive("Mesh",d).signature.empty());
+ }
+}
 int main(int argc,char**argv){
- if(argc==1)vulkanUvPacking();
+ if(argc==1){vulkanUvPacking();packedSkinFallback();}
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}

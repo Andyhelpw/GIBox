@@ -98,7 +98,7 @@ public:
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
                   std::map<size_t,std::array<std::string,3>> slotMaterials{};
-                  std::vector<size_t> packedSignatureEnds{};};
+                  std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false;};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -126,6 +126,7 @@ public:
     require(declared!=engine.materialCalls.end()&&declared->second==fields,"共享 INI 尚未登记材质入口："+name);
    }
   }
+  if(source==Source::VulkanModel)indexSkinEffects();
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
@@ -164,7 +165,8 @@ public:
   current[name].bindings=related.selected;}
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
-  auto result=engine.draw(d,undo?undo:&local);
+  const bool base=d.live&&d.packedMaterials&&!d.bindings.count("vb0")&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty());
+  auto result=engine.draw(d,undo?undo:&local,base?&skinPolicy:nullptr);
   if(result.unsupported){
    LiveDraw fallback;
    fallback.unsupported=std::move(result.unsupportedCommands);
@@ -335,8 +337,14 @@ public:
     plan.texFxRequests.push_back(std::move(layer));
    }
   }
+  plan.missingMaterial=result.missingMaterial;
+  if(result.baseSkin||result.missingMaterial){
+   if(!plan.packed||!result.skip||emptySegmentOnly)return {};
+   plan.baseSkin=result.baseSkin;
+  }
   plan.callerEffect=std::move(result.shaderRegex);
-  plan.signature=signature(part,&result,&d.bindings,plan.packed?&plan.packedSignatureEnds:nullptr);
+  plan.signature=signature(part,&result,&d.bindings,plan.packed?&plan.packedSignatureEnds:nullptr,
+                           d.live&&d.packedMaterials?&plan.baseSkin:nullptr);
   if(!undo){local.commit();}
   return plan;}
  // The prebuilt choice (animation frame or outfit) the current selection matches; -1 when it matches none.
@@ -358,20 +366,28 @@ public:
  // A drawindexed of 0 indices, or one with ib = null, draws nothing and is not recorded (the converter's rules,
  // ModelConverter drawCalls).
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr,
-                       std::vector<size_t>* packedEnds=nullptr)const{
+                       std::vector<size_t>* packedEnds=nullptr,bool* base=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
   for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){
-   appendPackedDraw(out,part,it->second,*p,live?original:nullptr);
+   appendPackedDraw(out,part,it->second,*p,live?original:nullptr,base);
    if(packedEnds){packedEnds->push_back(out.size());}
   }
   return out;}
 private:
+ // Keep the compute output alive for other consumers. Only packed position
+ // lookup can fall back to its immutable seed, subject to exact row matching.
+ const std::string* positionSeed(const migoto::Ref& input)const{
+  if(input.kind!=migoto::Ref::Buffer||!input.fileSeed||!input.liveOwner()||!input.managed()||
+     !input.buffer||input.buffer.stride!=40||input.buffer.offset||!input.buffer.size||input.buffer.size%40)return nullptr;
+  auto key=spec.resources.find(*input.fileSeed);
+  return key!=spec.resources.end()&&migoto::startsWith(key->second,"file:")?&key->second:nullptr;
+ }
  void appendPackedDraw(std::string& out,const std::string& part,const std::vector<LogicSpec::Field>& fields,
-                       const migoto::IssuedDraw& d,const Bindings* original)const{
+                       const migoto::IssuedDraw& d,const Bindings* original,bool* base=nullptr)const{
    const bool instanced=d.kind=="drawindexedinstanced";
    const bool indexed=instanced||d.kind=="drawindexed";
    out+="kind="+std::string(indexed?"drawindexed":d.kind)+";";
@@ -388,7 +404,9 @@ private:
       const auto slot=bindings->find(f.slot);if(slot!=bindings->end()&&slot->second==ref){ref={};}
      }
     }
-    out+=f.name+"="+identity(ref)+";";}
+    const auto* seed=base&&f.name=="position"&&f.pass!=part?positionSeed(ref):nullptr;
+    if(seed)*base=true;
+    out+=f.name+"="+(seed?*seed:identity(ref))+";";}
    out+="|";
  }
 public:
@@ -464,6 +482,133 @@ public:
   return "INI "+std::to_string(spec.files.size())+" 个，全局变量 "+std::to_string(engine.globals.size())+" 个，资源 "+std::to_string(spec.resources.size())+" 个，每帧绘制 "+std::to_string(passes.size())+" 次，预先转换的选项 "+std::to_string(spec.choices.size())+" 个；"
    +"警告 "+std::to_string(warn)+" 条，限制 "+std::to_string(lim)+" 条";}
 private:
+ // A packed skin has no readable PC vb0 at draw time. Prove the reversible
+ // copy chain before offering the *undeformed* mesh as a fallback. A compute
+ // output with no copy from this input is never an alias for the input.
+ struct SkinCompute {
+  std::set<std::string> reads,writes;
+  std::string output;
+ };
+ static std::optional<SkinCompute> skinCompute(const migoto::ListSection& shader){
+  using namespace migoto;
+  SkinCompute effect;
+  std::string scratch,uav;
+  bool input=false,dispatch=false,returned=false;
+  for(const auto* list:{&shader.pre,&shader.post}){
+   if(!list->unavailable.empty())return {};
+   for(const auto& cmd:list->commands){
+    if(cmd->kind()==Kind::Assign){
+     const auto& a=static_cast<const Assign&>(*cmd);
+     if(!a.param&&(!a.var||(a.var->flags&VarGlobal)))return {};
+    }else if(cmd->kind()==Kind::Draw){
+     if(dispatch||static_cast<const DrawCmd&>(*cmd).type!="dispatch")return {};
+     dispatch=true;
+    }else if(cmd->kind()==Kind::Bind){
+     const auto& b=static_cast<const Bind&>(*cmd);
+     if(b.dstPool||b.srcPool||b.all)return {};
+     if(startsWith(b.dst,"cs-")){
+      if(b.src=="null")continue;
+      if(dispatch)return {};
+      if(startsWith(b.dst,"cs-u")){
+       if(!startsWith(b.src,"resource"))return {};
+       if(b.plainCopy()&&!scratch.empty()&&b.src==scratch)uav=b.dst;
+       else if(!b.copies())effect.writes.insert(b.src);
+       else return {};
+      }else if(b.src=="vb0"&&b.plainCopy()&&startsWith(b.dst,"cs-t"))input=true;
+      else if(startsWith(b.src,"resource"))effect.reads.insert(b.src);
+      else if(!startsWith(b.src,"vs-cb")||b.copies())return {};
+     }else if(b.dstResource&&b.plainCopy()){
+      if(!dispatch&&scratch.empty()&&b.src=="vb0")scratch=b.dst;
+      else if(dispatch&&!uav.empty()&&b.dst==scratch&&b.src==uav)returned=true;
+      else return {};
+     }else if(!(dispatch&&b.dst=="vb0"&&b.src=="null"))return {};
+    }else return {};
+   }
+  }
+  if(!dispatch||!input)return {};
+  if(returned&&effect.writes.empty())effect.output=scratch;
+  else if(!scratch.empty()||effect.writes.empty())return {};
+  return effect;
+ }
+ // An unobserved descriptor must not cancel a known indexed draw if its
+ // filter is used exclusively for positive, single-slot material overrides.
+ // Never substitute zero in an arbitrary INI expression or visibility test.
+ static bool materialGuard(const migoto::If& branch,const migoto::Assign& local){
+  using namespace migoto;
+  const auto* test=branch.cond.root.get();
+  if(!test||test->kind!=Node::Binary||test->op!=Op::Eq||!test->lhs||!test->rhs||
+     test->lhs->kind!=Node::Variable||test->lhs->var!=local.var||
+     test->rhs->kind!=Node::Value||!(test->rhs->value>0)||
+     branch.truePre.commands.size()!=1||branch.falsePre.commands.size()>1)return false;
+  const auto& write=branch.truePre.commands.front();
+  if(write->kind()!=Kind::Bind)return false;
+  const auto& b=static_cast<const Bind&>(*write);
+  if(b.dst!=local.value.root->slot||b.copies()||!startsWith(b.src,"resource"))return false;
+  if(branch.falsePre.commands.empty())return true;
+  const auto& next=branch.falsePre.commands.front();
+  return next->kind()==Kind::If&&materialGuard(static_cast<const If&>(*next),local);
+ }
+ void indexMaterialLocals(const std::vector<const migoto::Command*>& commands){
+  using namespace migoto;
+  if(!spec.sampledSlots)return;
+  for(const auto* cmd:commands){
+   if(cmd->kind()!=Kind::Assign)continue;
+   const auto& local=static_cast<const Assign&>(*cmd);
+   if(!local.var||(local.var->flags&VarGlobal)||!local.value.root||local.value.root->kind!=Node::Slot)continue;
+   const auto& slot=local.value.root->slot;
+   if(slot.size()!=5||!startsWith(slot,"ps-t")||slot[4]<'0'||slot[4]>'2'||!(spec.sampledSlots&(1u<<(slot[4]-'0'))))continue;
+   bool safe=true,used=false;
+   for(const auto* use:commands){
+    if(use==cmd||lower(use->line).find(local.var->name)==std::string::npos)continue;
+    if(use->kind()!=Kind::If||!materialGuard(static_cast<const If&>(*use),local)){safe=false;break;}
+    used=true;
+   }
+   if(safe&&used)skinPolicy.optionalFilters.insert(cmd);
+  }
+ }
+ void indexSkinEffects(){
+  using namespace migoto;
+  for(const auto& entry:engine.lists){
+   if(!startsWith(entry.first,"textureoverride")&&!startsWith(entry.first,"commandlist"))continue;
+   const auto& section=*entry.second;
+   std::vector<const Command*> commands;
+   const auto visit=[&](const auto& self,const CommandList& list)->void{
+    for(const auto& c:list.commands){
+     commands.push_back(c.get());
+     if(c->kind()==Kind::If){
+      const auto& branch=static_cast<const If&>(*c);
+      self(self,branch.truePre);self(self,branch.falsePre);
+     }
+    }
+   };
+   visit(visit,section.pre);
+   indexMaterialLocals(commands);
+   std::map<const Command*,SkinCompute> effects;
+   std::map<std::string,std::vector<const Command*>> rebind;
+   for(const auto* cmd:commands){
+    if(cmd->kind()==Kind::CustomShader){
+     const auto* shader=static_cast<const CustomShaderRun*>(cmd)->target;
+     if(shader)if(auto effect=skinCompute(*shader))effects.emplace(cmd,std::move(*effect));
+    }else if(cmd->kind()==Kind::Bind){
+     const auto& b=static_cast<const Bind&>(*cmd);
+     if(b.dst=="vb0"&&!b.copies()&&startsWith(b.src,"resource"))rebind[b.src].push_back(cmd);
+    }
+   }
+   for(const auto& [cmd,deform]:effects){
+    auto uses=rebind.find(deform.output);
+    if(uses==rebind.end())continue;
+    const auto resource=engine.resources.find(deform.output);
+    if(resource==engine.resources.end()||resource->second.values.count("filename")||resource->second.values.count("data"))continue;
+    skinPolicy.omit.insert(cmd);
+    skinPolicy.omit.insert(uses->second.begin(),uses->second.end());
+    for(const auto& [step,dependency]:effects){
+     if(!dependency.writes.empty()&&std::all_of(dependency.writes.begin(),dependency.writes.end(),
+       [&reads=deform.reads](const auto& name){return reads.count(name);}))skinPolicy.omit.insert(step);
+    }
+   }
+  }
+ }
+ migoto::PackedDrawPolicy skinPolicy;
  const LogicSpec& spec;std::shared_ptr<migoto::Engine> state;migoto::Engine& engine;std::vector<migoto::Session::Pass> passes;
  std::map<std::string,Bindings> liveBindings;
  std::vector<size_t> choiceOrder;

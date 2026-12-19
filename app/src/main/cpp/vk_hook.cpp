@@ -1785,6 +1785,7 @@ struct SkinLogic {
  bool editsChanged=false;
  using InputKey=std::tuple<uint64_t,size_t,const ms::LogicSpec::Pass*>;
  std::map<InputKey,ms::LogicDriver::RelatedDraw> skinPasses;
+ unsigned reportedFallbacks=0;
  std::set<std::string> unsupportedCommands;
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
            const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={},
@@ -9957,6 +9958,7 @@ migoto::ResourceAllocation requestDeclaredBuffer(TintDevice& device,const TintCm
                                                   const std::string& name,const migoto::BufferDeclaration& declaration){
  if(!gpuCmdFillBuffer.load()||!upCmdPipelineBarrier.load())return {{},"设备缺少初始化声明式 Buffer 的 Vulkan 命令"};
  const auto format=declaration.texel==migoto::BufferTexel::Float?VK_FORMAT_R32_SFLOAT:
+                   declaration.texel==migoto::BufferTexel::Float4?VK_FORMAT_R32G32B32A32_SFLOAT:
                    declaration.texel==migoto::BufferTexel::UInt?VK_FORMAT_R32_UINT:
                    declaration.texel==migoto::BufferTexel::SInt?VK_FORMAT_R32_SINT:VK_FORMAT_UNDEFINED;
  return requestTemporaryBuffer(device,command,scope,name,declaration.size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
@@ -14822,6 +14824,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      auto& cache=pendingLogic->skinPasses;
      if(cache.size()>=64){cache.erase(cache.begin());}
      cache.emplace(pendingRelated->first,std::move(pendingRelated->second));
+    }
+    if(selection.baseSkin&&!(pendingLogic->reportedFallbacks&1)){
+     pendingLogic->reportedFallbacks|=1;
+     T().noteTextureEvent("vulkan-skin-base",T().skinMods[shared.profile]+"：动态顶点变形无法接入当前蒙皮，使用已验证的基础网格和实时绘制范围");
+    }
+    if(selection.missingMaterial&&!(pendingLogic->reportedFallbacks&2)){
+     pendingLogic->reportedFallbacks|=2;
+     T().noteTextureEvent("vulkan-skin-material",T().skinMods[shared.profile]+"：部分贴图槽位未识别，保留该槽位材质，继续执行几何绘制");
     }
     pendingLogic->save();
    };

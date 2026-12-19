@@ -898,12 +898,21 @@ filename = b.buf
 type = RWBuffer
 format = R32_FLOAT
 array = 16
+[ResourceVectors]
+type = RWBuffer
+format = DXGI_FORMAT_R32G32B32A32_FLOAT
+array = 64
+[ResourceInvalidVectors]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+byte_width = 68
 [ResourceScratch]
 type = RWByteAddressBuffer
 byte_width = 120
 [CustomShaderAdjust]
 cs = adjust.hlsl
 cs-u1 = copy ResourceWork
+cs-u4 = copy ResourceA
 cs-t0 = copy ResourceA
 cs-t1 = copy ResourceB
 cs-u2 = ref ResourceA
@@ -932,16 +941,22 @@ post cs-u1 = null
  };
  auto result=engine.draw(draw);
  for(const auto& line:result.unsupportedCommands)std::cerr<<line<<'\n';
- CHECK(!result.unsupported&&result.draws.size()==1&&result.copies.size()==7);
+ CHECK(!result.unsupported&&result.draws.size()==1&&result.copies.size()==8);
  CHECK(engine.resourceDefinition("resourcescratch")->buffer->size==120);
  const auto& typed=engine.resourceDefinition("resourcetyped")->buffer;
  CHECK(typed&&typed->size==64&&typed->texel==BufferTexel::Float);
- if(result.draws.size()!=1||result.copies.size()!=7)return;
+ const auto& vectors=engine.resourceDefinition("resourcevectors")->buffer;
+ CHECK(vectors&&vectors->stride==16&&vectors->size==1024&&vectors->texel==BufferTexel::Float4);
+ CHECK(engine.resourceDefinition("resourceinvalidvectors")->buffer->error);
+
+ if(result.draws.size()!=1||result.copies.size()!=8)return;
  const auto& dispatch=result.draws[0];
  CHECK(dispatch.kind=="dispatch"&&result.copies.front().source.buffer.handle==1);
  const auto& slots=dispatch.bindings;
  CHECK(slots.at("cs-u2").buffer.handle!=slots.at("cs-u3").buffer.handle);
  CHECK(slots.at("cs-t0").buffer.handle!=slots.at("cs-u2").buffer.handle);
+ CHECK(slots.at("cs-u4").buffer.handle!=slots.at("cs-u2").buffer.handle);
+ CHECK(!slots.at("cs-u1").fileSeed&&slots.at("cs-u4").fileSeed&&*slots.at("cs-u4").fileSeed=="resourcea");
  CHECK(slots.at("cs-u1").buffer.handle==result.copies.back().source.buffer.handle);
  CHECK(result.copies.back().beforeDraw==1&&result.copies.front().beforeDraw==0);
  CHECK(result.bindings.at("vb0").buffer.handle==result.copies.back().destination.buffer.handle);

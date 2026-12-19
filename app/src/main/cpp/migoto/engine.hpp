@@ -72,6 +72,9 @@ struct Ref {
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
  uint64_t bindingVersion=0;
+ // Immutable source of a full file-to-UAV initialization, never a claim
+ // that the mutable buffer still has the same bytes as its source.
+ std::shared_ptr<const std::string> fileSeed{};
  // Namespace lifetime and GPU retirement are independent. Recording retains
  // the strong lease even if the defining program has since been replaced.
  std::weak_ptr<const uint64_t> session{};
@@ -90,7 +93,7 @@ struct Ref {
 struct ResourceAllocation {Ref ref;const char* error=nullptr;};
 using AttachmentAllocation=ResourceAllocation;
 
-enum class BufferTexel {None,Float,UInt,SInt};
+enum class BufferTexel {None,Float,UInt,SInt,Float4};
 struct BufferDeclaration {
  uint64_t size=0;
  uint32_t stride=0;
@@ -163,7 +166,8 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   if(format=="r32_float")texel=BufferTexel::Float;
   else if(format=="r32_uint")texel=BufferTexel::UInt;
   else if(format=="r32_sint")texel=BufferTexel::SInt;
-  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT 和 R32_SINT"};
+  else if(format=="r32g32b32a32_float")texel=BufferTexel::Float4;
+  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT、R32_SINT 和 R32G32B32A32_FLOAT"};
  }else if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
  for(const auto& field:fields){
   const auto& name=field.first;
@@ -181,10 +185,11 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   const auto result=std::from_chars(value.data(),end,out);
   return result.ec==std::errc{}&&result.ptr==end?out:0;
  };
- const auto stride=number("stride",kind=="structuredbuffer"?0:4);
+ const unsigned unit=texel==BufferTexel::Float4?16:4;
+ const auto stride=number("stride",kind=="structuredbuffer"?0:unit);
  const auto length=number("array",0);
  const uint64_t size=fields.count("byte_width")?number("byte_width",0):uint64_t(stride)*length;
- if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=4)||!size||size%stride){
+ if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=unit)||!size||size%stride){
   return BufferDeclaration{0,0,"声明式 Vulkan Buffer 的 stride、array 或 byte_width 无效"};
  }
  return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:kind=="rawbuffer"?0x20u:0u,texel};
@@ -361,6 +366,7 @@ struct AttachmentBinding {
  std::string where;
 };
 struct DrawResult {
+ bool baseSkin=false,missingMaterial=false;
  struct TransparencyRequest {
   IssuedDraw draw;
   size_t beforeDraw;
@@ -555,7 +561,12 @@ struct KeySection {
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
+struct PackedDrawPolicy {
+ std::set<const Command*> omit,optionalFilters;
+};
 struct RunState:Context {
+ const PackedDrawPolicy* packedPolicy=nullptr;
+ bool optionalFilter=false;
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
@@ -928,7 +939,7 @@ public:
  DrawResult planPublicCpuPresent(const DrawInfo& context,DrawUndo& undo);
  void advanceFrame();
  void finishFrame();
- DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
+ DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr,const PackedDrawPolicy* policy=nullptr);
  struct CallerReplay {size_t count=0;bool skip=false;};
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
@@ -1030,7 +1041,11 @@ public:
   const bool capture=s.captureTexFxDraw;
   s.captureTexFxDraw|=l.captureTexFxDraw;
   if(recursive)s.recursion++;
-  for(size_t i=0;i<l.commands.size()&&!s.aborted;i++)l.commands[i]->run(s);
+  for(size_t i=0;i<l.commands.size()&&!s.aborted;i++){
+   const auto* cmd=l.commands[i].get();
+   if(s.packedPolicy&&s.packedPolicy->omit.count(cmd)){s.result->baseSkin=true;continue;}
+   l.commands[i]->run(s);
+  }
   if(recursive)s.recursion--;
   s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
@@ -1164,7 +1179,10 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
  if(explicitList)explicitList->commands.push_back(c);else if(sensible)sensible->commands.push_back(c);else{pre.commands.push_back(c);post.commands.push_back(c);}}
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
- void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
+ void run(RunState& s)override{
+  s.optionalFilter=s.packedPolicy&&s.packedPolicy->optionalFilters.count(this);
+  float v=value(s);s.optionalFilter=false;
+  if(param){auto k=std::make_pair(index,comp);
   const auto old=s.e.params.find(k);
   if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
   float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
@@ -1821,6 +1839,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
      const auto& target=allocation.ref.buffer;
+     const auto& input=found.ref.buffer;
+     if(plainCopy()&&startsWith(to,"cs-u")&&found.ref.kind==Ref::Mod&&
+        !found.ref.owner&&input&&target&&!input.offset&&!target.offset&&input.size&&
+        input.size==target.size&&input.stride&&input.stride==target.stride&&input.format==target.format){
+      allocation.ref.fileSeed=std::make_shared<const std::string>(found.ref.resource);
+     }
      // Keep the source at this copy, even if an INI command later overwrites its temporary Buffer.
      s.bufferWrites.insert_or_assign({target.handle,target.generation},s.bufferContents(found.ref));
      s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
@@ -2057,6 +2081,7 @@ inline float RunState::slotFilter(const std::string& slot){
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
+  if(optionalFilter&&result){result->missingMaterial=true;return -0.0f;}
   if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
   return -0.0f;
  }
@@ -3204,7 +3229,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
  }
 }
 
-inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
+inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,const PackedDrawPolicy* policy){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
  if(!undo&&d.live&&(hasFrameLimits||hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
@@ -3220,7 +3245,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  const float outlineOverride=regex&&effects.texFxOutlineOverride?effects.texFxOutlineOverride->value:0;
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
- RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
+ RunState pre(*this);pre.packedPolicy=policy;pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
  if(regex){
   // These virtual TexFx slots start empty unless a public command or the MOD fills them.
   for(const auto* slot:{"ps-t69","ps-t70"}){r.bindings.try_emplace(slot,Ref{Ref::Null,0,{}});}
