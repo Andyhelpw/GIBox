@@ -49,8 +49,8 @@ android {
         applicationId = "com.gibox.tool"
         minSdk = 31
         targetSdk = 34
-        versionCode = 153
-        versionName = "1.2.0"
+        versionCode = 154
+        versionName = "1.3.0"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
