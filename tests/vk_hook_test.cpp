@@ -3293,6 +3293,17 @@ static void vertexLayoutTrial(){
    assert(layout.bindings==(history?7u:3u)&&layout.attributes.packed(wide.attributeStride));
    assert(packSkinAttributes(wide,layout.attributes)==wide.attributes&&!layout.attributes.fits(mesh));
   }
+  // Compact auxiliary streams need semantics and may reorder the original UVs.
+  auto compact=extended;
+  compact[2]={2,1,VK_FORMAT_R32G32_SFLOAT,0};compact[3]={3,1,VK_FORMAT_R32G32_SFLOAT,8};
+  vertex.pVertexAttributeDescriptions=compact.data();vertex.vertexAttributeDescriptionCount=4;
+  bindings[1].stride=16;semantics[2]=7;semantics[3]=5;
+  auto mapped=skinDrawLayout(pipeline,&semantics);
+  auto pairs=packSkinAttributes(wide,mapped.attributes);
+  assert(pairs.size()==32&&pairs[0]==21&&pairs[8]==5&&pairs[16]==49&&pairs[24]==33);
+  assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  vertex.pVertexAttributeDescriptions=extended.data();vertex.vertexAttributeDescriptionCount=extended.size();
+  bindings[1].stride=28;
   extended.back().offset=28;assert(!skinDrawLayout(pipeline,nullptr).bindings);
   bindings[1].stride=36;auto four=skinDrawLayout(pipeline,nullptr);
   assert(four.attributes.packed(36)&&!four.attributes.fits(wide));
@@ -5617,6 +5628,36 @@ static void startupTextureBudgetTrial(){
  assert(!uploadVariant(model,{VK_FORMAT_BC7_SRGB_BLOCK},8192,dev.upload.allocations));
  std::cout<<"Vulkan startup textures: PASS (small complete sets fit a shared budget across model and texture MODs)\n";
 }
+static void sharedAnimationTrial(){
+ using namespace ms::vkhook;
+ Catalog package,combined;
+ package.skins.resize(3);
+ for(auto& skin:package.skins){
+  skin.animated=true;skin.mesh->vertices=3;
+  skin.mesh->weights.assign(96,1);
+ }
+ auto& base=package.skins.front();
+ auto& changed=package.skins.back();
+ changed.mesh->weights.back()=2;
+ assert(!shareAnimationWeights(changed,base,0)&&!changed.weightOwner);
+ auto& next=package.skins[1];
+ assert(shareAnimationWeights(next,base,0)==96&&next.mesh->weights.empty());
+ combined.skins.resize(1);
+ appendPackage(combined,package);
+ assert(combined.skins[2].weightOwner==1&&package.skins[1].weightOwner==0);
+ sharedSkins=combined.skins;
+ ms::vkcap::SkinFrameSelection frames;
+ frames.version=19;frames.profiles={0,2,2,2};
+ SkinSource old;old.preparedCatalog=19;old.preparedProfiles={1};
+ assert(previousAnimationProfile(2,old,19,frames)==1);
+ assert(previousAnimationProfile(2,old,20,frames)==2);
+ assert(previousAnimationProfile(3,old,19,frames)==3);
+ old.preparedProfiles={2};frames.profiles={0,1,1,1};
+ assert(previousAnimationProfile(1,old,19,frames)==2);
+ frames.profiles[2]=2;
+ assert(previousAnimationProfile(1,old,19,frames)==1);
+ sharedSkins.clear();
+}
 static void animationFrameTrial(){
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
@@ -5629,7 +5670,7 @@ static void animationFrameTrial(){
  assert(tracker.skinFrame(2)==1);
  dev.renderFrame=1;selectSkinFrames(&dev,true);
  dev.renderFrame=2;selectSkinFrames(&dev,true);
- assert(tracker.skinFrame(1)==1);
+ assert(tracker.skinFrame(1)==1&&dev.frameDemand.count(2));
  dev.skin.profiles[2].ready=true;
  dev.upload.images.resize(1);sharedSkins[2].images={0};
  dev.renderFrame=3;selectSkinFrames(&dev,true);
@@ -5924,6 +5965,7 @@ int main(){
  selectedSkinVerticesTrial();
  skinSubmissionTrial();
  startupTextureBudgetTrial();
+ sharedAnimationTrial();
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();

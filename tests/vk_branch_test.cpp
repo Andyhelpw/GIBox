@@ -41,6 +41,40 @@ int main(){
  TintDevice dev;dev.skinVersion=T().skinVersion;
  upGetPhysicalDeviceMemoryProperties.load()(p,&dev.upload.memory);
  {
+  // A resident sequence larger than the former animation cap, but only
+  // the requested profiles should allocate buffers. No borrowed ownership.
+  TintDevice player;player.upload.memory=dev.upload.memory;
+  constexpr size_t frames=24,vertices=50000;
+  sharedSkins.resize(frames);player.skin.profiles.resize(frames);
+  for(unsigned i=0;i<frames;i++){
+   auto& frame=sharedSkins[i];frame.animated=true;
+   auto& mesh=*frame.mesh;mesh.vertices=vertices;
+   mesh.rest.assign(vertices*40,uint8_t(i));mesh.weights.assign(vertices*32,1);
+   mesh.attributes.resize(vertices*20);mesh.indices.resize(6);
+   if(i)assert(ms::vkhook::shareAnimationWeights(frame,sharedSkins.front(),0)==vertices*32);
+  }
+  assert(ensureSkinInputs(device,player,0));
+  const auto baseBytes=skinBytes(player);
+  assert(baseBytes>0&&!player.skin.profiles.back().ready);
+  assert(ensureSkinInputs(device,player,frames-1));
+  auto& base=player.skin.profiles.front().input;
+  auto& last=player.skin.profiles.back().input;
+  assert(!last[Weights].buffer&&base[Weights].buffer&&!player.skin.profiles[1].ready);
+  const auto total=skinBytes(player);
+  assert(total==baseBytes*2-base[Weights].allocation);
+  assert(ensureSkinInputs(device,player,frames-1)&&skinBytes(player)==total);
+  void* bytes=nullptr;
+  assert(upMapMemory.load()(device,last[Rest].memory,0,last[Rest].size,0,&bytes)==VK_SUCCESS);
+  assert(!std::memcmp(bytes,sharedSkins.back().mesh->rest.data(),last[Rest].size));
+  upUnmapMemory.load()(device,last[Rest].memory);
+  assert(skinLayouts(device,player.skin,false));
+  const VkDescriptorBufferInfo palette{base[Rest].buffer,0,48};
+  assert(writeSkinSet(device,player.skin,last,palette,base[Rest],{},&base[Weights]));
+  std::cout<<"Vulkan animation residency PASS: frames="<<frames<<" requested=2 bytes="<<total
+           <<" shared_blend_bytes="<<base[Weights].allocation<<std::endl;
+  releaseSkin(device,player.skin);sharedSkins.clear();
+ }
+ {
   TintDevice scene;auto& upload=scene.upload;
   scene.shaders.physical=p;upload.memory=dev.upload.memory;
   scene.budget.heap=uploadHeap(upload.memory);

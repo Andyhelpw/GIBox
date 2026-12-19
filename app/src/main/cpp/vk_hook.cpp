@@ -654,6 +654,9 @@ struct SkinGate {
  ms::vkcap::SkinOrder failure=ms::vkcap::SkinOrder::SubmitContext;
  std::shared_ptr<LayerVotes> layers{};
  bool previousFailed=false;
+ unsigned slot=~0u;
+ uint32_t originalFirst=0,originalCount=0;
+ uint8_t attributeStride=0;
  ms::vkcap::SkinHostReject hostReject=ms::vkcap::SkinHostReject::Untracked;
 };
 std::atomic<size_t> activeSkinGateRecordings{0};
@@ -1737,6 +1740,8 @@ struct SharedSkin {
  std::optional<ms::Assignment> frameState;
  std::set<unsigned> frameEffectImages;
  size_t animationFrame=0;
+ bool animationInitial=false;
+ std::optional<unsigned> weightOwner{}; // Same package, exact Blend bytes, owned only by the base profile.
  bool frameEffectsMissing=false;
  bool presentDrivenGeometry=false;
  customShader::ShaderPtr modelShader(const std::string& name)const{
@@ -1802,6 +1807,7 @@ struct SharedGpuSkin {
  uint64_t resourceVersion=0;
  std::map<SkinAttributeLayout,SkinBuffer> attributeBuffers;
  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;ms::Assignment assignment;
+ std::array<uint64_t,ms::VulkanSkinPayload::maxAttributeStride+1> reportedRanges{};
  std::optional<ms::Assignment> vertexAssignment;
  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> vertexChoices;
  std::vector<SkinVertices> selectedVertices;
@@ -2039,7 +2045,7 @@ struct TintDevice {
  std::set<unsigned> preparedImages;
  std::shared_ptr<const ms::vkcap::Profiles> warmedSkins,warmedTextures;
  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> warmedChoices;
- ms::vkcap::Profiles skinPreload;
+ ms::vkcap::Profiles skinPreload,frameDemand;
  ms::vkcap::Profiles demandOnlySkins,demandOnlyTextures;
  DeviceBudget budget;
  uint64_t textureLimit=0;
@@ -2160,6 +2166,24 @@ std::vector<SkinAnimation> skinAnimations;
 // Only packages with a common, proven outer INI guard participate.
 std::vector<unsigned> guardedSkins;
 uint64_t skinKey(unsigned profile){return T().hotReload?sharedSkins.at(profile).resourceVersion:profile;}
+// VB2 can reference the previous animation frame. A shared Blend owner
+// proves the vertex count and weights, but the producer still has to pass
+// the normal revision, coverage and submission checks for its own output.
+unsigned previousAnimationProfile(unsigned current,const SkinSource& source,uint64_t version,
+                                  const ms::vkcap::SkinFrameSelection& frames){
+ if(source.preparedCatalog!=version||frames.version!=version||current>=sharedSkins.size())return current;
+ const auto& selected=sharedSkins[current];
+ const auto owner=selected.weightOwner.value_or(current);
+ std::optional<unsigned> match;
+ for(unsigned id:source.preparedProfiles){
+  if(id>=sharedSkins.size()||!frames.allows(id)||frames.resolve(id)!=frames.resolve(current))continue;
+  const auto& prior=sharedSkins[id];
+  if(!prior.animated||prior.weightOwner.value_or(id)!=owner||prior.mesh->vertices!=selected.mesh->vertices)continue;
+  if(match)return current;
+  match=id;
+ }
+ return match.value_or(current);
+}
 std::atomic<uint64_t> nextResourceVersion{1};
 std::atomic<uint64_t> nextShaderVersion{1};
 std::map<std::pair<uint32_t,uint32_t>,ms::vkcap::Profiles> pcSkinProfiles;
@@ -2257,10 +2281,11 @@ std::optional<size_t> desiredSkinFrame(const ms::AnimationSpec& spec,const Share
  }
  return {};
 }
+void queueWarmImage(TextureUpload& upload,unsigned id,bool protect=true);
 void selectSkinFrames(TintDevice* device,bool advance=false){
  if(skinAnimations.empty()&&guardedSkins.empty()){
   std::atomic_store(&T().skinFrames,std::shared_ptr<const ms::vkcap::SkinFrameSelection>{});
-  if(device){device->animationClocks.clear();}
+  if(device){device->animationClocks.clear();device->frameDemand.clear();}
   return;
  }
  const auto active=std::atomic_load(&T().activeSkins);
@@ -2280,6 +2305,7 @@ void selectSkinFrames(TintDevice* device,bool advance=false){
    frames->excluded[profile]=!selected;
   }
  }
+ if(device&&advance)device->frameDemand.clear();
  std::set<std::shared_ptr<const ms::AnimationSpec>> running;
  for(const auto& animation:skinAnimations){
   const auto& spec=*animation.spec;
@@ -2287,26 +2313,46 @@ void selectSkinFrames(TintDevice* device,bool advance=false){
   if(device&&active->count(animation.profiles.front().front())){
    running.insert(animation.spec);
    auto& loop=device->animationClocks.try_emplace(animation.spec,spec).first->second;
+   // A one-Present loop can move on before the requested upload completes.
+   // Queue its successor too, without advancing or overriding the INI clock.
+   const auto& base=sharedSkins[animation.profiles.front().front()];
+   size_t wanted=loop.current;
    if(advance){
     const auto& prepared=device->skin.profiles;
     auto ready=[&](size_t next){
      bool ready=true;
      for(auto id:animation.profiles.at(next)){
-      if(id>=prepared.size()||!prepared[id].ready||sharedSkins[id].frameEffectsMissing){ready=false;}
+      if(id>=prepared.size()||id>=sharedSkins.size()||sharedSkins[id].frameEffectsMissing){ready=false;continue;}
+      if(!prepared[id].ready){device->frameDemand.insert(id);ready=false;}
       for(auto image:selectedSkinImages(*device,id)){if(!skinImage(device->upload,image)){ready=false;}}
      }
      return ready;
     };
-    const auto& base=sharedSkins[animation.profiles.front().front()];
     if(base.logic){
      const auto running=device->logic.find(base.logic.get());
      if(running!=device->logic.end()){
       const auto next=desiredSkinFrame(spec,base,running->second.driver);
-      if(next&&*next!=loop.current&&ready(*next)){loop.showFrom(*next);}
+      if(next&&*next<animation.profiles.size()){
+       wanted=*next;
+       if(*next!=loop.current&&ready(*next))loop.showFrom(*next);
+      }
      }
     }else{loop.tick(uint32_t(device->renderFrame),ready);}
    }
    current=loop.current;
+   if(T().hotReload&&animation.profiles.size()>1){
+    const auto hint=spec.sequenced?spec.sequence[loop.step+1<spec.sequence.size()?loop.step+1:spec.loop]:
+        ((base.logic?wanted:current)+1)%animation.profiles.size();
+    if(hint<animation.profiles.size()&&hint!=current)for(unsigned id:animation.profiles[hint]){
+     if(id>=device->skin.profiles.size()||sharedSkins[id].frameEffectsMissing)continue;
+     if(!device->skin.profiles[id].ready){
+      device->skinPreload.insert(id);
+      for(auto image:selectedSkinImages(*device,id)){
+       if(image<device->upload.images.size()&&!device->upload.overBudget.count(image))queueWarmImage(device->upload,image,false);
+      }
+     }
+    }
+   }
   }
   const auto& selected=animation.profiles.at(current);
   for(const auto& parts:animation.profiles){
@@ -2396,8 +2442,8 @@ uint64_t allocationEstimate(const TextureUpload& u,const SkinImage& image){
  }
  return fallbackEstimate(image,u.allocations);
 }
-void queueWarmImage(TextureUpload& upload,unsigned id){
- upload.protectedWarm.insert(id);
+void queueWarmImage(TextureUpload& upload,unsigned id,bool protect){
+ if(protect)upload.protectedWarm.insert(id);
  if(!upload.images[id].view&&!upload.requested.count(id)&&!upload.unavailable.count(id)&&
     (upload.readVersion!=upload.version||std::find(upload.readingIds.begin(),upload.readingIds.end(),id)==upload.readingIds.end())){
   upload.warm.insert(id);
@@ -2467,7 +2513,13 @@ void refreshWarmSelection(TintDevice& dev){
  if(!dev.warmDirty&&skins==dev.warmedSkins&&textures==dev.warmedTextures&&choices==dev.warmedChoices&&fit==dev.warmedFit)return;
  dev.warmDirty=false;
  dev.warmedSkins=skins;dev.warmedTextures=textures;dev.warmedChoices=choices;dev.warmedFit=fit;
- dev.upload.warm.clear();dev.upload.protectedWarm.clear();dev.upload.presentWarm.clear();dev.skinPreload.clear();
+ dev.upload.warm.clear();dev.upload.protectedWarm.clear();dev.upload.presentWarm.clear();
+ // Present may already have requested the next frame. A budget refresh must
+ // not discard it while the last complete frame is still selected.
+ for(auto it=dev.skinPreload.begin();it!=dev.skinPreload.end();){
+  if(*it<sharedSkins.size()&&sharedSkins[*it].animated&&skins->count(*it)){++it;}
+  else it=dev.skinPreload.erase(it);
+ }
  dev.warmIniBuffers.clear();
  for(auto id:*textures){if(id<texturePrograms.size()){queueIniBuffers(texturePrograms[id],dev,dev.warmIniBuffers);}}
  auto geometry=skinBytes(dev)+dev.temporaryImageBytes;
@@ -2496,6 +2548,7 @@ void refreshWarmSelection(TintDevice& dev){
   if(selection&&!selection->allows(profile))continue;
   if(profile>=dev.skin.profiles.size()||profile>=sharedSkins.size())continue;
   const auto& skin=sharedSkins[profile];
+  if(skin.animated&&(selection?selection->resolve(profile)!=profile:!skin.animationInitial))continue;
   if(skin.shaderAssets){queueIniBuffers(*skin.shaderAssets,dev,dev.warmIniBuffers);}
   if(!skin.presentImages.empty()){
    auto& images=present[T().skinMods[profile]];
@@ -2688,11 +2741,11 @@ void releaseCompositionUniform(VkDevice device,CompositionUniform& flag){
  if(flag.mapped){upUnmapMemory.load()(device,flag.gpu.memory);flag.mapped=nullptr;}
  releaseSkinBuffer(device,flag.gpu);
 }
-bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSkinPayload& p,std::array<SkinBuffer,SkinStreamCount>& dst,bool rigid=false){
+bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSkinPayload& p,std::array<SkinBuffer,SkinStreamCount>& dst,bool rigid=false,bool sharedWeights=false){
  auto make=[&](SkinStream binding,const ms::Bytes& bytes,VkBufferUsageFlags flags){return !bytes.empty()&&makeSkinBuffer(d,upload,dst[binding],bytes.size(),flags,bytes.data());};
  bool ready=p.vertices&&make(Rest,p.rest,rigid?VK_BUFFER_USAGE_VERTEX_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)&&
   make(Attributes,p.attributes,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)&&make(Indices,p.indices,VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
- if(ready&&!rigid)ready=make(Weights,p.weights,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)&&
+ if(ready&&!rigid)ready=(sharedWeights||make(Weights,p.weights,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))&&
   makeSkinBuffer(d,upload,dst[Count],sizeof p.vertices,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,&p.vertices);
  if(!ready)for(auto& b:dst)releaseSkinBuffer(d,b);
  return ready;
@@ -2700,7 +2753,11 @@ bool prepareSkinInput(VkDevice d,const TextureUpload& upload,const ms::VulkanSki
 bool prepareSkinBuffers(VkDevice d,TintDevice& dev){
  auto& skin=dev.skin;if(!T().allSkins)return skin.ready=paimonSkin.attributeStride==ms::VulkanSkinPayload::baseAttributeStride&&prepareSkinInput(d,dev.upload,paimonSkin,skin.input);
  skin.profiles.resize(sharedSkins.size());
- for(size_t i=0;i<sharedSkins.size();i++)skin.profiles[i].ready=prepareSkinInput(d,dev.upload,*sharedSkins[i].mesh,skin.profiles[i].input,sharedSkins[i].rigid);
+ for(size_t i=0;i<sharedSkins.size();i++){
+  const auto& part=sharedSkins[i];
+  if(part.weightOwner&&(*part.weightOwner>=i||!skin.profiles[*part.weightOwner].ready))continue;
+  skin.profiles[i].ready=prepareSkinInput(d,dev.upload,*part.mesh,skin.profiles[i].input,part.rigid,part.weightOwner.has_value());
+ }
  return std::any_of(skin.profiles.begin(),skin.profiles.end(),[](const auto& p){return p.ready;});
 }
 ms::Bytes packSkinAttributes(const ms::VulkanSkinPayload& mesh,const SkinAttributeLayout& layout){
@@ -2872,7 +2929,8 @@ bool ensureSkinInputs(VkDevice d,TintDevice& device,unsigned profile,bool requir
  if(!gpu.ready&&T().hotReload){
   const auto& skin=sharedSkins[profile];
   const auto bytes=skin.mesh->rest.size()+skin.mesh->weights.size()+skin.mesh->attributes.size()+skin.mesh->indices.size()+65536;
-  if(geometryRoom(device,bytes,required)){gpu.ready=prepareSkinInput(d,device.upload,*skin.mesh,gpu.input,skin.rigid);}
+  if(skin.weightOwner&&(*skin.weightOwner>=profile||!ensureSkinInputs(d,device,*skin.weightOwner,required)))return false;
+  if(geometryRoom(device,bytes,required)){gpu.ready=prepareSkinInput(d,device.upload,*skin.mesh,gpu.input,skin.rigid,skin.weightOwner.has_value());}
  }
  return gpu.ready;
 }
@@ -3936,7 +3994,7 @@ void synchronizeSkinProfiles(TintDevice& dev){
    it->second.save();it->second.release();it=dev.logic.erase(it);
   }
  }
- skin.layoutSamples.clear();dev.skinVersion=T().skinVersion;
+ dev.skinPreload.clear();dev.frameDemand.clear();skin.layoutSamples.clear();dev.skinVersion=T().skinVersion;
 }
 void synchronizeCatalog(TintDevice& dev){
  if(!T().hotReload||dev.catalogVersion==T().registryVersion)return;
@@ -3997,6 +4055,7 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
    std::map<std::string,std::set<unsigned>> models;
    for(unsigned profile:next->replaceSkins){
     const auto& skin=next->skins[profile];
+    if(skin.animated&&!skin.animationInitial)continue;
     auto values=skin.variants.defaults;
     if(app){
      const auto found=app->values.find(next->skinMods[profile]);
@@ -4039,6 +4098,7 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
  if(!dev.stagedIniBuffers.empty()){prepareIniBuffer(device,dev,dev.stagedIniBuffers);return;}
  for(unsigned profile:next->replaceSkins){
   const auto& skin=next->skins[profile];
+  if(skin.animated&&(!skin.animationInitial||skin.weightOwner))continue;
   if(dev.preparedSkins.count(skin.resourceVersion))continue;
   const auto& mesh=*skin.mesh;
   const auto bytes=mesh.rest.size()+mesh.weights.size()+mesh.attributes.size()+mesh.indices.size()+65536;
@@ -4561,7 +4621,7 @@ void serviceUploads(VkQueue queue){
    const auto staged=std::atomic_load(&stagedCatalog);
    const bool staging=staged!=it->second.preparingCatalog||(staged&&!staged->gpuPrepared.load(std::memory_order_acquire));
    if(!maintenance&&!staging&&it->second.measuredGeometryRevision==geometryRevision&&
-      seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.warmIniBuffers.empty()&&
+      seen.empty()&&textured.empty()&&it->second.skinPreload.empty()&&it->second.frameDemand.empty()&&it->second.warmIniBuffers.empty()&&
       it->second.pendingTexelViews.empty()&&
       it->second.shaders.parameterImageRequests.empty()&&
       it->second.shaders.parameterSnapshotRequests.empty()&&
@@ -4620,16 +4680,25 @@ void serviceUploads(VkQueue queue){
    const auto interested=selectedSkinUploads(seen);
    if(!interested.empty()){
     for(unsigned profile:interested){
-     if(sharedSkins[profile].animated){it->second.skinPreload.insert(profile);}
+     if(sharedSkins[profile].animated){
+      if(profile<dev.skin.profiles.size()&&!dev.skin.profiles[profile].ready)dev.skinPreload.insert(profile);
+     }
      else{ensureSkinInputs(d,it->second,profile);}
     }
     requestSkinImages(it->second,interested);
    }
-   if(!it->second.skinPreload.empty()){
-    const auto next=it->second.skinPreload.begin();
-    ensureSkinInputs(d,it->second,*next,false);
-    it->second.skinPreload.erase(next);
-   }
+   // A requested frame can reclaim cache space. Speculation cannot.
+   auto serviceFrame=[&dev,device=d](Profiles& pending,bool required){
+    while(!pending.empty()){
+     const auto id=*pending.begin();
+     pending.erase(pending.begin());
+     if(id>=dev.skin.profiles.size()||dev.skin.profiles[id].ready||!T().skinActive(id))continue;
+     ensureSkinInputs(device,dev,id,required);
+     break;
+    }
+   };
+   serviceFrame(dev.frameDemand,true);
+   serviceFrame(dev.skinPreload,false);
    const auto mesh=skinBytes(it->second);
    const auto used=mesh+dev.temporaryImageBytes;
    const auto free=dev.budget.remaining(used);
@@ -5007,6 +5076,27 @@ SkinSubmitStamp skinSubmitHostEpoch(uint32_t n,const VkSubmitInfo2* p){
 void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial);
 std::atomic<uint64_t> publicSubmitSerial{0};
 void submitVertexChecks(VkQueue queue,VkCommandBuffer command,const std::vector<ms::vkcap::VertexObservation>& observations);
+// A successful gate can also mean "skip". Report actual packed index ranges
+// once per slot so a skipped or caller-only command isn't mistaken for a mesh.
+void reportSkinRange(TintDevice& dev,unsigned profile,unsigned slot,uint32_t first,uint32_t count,
+                     const SkinUse& use,bool submitted,unsigned stride){
+ if(slot>=64||profile>=dev.skin.profiles.size()||profile>=T().skinMods.size()||!use.mesh)return;
+ auto& rangesByStride=dev.skin.profiles[profile].reportedRanges;
+ if(stride>=rangesByStride.size())return;
+ auto& mask=rangesByStride[stride];
+ const auto bit=uint64_t(1)<<slot;
+ if(mask&bit)return;
+ mask|=bit;
+ std::string ranges;
+ for(auto entry:use.ranges){
+  if(!ranges.empty())ranges+=",";
+  ranges+=std::to_string(entry.first)+"+"+std::to_string(entry.second-entry.first);
+ }
+ T().noteTextureEvent("vulkan-skin-range",T().skinMods[profile]+(submitted?" 跨 CB 已提交":" 同 CB 已规划")+
+                      " slot="+std::to_string(slot)+" native="+std::to_string(first)+"+"+std::to_string(count)+
+                      " packed="+(ranges.empty()?"none":ranges)+" vertices="+std::to_string(use.mesh->vertices)+
+                      " src_stride="+std::to_string(use.mesh->attributeStride)+" vb1_stride="+std::to_string(stride));
+}
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinSubmitStamp stamp){
  if(T().gpuBuffersEnabled()){
   std::vector<ms::vkcap::VertexObservation> observations;
@@ -5052,6 +5142,7 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
      std::shared_lock<std::shared_mutex> lock(T().registryMutex,std::try_to_lock);
      if(lock.owns_lock()&&recording->catalog==T().skinVersion&&gate.profile<T().profileDraws.size()){
       T().profileDraws[gate.profile].fetch_add(1,std::memory_order_relaxed);
+      reportSkinRange(dev,gate.profile,gate.slot,gate.originalFirst,gate.originalCount,gate.use,true,gate.attributeStride);
       T().noteSkinTime(gate.profile,ms::vkcap::SkinPhase::Pose);
       T().noteSkinTime(gate.profile,ms::vkcap::SkinPhase::FirstDraw);
      }
@@ -5857,7 +5948,9 @@ SkinDrawLayout skinDrawLayout(const VkGraphicsPipelineCreateInfo& p,const std::a
    if(a.offset==0&&a.format==VK_FORMAT_R8G8B8A8_UNORM)width=4;
    // Several input locations can alias the last UV pair. Preserve the pipeline's byte offsets.
    else if(a.format==VK_FORMAT_R32G32_SFLOAT&&a.offset>=4&&a.offset<=layout.attributes.bytes.size()-8&&(a.offset-4)%8==0){source=a.offset;width=8;}
-   else if(a.format==VK_FORMAT_R32G32_SFLOAT&&!a.offset&&semantics&&a.location<semantics->size()){
+   // A compact UV-only stream has no leading color. Only use it when
+   // the shader identifies which source UV each input consumes.
+   else if(a.format==VK_FORMAT_R32G32_SFLOAT&&a.offset%8==0&&a.offset<=b.stride&&semantics&&a.location<semantics->size()){
     const auto kind=(*semantics)[a.location];
     if(kind>=5&&kind<=8){source=4+8u*(kind-5);width=8;}
    }
@@ -6672,13 +6765,14 @@ bool skinLayouts(VkDevice d,SkinDevice& s,bool legacy=true){
  return true;
 }
 VkDescriptorSet writeSkinSet(VkDevice device,SkinDevice& s,const std::array<SkinBuffer,SkinStreamCount>& input,
-                             const VkDescriptorBufferInfo& palette,const SkinBuffer& output,SkinVertices vertices={}){
+                             const VkDescriptorBufferInfo& palette,const SkinBuffer& output,SkinVertices vertices={},const SkinBuffer* sharedWeights=nullptr){
  if(s.allocated>=maxSkinSets)return {};
  const auto stream=[&](const SkinBuffer& buffer,VkDeviceSize stride){
   return VkDescriptorBufferInfo{buffer.buffer,vertices.first*stride,vertices.count()?vertices.count()*stride:buffer.size};
  };
- const auto rest=stream(input[Rest],40),weights=stream(input[Weights],32),skinned=stream(output,40);
- if(rest.offset+rest.range>input[Rest].size||weights.offset+weights.range>input[Weights].size||
+ const auto& blend=sharedWeights?*sharedWeights:input[Weights];
+ const auto rest=stream(input[Rest],40),weights=stream(blend,32),skinned=stream(output,40);
+ if(rest.offset+rest.range>input[Rest].size||weights.offset+weights.range>blend.size||
     skinned.offset+skinned.range>output.size)return {};
  const VkDescriptorSetAllocateInfo p{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,s.pool,1,&s.storage};VkDescriptorSet set{};
  if(tintAllocateDescriptorSets.load()(device,&p,&set)!=VK_SUCCESS)return {};
@@ -8490,11 +8584,12 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
         uintptr_t command,unsigned profile,const SkinSource& source){
  auto& s=d.skin;const auto& skin=sharedSkins[profile];auto& p=s.profiles[profile];const auto& mesh=*skin.mesh;
  const auto output=std::make_pair(v[3].buffer,skinKey(profile));
+ const auto& weights=sharedSkins[skin.weightOwner.value_or(profile)].mesh->weights;
  // Reuse only an identical native output. The original dispatch and all of its consumers see their own buffers.
- if(T().hotReload&&mesh.vertices==source.vertices&&mesh.rest.size()==v[0].range&&mesh.weights.size()==v[1].range&&
+ if(T().hotReload&&mesh.vertices==source.vertices&&mesh.rest.size()==v[0].range&&weights.size()==v[1].range&&
     T().equalMappedBuffer(command,gpuHandle(count.buffer),&mesh.vertices,sizeof(mesh.vertices),count.offset)&&
     T().equalMappedBuffer(command,gpuHandle(v[0].buffer),mesh.rest.data(),mesh.rest.size(),v[0].offset)&&
-    T().equalMappedBuffer(command,gpuHandle(v[1].buffer),mesh.weights.data(),mesh.weights.size(),v[1].offset)){
+    T().equalMappedBuffer(command,gpuHandle(v[1].buffer),weights.data(),weights.size(),v[1].offset)){
   s.sharedOutput.try_emplace(output);
   return PreparedSkinJob{profile,output,{},{},true,{0,mesh.vertices}};
  }
@@ -8515,7 +8610,8 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
  const auto bind=[&](SkinVertices vertices)->VkDescriptorSet{
   const auto key=remapKey(vertices);
   if(const auto at=s.sharedRemaps.find(key);at!=s.sharedRemaps.end())return at->second;
-  const auto set=writeSkinSet(device,s,p.input,v[2],buffer->buffer,vertices);
+  const auto set=writeSkinSet(device,s,p.input,v[2],buffer->buffer,vertices,
+                              skin.weightOwner?&s.profiles[*skin.weightOwner].input[Weights]:nullptr);
   if(set){s.sharedRemaps.emplace(key,set);}
   return set;
  };
@@ -8547,6 +8643,7 @@ void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const Pre
   state.pinCatalog(d.skinVersion);
   if(!job.reuseNative){
    state.pin(job.count);
+   if(auto owner=sharedSkins[job.profile].weightOwner)state.pinBuffer(d.skin.profiles[*owner].input[Weights].buffer);
    for(const auto& buffer:d.skin.profiles[job.profile].input){if(buffer.buffer){state.pinBuffer(buffer.buffer);}}
   }
  }
@@ -13692,6 +13789,7 @@ struct TintDraw {
  };
  VkPipelineLayout layout{};VkDescriptorSet original{},replacement{};
  VkPipeline originalPipeline{};
+ uint8_t attributeStride=0;
  unsigned bindings=0;std::array<VkBuffer,maxSkinVertexBindings> oldVertex{},newVertex{};
  std::array<VkDeviceSize,maxSkinVertexBindings> oldOffsets{};
  VkBuffer oldIndex{},newIndex{};VkDeviceSize oldIndexOffset=0;VkIndexType oldIndexType=VK_INDEX_TYPE_UINT16,newIndexType=VK_INDEX_TYPE_UINT16;
@@ -13953,7 +14051,7 @@ bool prepareBranchEffects(VkDevice logical,TintDevice& dev,TintCmd& cmd,TintDraw
  return ready;
 }
 bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& plan,
-                     const migoto::DrawArguments& caller,unsigned profile){
+                     const migoto::DrawArguments& caller,unsigned profile,unsigned slot=~0u){
  if(!state.skinGates){
   auto available=std::find_if(dev.skinGatePages.begin(),dev.skinGatePages.end(),[](const auto& page){return page.use_count()==1;});
   if(available==dev.skinGatePages.end()){
@@ -14004,6 +14102,7 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
   args.push_back({kernel->groups,1,1,0,0});
  }
  SkinGate gate{std::move(plan.deferredSkin),{},profile,recording.entries};
+ gate.attributeStride=plan.attributeStride;gate.slot=slot;gate.originalFirst=caller.first;gate.originalCount=caller.count;
  gate.layers=plan.layerVotes;
  gate.use=packedSkinUse(plan);
  // A skip has no replacement bindings to restore. The caller still owns vb0.
@@ -14275,7 +14374,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
   SkinOutput* drawnPose=nullptr;
   auto publish=[&]{plan.attachments.pin(state);result=std::move(plan);};
   auto finish=[&]{
-   if(!plan.deferredSkin.empty()&&(!callerGeometry||!prepareSkinGate(i->second.first,d,state,plan,*callerGeometry,shared.profile))){
+   if(!plan.deferredSkin.empty()&&(!callerGeometry||!prepareSkinGate(i->second.first,d,state,plan,*callerGeometry,shared.profile,shared.slot))){
     if(const auto effects=skinGateEffects(plan)){T().noteSkinBranch(effects);}
     else{T().noteSkinOrder(ms::vkcap::SkinOrder::Recording);}
     return false;
@@ -14297,6 +14396,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(drawnPose&&plan.bindings&&!plan.gateBuffer){
     if(drawnPose->drawn){T().sharedPoseDraws.fetch_add(1,std::memory_order_relaxed);}
     drawnPose->drawn=true;
+    if(shared.slot<64&&!(d.skin.profiles[shared.profile].reportedRanges[plan.attributeStride]&(uint64_t(1)<<shared.slot))){
+     plan.packedMesh=sharedSkins[shared.profile].mesh;
+     reportSkinRange(d,shared.profile,shared.slot,shared.first,shared.count,packedSkinUse(plan),false,plan.attributeStride);
+     plan.packedMesh.reset();
+    }
     if(T().inspectShaders){
      plan.skinUse={drawnPose->revision,skinKey(shared.profile)};
      plan.packedMesh=sharedSkins[shared.profile].mesh;
@@ -14324,21 +14428,21 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    };
    const auto* frameSource=skinSource(state.vertex[0]);
    const auto choice=std::atomic_load(&T().skinChoices);
-   auto pose=[&](VkBuffer buffer,unsigned profile,uint64_t revision)->VkBuffer{
+   auto pose=[&](VkBuffer buffer,unsigned profile,uint64_t revision,unsigned demand)->VkBuffer{
     const auto key=std::make_pair(buffer,skinKey(profile));
     const auto recorded=state.sharedProduced.find(key);
-    if(recorded!=state.sharedProduced.end()&&recorded->second.revision==revision&&recorded->second.coverage.covers(skinVertexDemand(s.profiles[profile],sharedSkins[profile],profile,choice,shared.slot)))return recorded->second.vertex;
+    if(recorded!=state.sharedProduced.end()&&recorded->second.revision==revision&&recorded->second.coverage.covers(skinVertexDemand(s.profiles[demand],sharedSkins[demand],demand,choice,shared.slot)))return recorded->second.vertex;
     const auto output=s.sharedOutput.find(key);
     return !T().hotReload&&output!=s.sharedOutput.end()&&output->second.queued&&output->second.revision==revision?
            (output->second.nativeOutput?buffer:output->second.buffer.buffer):VkBuffer{};
    };
    if(frameSource&&frameSource->preparedCatalog==d.skinVersion&&!frameSource->preparedProfiles.empty()&&
-      !pose(state.vertex[0],shared.profile,frameSource->revision)){
+      !pose(state.vertex[0],shared.profile,frameSource->revision,shared.profile)){
     const auto frames=T().recordingSkinFrames(gpuHandle(c));
     if(frames)for(auto prepared:frameSource->preparedProfiles){
      if(prepared>=sharedSkins.size()||prepared>=s.profiles.size()||!T().skinActive(prepared)||
         frames->resolve(prepared)!=frames->resolve(shared.profile)||
-        !pose(state.vertex[0],prepared,frameSource->revision))continue;
+        !pose(state.vertex[0],prepared,frameSource->revision,prepared))continue;
      shared.profile=prepared;break;
     }
    }
@@ -14390,10 +14494,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     const bool canDefer=allowDeferred&&T().hotReload&&d.singleSkinQueue&&d.trackedBufferWriters&&callerGeometry&&gpuCmdDrawIndexedIndirect.load()&&
      state.level==VK_COMMAND_BUFFER_LEVEL_PRIMARY&&state.beginFlags==VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT&&
      !state.conditionalRendering&&!state.queryStateUnknown&&!state.openQueries&&!d.transformFeedback&&!overlay;
-    const auto choosePose=[&](VkBuffer native,const SkinSource& origin)->VkBuffer{
-     const auto key=SkinOutputKey{native,skinKey(shared.profile)};
+    const auto choosePose=[&](VkBuffer native,const SkinSource& origin,unsigned producer)->VkBuffer{
+     const auto key=SkinOutputKey{native,skinKey(producer)};
      if(validPose(native,origin)){
-      if(auto bound=pose(native,shared.profile,origin.revision)){
+      if(auto bound=pose(native,producer,origin.revision,shared.profile)){
        if(auto output=s.sharedOutput.find(key);output!=s.sharedOutput.end()){
         output->second.used=u.clock;
         if(native==state.vertex[0]){drawnPose=&output->second;}
@@ -14408,7 +14512,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      if(T().skinRecordedWrite(gpuHandle(c),range))return {};
      auto existing=s.sharedOutput.find(key);
      const bool nativeReuse=existing!=s.sharedOutput.end()&&existing->second.nativeOutput;
-     const auto own=nativeReuse?nullptr:ensureSharedSkinOutput(i->second.first,d,key,profile.mesh->rest.size(),shared.profile);
+     const auto own=nativeReuse?nullptr:ensureSharedSkinOutput(i->second.first,d,key,profile.mesh->rest.size(),producer);
      const auto vertex=nativeReuse?native:own?own->buffer.buffer:VkBuffer{};
      if(!vertex)return {};
      if(own){own->used=u.clock;}
@@ -14416,7 +14520,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
                                  origin.vertices,origin.bones,skinVertexDemand(buffers,profile,shared.profile,choice,shared.slot)});
      return vertex;
     };
-    plan.newVertex[0]=choosePose(state.vertex[0],*source);
+    plan.newVertex[0]=choosePose(state.vertex[0],*source,shared.profile);
     poseReady=bool(plan.newVertex[0]);
     plan.newVertex[2]=plan.newVertex[0];
     if(poseReady&&(plan.bindings&4)&&state.vertex[2]!=state.vertex[0]){
@@ -14427,7 +14531,13 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        previous->second.used=u.clock;plan.newVertex[2]=previous->second.nativeOutput?state.vertex[2]:previous->second.buffer.buffer;
       }
      }else{
-      plan.newVertex[2]=!state.vertexOffset[2]&&prior&&skinOriginLive(state.vertex[2],*prior)?choosePose(state.vertex[2],*prior):VkBuffer{};
+      unsigned producer=shared.profile;
+      if(prior&&profile.animated){
+       if(auto frames=T().recordingSkinFrames(gpuHandle(c))){
+        producer=previousAnimationProfile(shared.profile,*prior,d.skinVersion,*frames);
+       }
+      }
+      plan.newVertex[2]=!state.vertexOffset[2]&&prior&&skinOriginLive(state.vertex[2],*prior)?choosePose(state.vertex[2],*prior,producer):VkBuffer{};
       poseReady=bool(plan.newVertex[2]);
      }
     }
@@ -14607,8 +14717,16 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    if(needsPacked&&(plan.bindings&2)){
     const auto& attributes=layout->second.attributes;
+    plan.attributeStride=uint8_t(attributes.stride);
     if(!attributes.packed(profile.mesh->attributeStride)&&!buffers.attributeBuffers.count(attributes)){
-     if(!attributes.fits(*profile.mesh)){miss(SkinMiss::Graphics);return;}
+     if(!attributes.fits(*profile.mesh)){
+      if(T().skinActive(shared.profile)&&s.layoutSamples.size()<256&&s.layoutSamples[state.pipeline].insert(shared.profile).second){
+       const auto details="MOD 属性步长 "+std::to_string(profile.mesh->attributeStride)+"，管线步长 "+std::to_string(attributes.stride)+
+          "，需要源属性字节 "+std::to_string(*std::max_element(attributes.bytes.begin(),attributes.bytes.end()));
+       T().noteSkinLayout(shared.profile,reinterpret_cast<uintptr_t>(state.pipeline),details.c_str());
+      }
+      miss(SkinMiss::Graphics);return;
+     }
      if(!geometryRoom(d,uint64_t(profile.mesh->vertices)*attributes.stride+65536)){miss(SkinMiss::Resources);return;}
     }
     plan.newVertex[1]=skinAttributes(i->second.first,u,buffers,*profile.mesh,attributes);
@@ -17332,14 +17450,21 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
  catalog.images.insert(catalog.images.end(),pendingImages.begin(),pendingImages.end());
  return true;
 }
+size_t shareAnimationWeights(SharedSkin& frame,const SharedSkin& base,unsigned owner){
+ if(frame.rigid||base.rigid||frame.mesh==base.mesh||base.weightOwner||!base.mesh->vertices||
+    frame.mesh->vertices!=base.mesh->vertices||base.mesh->weights.size()!=size_t(base.mesh->vertices)*32||
+    frame.mesh->weights!=base.mesh->weights)return 0;
+ frame.weightOwner=owner;
+ ms::Bytes{}.swap(frame.mesh->weights);
+ return base.mesh->weights.size();
+}
 Catalog prepareAnimation(const std::string& shared,const ModelSummary& summary,const ModelFile& model,const std::string& dir,
                          const std::string& name,const std::string& persistFile,size_t& budget){
  Catalog prepared;
  auto spec=std::make_shared<AnimationSpec>(model.animation);
  require(spec->present()&&!model.logic.driven,"当前动画需要额外的实时几何命令");
- constexpr size_t maxAnimationGeometry=64u<<20;
- const auto reserved=std::min(budget,maxAnimationGeometry);
- auto remaining=reserved;
+ // Parse transactionally against the catalog's host memory guard. GPU residency is per frame.
+ auto remaining=budget;
  auto manifest=JsonParser(manifestText(dir)).parse();
  require(jstr(manifest,"generation",64)==summary.generation,"读取动画时转换包已更新");
  std::map<std::pair<uint64_t,bool>,unsigned> images;
@@ -17366,10 +17491,14 @@ Catalog prepareAnimation(const std::string& shared,const ModelSummary& summary,c
   std::vector<unsigned> parts;
   for(unsigned i=unsigned(start);i<prepared.skins.size();i++){
    auto& skin=prepared.skins[i];skin.animated=true;
+   skin.animationInitial=frame==(spec->sequenced?spec->sequence.front():spec->index(spec->initial));
    skin.logic=logic;
    if(logic){skin.persistFile=persistFile;}
    if(frame){
-    const auto& first=prepared.skins[animation.profiles.front()[i-start]];
+    require(i-start<animation.profiles.front().size(),"动画帧的部件数不同");
+    const auto owner=animation.profiles.front()[i-start];
+    const auto& first=prepared.skins[owner];
+    if(spec->stableWeights)remaining+=shareAnimationWeights(skin,first,owner);
     require(!skin.mesh->pcMatrixView||(skin.pcSkinInputs&&skin.pcSkinInputs==first.pcSkinInputs),
             "动画帧的 PC 蒙皮输入身份不同，无法确认越界读取语义");
     skin.pcSkinInputs=first.pcSkinInputs;skin.gpuSkinInputs=first.gpuSkinInputs;skin.requireInputEvidence=first.requireInputEvidence;
@@ -17388,7 +17517,7 @@ Catalog prepareAnimation(const std::string& shared,const ModelSummary& summary,c
  }
  auto& gpu=prepared.resourceRules;
  gpu.erase(std::remove_if(gpu.begin(),gpu.end(),[&](const auto& rule){return rule.draw.profile>=partCount;}),gpu.end());
- budget-=reserved-remaining;
+ budget=remaining;
  prepared.animations.push_back(std::move(animation));
  return prepared;
 }
@@ -17821,6 +17950,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
   dst.animations.push_back(std::move(animation));
  }
  for(auto skin:pkg.skins){
+  if(skin.weightOwner)*skin.weightOwner+=skinBase;
   for(auto& image:skin.images){rebaseImage(image);}
   for(auto& image:skin.effectImages){rebaseImage(image.second);}
   for(auto& image:skin.shaderImages){rebaseImage(image.second);}
