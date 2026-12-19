@@ -737,6 +737,7 @@ struct TintCmd {
  std::array<VkDescriptorSet,8> computeRestoreSets{};
  std::array<std::vector<uint32_t>,8> computeRestoreOffsets{};
  bool computeRestoreUnknown=false;
+ bool upperComputeSets=false;
  std::array<VkBuffer,maxSkinVertexBindings> vertex{};std::array<VkDeviceSize,maxSkinVertexBindings> vertexOffset{};
  VkBuffer index{};VkDeviceSize indexOffset=0;VkIndexType indexType=VK_INDEX_TYPE_MAX_ENUM;
  VkDeviceSize indexSize=VK_WHOLE_SIZE;BindIndexRange indexRange=nullptr;
@@ -1840,6 +1841,12 @@ struct SkinAllocations {
 };
 struct SkinDevice : SkinAllocations {
  VkDeviceSize storageAlignment=0;
+ // One verified compute program per device. Keep it alive through all in-flight
+ // recordings, independently of model hot reload and descriptor pool trimming.
+ customShader::StagePtr pairedSource;
+ std::future<customShader::Variant> pairedBuild;
+ customShader::Variant paired;
+ std::set<VkPipeline> pairedCallers;
  std::set<VkShaderModule> kernels;
  std::map<VkShaderModule,uint32_t> vertexCodes;
  std::map<VkShaderModule,std::array<uint8_t,32>> vertexSemantics;
@@ -6148,6 +6155,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
   }
   dev.skin.drawLayouts.erase(pipeline);dev.skin.rejectedLayouts.erase(pipeline);dev.skin.layoutSamples.erase(pipeline);
+  dev.skin.pairedCallers.erase(pipeline);
   dev.skin.compute.erase(pipeline);dev.skin.descriptorCompute.erase(pipeline);});tintDestroyPipeline.load()(d,pipeline,a);
 }
 bool descriptorOnlyCompute(const std::vector<uint32_t>& code){
@@ -6160,15 +6168,80 @@ bool descriptorOnlyCompute(const std::vector<uint32_t>& code){
  }
  return false;
 }
+bool createSkinLayout(VkDevice d,PFN_vkCreateDescriptorSetLayout create,VkDescriptorSetLayout& slot,bool storage){
+ if(slot)return true;
+ std::array<VkDescriptorSetLayoutBinding,4> bindings{};
+ const unsigned n=storage?4u:1u;
+ const auto type=storage?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+ for(unsigned i=0;i<n;++i)bindings[i]={i,type,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+ const VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,n,bindings.data()};
+ VkDescriptorSetLayout layout{};
+ if(!create||create(d,&info,nullptr,&layout)!=VK_SUCCESS)return false;
+ slot=layout;return true;
+}
+customShader::Variant buildPairedSkin(VkDevice device,VkPhysicalDevice physical,const customShader::BuildApi& api,
+                                      const customShader::StagePtr& stage){
+ customShader::Variant result;
+ VkShaderModule module{};
+ VkDescriptorSetLayout storage{},uniform{};
+ try{
+  auto require=[](bool ok,const char* message){if(!ok)throw std::runtime_error(message);};
+  require(stage&&physical&&api.properties&&api.createModule&&api.destroyModule&&api.createLayout&&api.destroyLayout&&
+          api.destroySetLayout&&api.createCompute&&api.destroyPipeline,"缺少计算管线接口");
+  VkPhysicalDeviceProperties props{};api.properties(physical,&props);
+  const auto& limits=props.limits;
+  require(limits.maxBoundDescriptorSets>=4&&limits.maxPerStageDescriptorStorageBuffers>=8&&
+          limits.maxDescriptorSetStorageBuffers>=8&&limits.maxDescriptorSetUniformBuffers>=2&&
+          limits.maxPerStageDescriptorUniformBuffers>=2&&limits.maxPerStageResources>=10,"计算描述符数量不足");
+  const auto code=customShader::regex::pairedSkin(stage->code);
+  require(createSkinLayout(device,api.createSetLayout,storage,true)&&createSkinLayout(device,api.createSetLayout,uniform,false),
+          "无法创建蒙皮描述符布局");
+  const VkDescriptorSetLayout layouts[]={storage,uniform,storage,uniform};
+  const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,4,layouts,0,nullptr};
+  VkPipelineLayout built{};
+  require(api.createLayout(device,&layout,nullptr,&built)==VK_SUCCESS,"无法创建双输出布局");
+  result.layout=built;
+  const VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,nullptr,0,code.size()*4,code.data()};
+  VkShaderModule temporary{};
+  require(api.createModule(device,&info,nullptr,&temporary)==VK_SUCCESS,"无法创建双输出蒙皮模块");
+  module=temporary;
+  const VkPipelineShaderStageCreateInfo shader{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,
+                                               VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};
+  const VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,nullptr,0,shader,result.layout,{},-1};
+  require(api.createCompute(device,{},1,&pipeline,nullptr,&result.handle)==VK_SUCCESS,"无法创建双输出蒙皮管线");
+ }catch(const std::exception& e){
+  customShader::release(device,api,result);
+  result={};result.reason=e.what();
+ }
+ if(module)api.destroyModule(device,module,nullptr);
+ if(storage)api.destroySetLayout(device,storage,nullptr);
+ if(uniform)api.destroySetLayout(device,uniform,nullptr);
+ return result;
+}
+void stagePairedSkin(VkDevice device,TintDevice& dev,VkPipeline pipeline,const customShader::StagePtr& stage){
+ auto& skin=dev.skin;
+ if(dev.shaders.descriptorGuard||!stage||!dev.shaders.physical)return;
+ if(!skin.pairedSource){
+  try{
+   skin.pairedBuild=std::async(std::launch::async,buildPairedSkin,device,dev.shaders.physical,shaderBuildApi(),stage);
+   skin.pairedSource=stage;
+  }catch(const std::exception&){return;}
+ }
+ if(stage==skin.pairedSource||stage->code==skin.pairedSource->code)skin.pairedCallers.insert(pipeline);
+}
 ::VkResult skinOnCreateComputePipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkComputePipelineCreateInfo* p,const VkAllocationCallbacks* a,VkPipeline* out){
  auto r=upCreateComputePipelines.load()(d,c,n,p,a,out);
  if(T().gpuEnabled()&&p&&out)for(uint32_t i=0;i<n;i++)if(out[i])
   T().pipelineCreated(gpuHandle(out[i]),gpuHandle(p[i].layout),{{p[i].stage.stage,gpuHandle(p[i].stage.module)}});
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& skin=dev.skin;for(uint32_t i=0;i<n;i++)if(out[i]){
+  skin.pairedCallers.erase(out[i]);
   skin.compute.erase(out[i]);skin.descriptorCompute.erase(out[i]);const auto& stage=p[i].stage;
   if(T().inspectShaders){dev.shaders.evidenceStages.erase(out[i]);captureEvidenceStage(dev.shaders,out[i],stage);}
   if(!p[i].pNext&&!stage.pNext&&!stage.pSpecializationInfo&&stage.pName&&std::strcmp(stage.pName,"main")==0&&skin.layouts.count(p[i].layout)&&skin.kernels.count(stage.module))skin.compute[out[i]]=p[i].layout;
   const auto module=dev.shaders.modules.find(stage.module);
+  if(skin.compute.count(out[i])&&!stage.flags&&!p[i].flags&&module!=dev.shaders.modules.end()){
+   stagePairedSkin(d,dev,out[i],module->second);
+  }
   if(!p[i].pNext&&!stage.pNext&&module!=dev.shaders.modules.end()&&dev.shaders.layouts.count(p[i].layout)&&
      descriptorOnlyCompute(module->second->code)){skin.descriptorCompute[out[i]]=p[i].layout;}
  }});
@@ -6477,6 +6550,8 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
   for(auto sampler:dev.ownedSamplers){tintDestroySampler.load()(d,sampler,nullptr);}
   for(const auto& v:dev.ownedViews)tintDestroyImageView.load()(d,v.second,nullptr);
   for(const auto& l:dev.ownedLayouts)tintDestroyDescriptorSetLayout.load()(d,l.second,nullptr);
+  if(dev.skin.pairedBuild.valid()){customShader::release(d,shaderBuildApi(),dev.skin.pairedBuild.get());}
+  customShader::release(d,shaderBuildApi(),dev.skin.paired);
   releaseSkin(d,dev.skin);
   for(auto& entry:dev.preparedSkins)for(auto& buffer:entry.second.input){releaseSkinBuffer(d,buffer);}
   for(auto& entry:dev.iniBuffers){releaseSkinBuffer(d,entry.second);}
@@ -6692,6 +6767,7 @@ void recordDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipelineLay
    }
   }
   else{
+   if(first>=2||n>2-first)cmd.upperComputeSets=true;
    if(customShaders){rememberComputeBindings(cmd,s.devices.at(i->second.first).shaders,layout,first,n,p,offsets,values);}
    if(!T().skinnedModel)return;
    if(!offsets&&p&&first<2&&n<=2-first){
@@ -6807,12 +6883,8 @@ void skinForgetBuffer(VkDevice d,VkBuffer buffer){tintObserve([&](auto& s){auto 
   for(auto a=cmd.sharedProduced.begin();a!=cmd.sharedProduced.end();)if(a->first.first==buffer)a=cmd.sharedProduced.erase(a);else ++a;}
  });}
 bool skinLayouts(VkDevice d,SkinDevice& s,bool legacy=true){
- auto create=[&](VkDescriptorSetLayout& slot,uint32_t n,VkDescriptorType type){if(slot)return true;std::array<VkDescriptorSetLayoutBinding,4> bindings{};
-  for(uint32_t i=0;i<n;i++)bindings[i]={i,type,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-  const VkDescriptorSetLayoutCreateInfo p{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,n,bindings.data()};
-  if(tintCreateDescriptorSetLayout.load()(d,&p,nullptr,&slot)==VK_SUCCESS)return true;
-  slot={};return false;};
- if(!create(s.storage,4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)||!create(s.uniform,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER))return false;
+ const auto create=tintCreateDescriptorSetLayout.load();
+ if(!createSkinLayout(d,create,s.storage,true)||!createSkinLayout(d,create,s.uniform,false))return false;
  if(!s.pool){const uint32_t uniforms=legacy?1u:std::max(256u,uint32_t(s.profiles.size()))+maxSkinCountVariants;const VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,uint32_t(4*maxSkinSets)},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,uniforms}};
   const VkDescriptorPoolCreateInfo p{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,uint32_t(maxSkinSets+uniforms),2,sizes};
   if(tintCreateDescriptorPool.load()(d,&p,nullptr,&s.pool)!=VK_SUCCESS){s.pool={};return false;}}
@@ -6846,14 +6918,29 @@ VkDescriptorSet skinSetFor(VkDevice device,SkinDevice& s,VkBuffer original,const
  auto set=writeSkinSet(device,s,s.input,palette,output);if(set)s.remaps.emplace(key,set);return set;
 }
 struct SkinTail {VkDescriptorSet set{},count{};uint32_t vertices=0;};
-void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescriptorSet uniform,const SkinBuffer& out,uint32_t vertices,SkinTail tail={}){
+struct PairedDispatch {
+ const customShader::Variant* pipeline=nullptr;
+ uint32_t nativeGroups=0;
+};
+void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescriptorSet uniform,const SkinBuffer& out,uint32_t vertices,SkinTail tail={},PairedDispatch paired={}){
  if(T().hotReload){cstate.pinBuffer(out.buffer);cstate.pin(set);}
  auto barrier=upCmdPipelineBarrier.load();VkBufferMemoryBarrier memory{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
   VK_ACCESS_SHADER_WRITE_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,out.buffer,0,out.size};
  barrier(cmd,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,1,&memory,0,nullptr);
- auto bind=tintCmdBindDescriptorSets.load();const VkDescriptorSet own[]={set,uniform};
- bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,own,0,nullptr);
- upCmdDispatch.load()(cmd,(vertices+63)/64,1,1);
+ auto bind=tintCmdBindDescriptorSets.load();
+ const uint32_t groups=(vertices+63)/64;
+ if(paired.pipeline){
+  const auto pipeline=tintCmdBindPipeline.load();
+  const VkDescriptorSet both[]={cstate.computeSets[0],cstate.computeSets[1],set,uniform};
+  pipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,paired.pipeline->handle);
+  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,paired.pipeline->layout,0,4,both,0,nullptr);
+  upCmdDispatch.load()(cmd,std::max(groups,paired.nativeGroups),1,1);
+  pipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.compute);
+ }else{
+  const VkDescriptorSet own[]={set,uniform};
+  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,own,0,nullptr);
+  upCmdDispatch.load()(cmd,groups,1,1);
+ }
  if(tail.vertices){
   cstate.pin(tail.set);cstate.pin(tail.count);
   const VkDescriptorSet second[]={tail.set,tail.count};
@@ -6863,7 +6950,8 @@ void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescrip
  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,cstate.computeSets.data(),0,nullptr);
  memory.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;memory.dstAccessMask=VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
  barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&memory,0,nullptr);
- T().skinDispatches.fetch_add(tail.vertices?2:1,std::memory_order_relaxed);
+ if(paired.pipeline)T().skinPairedDispatches.fetch_add(1,std::memory_order_relaxed);
+ else T().skinDispatches.fetch_add(tail.vertices?2:1,std::memory_order_relaxed);
  T().skinModVertices.fetch_add(vertices+tail.vertices,std::memory_order_relaxed);
 }
 bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
@@ -8702,7 +8790,7 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
  if(const auto set=bind({})){return PreparedSkinJob{profile,output,set,p.count,false,{0,mesh.vertices}};}
  T().noteSkinMiss(ms::vkcap::SkinMiss::SkinSet);return {};
 }
-void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const PreparedSkinJob& job,const SkinSource& source){
+void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const PreparedSkinJob& job,const SkinSource& source,PairedDispatch paired={}){
  auto& output=d.skin.sharedOutput.at(job.output);
  if(T().hotReload){
   state.pinCatalog(d.skinVersion);
@@ -8733,7 +8821,7 @@ void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const Pre
   T().skinTrimmedDispatches.fetch_add(1,std::memory_order_relaxed);
   T().skinSavedVertices.fetch_add(packed-processed,std::memory_order_relaxed);
  }
- issueSkin(cmd,state,job.set,job.count,output.buffer,processed-job.tail.vertices,job.tail);
+ issueSkin(cmd,state,job.set,job.count,output.buffer,processed-job.tail.vertices,job.tail,paired);
 }
 Profiles identifySkinInputs(uintptr_t command,const SkinSource& source,const Profiles& active,
                             const std::shared_ptr<const ms::vkcap::SkinFrameSelection>& frames){
@@ -8791,10 +8879,31 @@ void observeNativeSkin(uintptr_t command,const std::array<VkDescriptorBufferInfo
  }
  T().updated(command,gpuHandle(out.buffer),out.offset,out.range,nullptr);
 }
+// Both views are live after the same dispatch. The original output is written
+// using the same compute stage, range and palette as the caller, even when a
+// later submission, a previous-pose consumer or a failed draw gate needs it.
+PairedDispatch selectPairedSkin(TintDevice& device,const TintCmd& command,const PreparedSkinJob& job,uint32_t groups){
+ auto& skin=device.skin;
+ const auto reject=[](std::atomic<uint64_t>& reason){reason.fetch_add(1,std::memory_order_relaxed);return PairedDispatch{};};
+ if(job.tail.vertices)return reject(T().skinPairSplit);
+ if(!T().hotReload||job.reuseNative||!job.set||!job.count||
+    command.upperComputeSets||command.computeRestoreUnknown||command.conditionalRendering||
+    command.queryStateUnknown||command.openQueries||!command.computeSets[0]||!command.computeSets[1]||
+    !tintCmdBindPipeline.load()||
+    std::max(groups,(job.coverage.processed()+63)/64)>device.shaders.computeGroupLimit[0])return reject(T().skinPairState);
+ if(!skin.pairedCallers.count(command.compute))return reject(T().skinPairPipeline);
+ if(skin.pairedBuild.valid()){
+  if(skin.pairedBuild.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return reject(T().skinPairPending);
+  skin.paired=skin.pairedBuild.get();
+  if(!skin.paired.handle)T().noteTextureEvent("vulkan-skin-pair",skin.paired.reason);
+ }
+ if(!skin.paired.handle||!skin.paired.layout)return reject(T().skinPairPipeline);
+ return {&skin.paired,groups};
+}
 template<class Dispatch>
 void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const std::array<VkDescriptorBufferInfo,4>& v,
                         const VkDescriptorBufferInfo& count,uint32_t groups,Dispatch&& original,
-                        const std::optional<SkinInputPair>& inputs={}){
+                        const std::optional<SkinInputPair>& inputs={},bool* issued=nullptr){
  auto& s=d.skin;
  if(!sharedSkinLayout(v,groups)){original();return;}
  const unsigned n=unsigned(v[0].range/40),b=unsigned(v[2].range/64);
@@ -8907,11 +9016,19 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
   prepare({profile,demand});
  }
  for(const auto& entry:grouped){prepare(entry.second);}
- original();
+ PairedDispatch paired;
+ if(std::any_of(jobs.begin(),jobs.end(),[](const auto& job){return !job.reuseNative;})){
+  if(!issued||*issued)T().skinPairPublic.fetch_add(1,std::memory_order_relaxed);
+  else if(jobs.size()!=1)T().skinPairMultiple.fetch_add(1,std::memory_order_relaxed);
+  else paired=selectPairedSkin(d,state,jobs.front(),groups);
+  if(!paired.pipeline)T().skinPairFallbacks.fetch_add(1,std::memory_order_relaxed);
+ }
+ if(!paired.pipeline)original();
  if(inputs&&inputs->first.generation&&inputs->second.generation)observeNativeSkin(command,v);
  else T().updated(command,gpuHandle(v[3].buffer),v[3].offset,v[3].range,nullptr);
  observed.outputIdentity=T().skinProducer(command,gpuHandle(v[3].buffer),v[3].offset,v[3].range);
- for(const auto& job:jobs){recordSharedSkin(cmd,state,d,job,observed);}
+ for(const auto& job:jobs){recordSharedSkin(cmd,state,d,job,observed,paired);}
+ if(paired.pipeline)*issued=true;
  if(!skinAnimations.empty()&&!jobs.empty()){
   observed.preparedCatalog=d.skinVersion;
   for(const auto& job:jobs){
@@ -9052,7 +9169,8 @@ void skinOnCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){
    };
    if(!std::equal(request.rawStreams.begin(),request.rawStreams.end(),storage->second.buffers.begin(),same)||
       !same(request.rawCount,uniform->second.buffers[0]))return;
-   sharedSkinDispatch(request.device,cmd,recording,dev,request.streams,request.count,x,original,inputs);
+   sharedSkinDispatch(request.device,cmd,recording,dev,request.streams,request.count,x,original,inputs,
+                      observation.begun||observation.nativeCalls?nullptr:&issued);
    recorded=true;
   });
   if(!recorded){otherComputeWrites(cmd,true);}

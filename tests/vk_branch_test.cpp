@@ -1,14 +1,129 @@
 #include <array>
+#include <cstdlib>
 #include <cstdint>
 extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include "vk_hook.cpp"
 #include <iostream>
 #include <cassert>
+// Optional external capture, no game assets in the repository. Replay the actual
+// hook and compare both GPU output streams with two independent stock dispatches.
+static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue queue,uint32_t family,
+                            const VkPhysicalDeviceProperties& props,const std::string& path){
+ const auto read=[&](const std::string& name){return ms::read(path+"/"+name+".bin",16<<20);};
+ const auto bytes=read("shader"),rest=read("rest"),weights=read("weights");
+ const auto current=read("palette-current"),previous=read("palette-previous");
+ const auto paletteBytes=std::min(current.size(),previous.size());
+ const uint32_t vertices=rest.size()/40,groups=(vertices+63)/64;
+ assert(vertices>128&&weights.size()==vertices*32&&paletteBytes%64==0&&bytes.size()%4==0);
+ auto& state=tintState();auto& dev=state.devices[device];auto& skin=dev.skin;
+ dev.shaders.physical=physical;dev.upload.queued=true;dev.upload.usedFamily=family;
+ dev.skinVersion=T().skinVersion;dev.catalogVersion=T().registryVersion;
+ std::copy_n(props.limits.maxComputeWorkGroupCount,3,dev.shaders.computeGroupLimit.begin());
+ vkGetPhysicalDeviceMemoryProperties(physical,&dev.upload.memory);
+ assert(skinLayouts(device,skin,false));
+ dev.layouts[skin.storage]=skinStorage;dev.layouts[skin.uniform]=skinUniform;
+ const VkDescriptorSetLayout sets[]={skin.storage,skin.uniform};
+ const VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,2,sets,0,nullptr};
+ VkPipelineLayout layout{};assert(tintOnCreatePipelineLayout(device,&li,nullptr,&layout)==VK_SUCCESS);
+ std::vector<uint32_t> code(bytes.size()/4);std::memcpy(code.data(),bytes.data(),bytes.size());
+ const VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,nullptr,0,bytes.size(),code.data()};
+ VkShaderModule module{};assert(tintOnCreateShaderModule(device,&mi,nullptr,&module)==VK_SUCCESS);
+ const VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};
+ const VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,nullptr,0,stage,layout,{},-1};
+ VkPipeline pipeline{};assert(skinOnCreateComputePipelines(device,{},1,&pi,nullptr,&pipeline)==VK_SUCCESS);
+ tintOnDestroyShaderModule(device,module,nullptr);
+ assert(skin.pairedBuild.valid());skin.pairedBuild.wait();
+ VkCommandPool pool{};const VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
+ assert(vkCreateCommandPool(device,&pc,nullptr,&pool)==VK_SUCCESS);dev.families[pool]=family;
+ const auto offset=std::max<VkDeviceSize>({256,props.limits.minStorageBufferOffsetAlignment,props.limits.minUniformBufferOffsetAlignment});
+ const auto setFor=[&](const VkDescriptorBufferInfo* views,unsigned count){
+  const auto type=count==1?VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  const VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,skin.pool,1,count==1?&skin.uniform:&skin.storage};
+  VkDescriptorSet set{};assert(vkAllocateDescriptorSets(device,&a,&set)==VK_SUCCESS);
+  std::array<VkWriteDescriptorSet,4> writes{};
+  for(unsigned i=0;i<count;++i)writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,i,0,1,type,nullptr,views+i,nullptr};
+  vkUpdateDescriptorSets(device,count,writes.data(),0,nullptr);
+  return set;
+ };
+ for(const auto* pose:{&current,&previous})for(int extra:{-97,0,97}){
+  const uint32_t total=vertices+extra;
+  const auto profile=unsigned(sharedSkins.size());
+  sharedSkins.emplace_back();skin.profiles.emplace_back();
+  auto& part=sharedSkins.back();part.resourceVersion=profile+1;part.originalVertices=vertices;part.bones=paletteBytes/64;
+  auto& mesh=*part.mesh;mesh.vertices=total;mesh.requiredBones=part.bones;mesh.rest=rest;mesh.weights=weights;
+  mesh.rest.resize(total*40);mesh.weights.resize(total*32);mesh.attributes.resize(total*20);mesh.indices={0,0};
+  for(unsigned i=0;i<total;i++){
+   if(i>=vertices){std::memcpy(mesh.rest.data()+40*i,rest.data(),40);std::memcpy(mesh.weights.data()+32*i,weights.data(),32);}
+   if(i%7==0){float value=ms::f32(mesh.rest.data()+40*i)+0.5f;std::memcpy(mesh.rest.data()+40*i,&value,4);}
+   if(i%17==1)std::memcpy(mesh.weights.data()+32*i,weights.data()+32*((i+1)%vertices),32);
+  }
+  T().skinMods.push_back(std::to_string(profile));T().setSkinReplacement(true,true,{T().skinMods.back()});
+  pcSkinProfiles.clear();pcSkinProfiles[{ms::vkcap::crc32c(0,rest.data(),rest.size()),ms::vkcap::crc32c(0,weights.data(),weights.size())}]={profile};
+  std::array<SkinBuffer,7> buffers{};std::array<void*,7> host{};
+  const auto make=[&](unsigned i,const void* src,size_t n,VkDeviceSize start=0){
+   ms::Bytes init(n+start,0xa5);if(src)std::memcpy(init.data()+start,src,n);
+   auto& b=buffers[i];const auto usage=i==4?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:
+     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+   assert(makeSkinBuffer(device,dev.upload,b,init.size(),usage,init.data(),VK_WHOLE_SIZE,nullptr,&host[i]));
+   T().created(gpuHandle(b.buffer),b.size,usage);T().bound(gpuHandle(b.buffer),gpuHandle(b.memory),0);
+   T().mapped(gpuHandle(b.memory),0,b.size,host[i]);return VkDescriptorBufferInfo{b.buffer,start,n};
+  };
+  std::array<VkDescriptorBufferInfo,4> v{{make(0,rest.data(),rest.size(),offset),make(1,weights.data(),weights.size(),offset),
+    make(2,pose->data(),paletteBytes,offset),make(3,nullptr,rest.size())}};
+  const auto count=make(4,&vertices,4,offset),reference=make(5,nullptr,rest.size());
+  make(6,nullptr,mesh.rest.size());
+  auto& output=skin.sharedOutput[{v[3].buffer,part.resourceVersion}].buffer;
+  ms::Bytes blank(mesh.rest.size(),0x5a);void* mapped{};
+  assert(makeSkinBuffer(device,dev.upload,output,blank.size(),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                        blank.data(),VK_WHOLE_SIZE,nullptr,&mapped));
+  const VkDescriptorSet native[]={setFor(v.data(),4),setFor(&count,1)};
+  skin.sets[native[0]]={skin.pool,skinStorage,15,v};skin.sets[native[1]]={skin.pool,skinUniform,1,{count}};
+  const VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  VkCommandBuffer cb{};assert(vkAllocateCommandBuffers(device,&ai,&cb)==VK_SUCCESS);
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
+  assert(vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
+  auto& cmd=state.commands.try_emplace(cb,device,TintCmd{pool}).first->second.second;
+  cmd.compute=pipeline;cmd.computeLayout=layout;cmd.computeSets={native[0],native[1]};
+  T().beginCommands(gpuHandle(cb));
+  vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+  vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,2,native,0,nullptr);
+  const auto fused=T().skinPairedDispatches.load(),separate=T().skinDispatches.load();
+  skinOnCmdDispatch(cb,groups,1,1);
+  if(!skin.paired.reason.empty())std::cerr<<skin.paired.reason<<"\n";
+  assert(T().skinPairedDispatches==fused+1&&T().skinDispatches==separate&&cmd.sharedProduced.size()==1);
+  auto stock=v;stock[3]=reference;const auto referenceSet=setFor(stock.data(),4);
+  // Only change set 0. Set 1 and the native compute pipeline must have been restored.
+  vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&referenceSet,0,nullptr);
+  vkCmdDispatch(cb,groups,1,1);
+  const auto& gpu=skin.profiles[profile];
+  const VkDescriptorSet expected[]={writeSkinSet(device,skin,gpu.input,v[2],buffers[6]),gpu.count};
+  assert(expected[0]&&expected[1]);
+  vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,2,expected,0,nullptr);
+  vkCmdDispatch(cb,(total+63)/64,1,1);
+  const VkMemoryBarrier sync{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&sync,0,nullptr,0,nullptr);
+  assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
+  const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
+  assert(vkQueueSubmit(queue,1,&submit,{})==VK_SUCCESS&&vkQueueWaitIdle(queue)==VK_SUCCESS);
+  assert(!std::memcmp(host[3],host[5],rest.size())&&!std::memcmp(mapped,host[6],mesh.rest.size()));
+  assert(std::memcmp(host[3],mapped,std::min(rest.size(),mesh.rest.size())));
+  cmd.forgetPins();state.commands.erase(cb);vkFreeCommandBuffers(device,pool,1,&cb);
+  vkUnmapMemory(device,output.memory);
+  for(auto& b:buffers){
+   T().unmapped(gpuHandle(b.memory));T().destroyed(gpuHandle(b.buffer));vkUnmapMemory(device,b.memory);releaseSkinBuffer(device,b);
+  }
+ }
+ vkDestroyCommandPool(device,pool,nullptr);customShader::release(device,shaderBuildApi(),skin.paired);
+ releaseSkin(device,skin);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);
+ state.devices.erase(device);sharedSkins.clear();pcSkinProfiles.clear();T().skinMods.clear();T().setSkinReplacement(false,false,{});
+ std::cout<<"Vulkan paired skin PASS: two poses, smaller/equal/larger geometry, mixed Position and Blend, both outputs exact\n";
+}
 int main(){
  T().hotReload=true; T().allSkins=true; T().skinnedModel=true;
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  #define UP(F) load(up##F,"vk" #F)
+ UP(GetPhysicalDeviceProperties);
  UP(GetPhysicalDeviceMemoryProperties2);UP(EnumerateDeviceExtensionProperties);
  UP(CreateDevice);UP(GetDeviceQueue);UP(GetPhysicalDeviceMemoryProperties);UP(GetPhysicalDeviceQueueFamilyProperties);
  UP(GetPhysicalDeviceFormatProperties);UP(CreateImage);UP(GetImageMemoryRequirements);UP(BindImageMemory);
@@ -18,6 +133,7 @@ int main(){
  UP(DestroyFence);UP(QueueSubmit);UP(CreateComputePipelines);UP(CmdDispatch);
  #undef UP
  #define TT(F) load(tint##F,"vk" #F)
+ TT(CreatePipelineLayout);TT(DestroyPipelineLayout);TT(CreateShaderModule);TT(DestroyShaderModule);TT(DestroyPipeline);
  TT(CreateImageView);TT(DestroyImageView);TT(DestroyImage);TT(AllocateCommandBuffers);TT(DestroyCommandPool);TT(DestroyDevice);TT(CreateDescriptorPool);TT(DestroyDescriptorPool);TT(CreateDescriptorSetLayout);TT(DestroyDescriptorSetLayout);TT(AllocateDescriptorSets);TT(UpdateDescriptorSets);TT(CmdBindPipeline);TT(CmdBindDescriptorSets);
  #undef TT
  #define GET(F) auto F=reinterpret_cast<PFN_vk##F>(dlsym(lib,"vk" #F));assert(F)
@@ -38,6 +154,7 @@ int main(){
 
  VkDevice device{};assert(upCreateDevice.load()(p,&dc,nullptr,&device)==VK_SUCCESS);
  VkQueue queue{};upGetDeviceQueue.load()(device,family,0,&queue);
+ if(const auto* path=std::getenv("GIBOX_TEST_SKIN_CAPTURE"))pairedSkinTrial(device,p,queue,family,pp,path);
  TintDevice dev;dev.skinVersion=T().skinVersion;
  upGetPhysicalDeviceMemoryProperties.load()(p,&dev.upload.memory);
  {

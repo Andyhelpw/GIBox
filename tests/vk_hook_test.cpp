@@ -5224,6 +5224,27 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer.size=80;
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
  assert(native==9&&modDispatches==4&&recording.sharedProduced.at({output,91}).vertex!=output);
+ // A single prepared job can replace both calls. A live query, other sets or
+ // an unrecognised shader must leave the two dispatches independent.
+ const auto savedBind=tintCmdBindPipeline.load();
+ static VkPipeline bound{};
+ tintCmdBindPipeline=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipeline pipeline){bound=pipeline;};
+ dev.shaders.computeGroupLimit[0]=64;
+ recording.compute=fake<VkPipeline>(9101);
+ recording.computeSets={fake<VkDescriptorSet>(9102),fake<VkDescriptorSet>(9103)};
+ dev.skin.paired.handle=fake<VkPipeline>(9104);
+ dev.skin.paired.layout=fake<VkPipelineLayout>(9105);
+ dev.skin.pairedCallers.insert(recording.compute);
+ const auto pairs=tracker.skinPairedDispatches.load(),fallback=tracker.skinPairFallbacks.load();
+ bool issued=false;
+ auto record=[&]{issued=false;sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch,{},&issued);};
+ record();
+ assert(issued&&native==9&&modDispatches==5&&tracker.skinPairedDispatches==pairs+1&&bound==recording.compute);
+ recording.upperComputeSets=true;record();assert(!issued);
+ recording.upperComputeSets=false;recording.openQueries=1;record();assert(!issued);
+ recording.openQueries=0;dev.skin.pairedCallers.clear();record();
+ assert(!issued&&native==12&&modDispatches==8&&tracker.skinPairFallbacks==fallback+3);
+ tintCmdBindPipeline=savedBind;
  std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, equivalent profiles, native range coverage, distinct-input fallback, identity invalidation, incremental catalog)\n";
 }
 static void renderKeyTrial(){

@@ -947,7 +947,7 @@ struct Runtime::Impl {
      "，单次原版蒙皮复用 "+std::to_string(capture.nativeSkinReused.load(std::memory_order_relaxed))+
      "，已生成姿态的后续换绑 "+std::to_string(capture.sharedPoseDraws.load(std::memory_order_relaxed))+
      "，已验证跨命令缓冲换绑 "+std::to_string(capture.skinCrossDraws.load(std::memory_order_relaxed))+
-     "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
+     "，独立 MOD 派发 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，双输出派发 "+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
      "，光照贴图换绑 "+std::to_string(capture.lightMapDraws.load(std::memory_order_relaxed))+"，法线贴图换绑 "+std::to_string(capture.normalMapDraws.load(std::memory_order_relaxed))+
      "，保持原样 "+std::to_string(capture.sharedMisses.load(std::memory_order_relaxed))+models);
     log("vulkan-skin-work","original_vertices="+std::to_string(capture.skinOriginalVertices.load(std::memory_order_relaxed))+
@@ -957,6 +957,15 @@ struct Runtime::Impl {
      " saved_vertices="+std::to_string(capture.skinSavedVertices.load(std::memory_order_relaxed))+
      " shared_inputs="+std::to_string(capture.skinSharedInputs.load(std::memory_order_relaxed))+
      " native_range_reuse="+std::to_string(capture.skinNativeRangeReuse.load(std::memory_order_relaxed))+
+     " paired_dispatches="+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed))+
+     " pair_fallbacks="+std::to_string(capture.skinPairFallbacks.load(std::memory_order_relaxed))+
+     " pair_state="+std::to_string(capture.skinPairState.load(std::memory_order_relaxed))+
+     " pair_pipeline="+std::to_string(capture.skinPairPipeline.load(std::memory_order_relaxed))+
+     " pair_pending="+std::to_string(capture.skinPairPending.load(std::memory_order_relaxed))+
+     " pair_split="+std::to_string(capture.skinPairSplit.load(std::memory_order_relaxed))+
+     " pair_multiple="+std::to_string(capture.skinPairMultiple.load(std::memory_order_relaxed))+
+     " pair_public="+std::to_string(capture.skinPairPublic.load(std::memory_order_relaxed))+
+     " separate_mod_dispatches="+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+
      " submitted_input_sets="+std::to_string(capture.skinUsageSets.load(std::memory_order_relaxed))+
      " submitted_distinct_vertices="+std::to_string(capture.skinUsedVertices.load(std::memory_order_relaxed))+
      " usage_omitted="+std::to_string(capture.skinUsageOmitted.load(std::memory_order_relaxed))+
@@ -965,7 +974,7 @@ struct Runtime::Impl {
     if(textured){const int upload=capture.textureUpload.load(std::memory_order_relaxed);line+=upload==1?"，贴图已排入队列":upload<0?"，贴图准备失败":"，等待贴图上传";}
     for(size_t i=0;i<2;i++)line+=(textured?(i==0?"，槽 0":"，槽 1"):(i==0?"，绿":"，紫"))+std::string("：换绑 ")+std::to_string(capture.tintDraws[i].load(std::memory_order_relaxed))+"，保持原样 "+std::to_string(capture.tintMisses[i].load(std::memory_order_relaxed));
     if(capture.skinnedModel)line+="，已匹配原版蒙皮 "+std::to_string(capture.originalSkinJobs.load(std::memory_order_relaxed))+
-     "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed));
+     "，独立 MOD 派发 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，双输出派发 "+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed));
     log(capture.skinnedModel?"vulkan-skin-status":textured?"vulkan-texture-status":"vulkan-tint-status",line);
    }}
  }
