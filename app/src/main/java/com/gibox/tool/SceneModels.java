@@ -21,7 +21,8 @@ final class SceneModels {
             default: return "";
         }
     }
-    static boolean otherHashes(Collection<String> hashes) { return hashes.stream().anyMatch(h -> !otherMesh(h).isEmpty()); }
+    static boolean otherHash(String hash) { return !otherMesh(hash).isEmpty(); }
+    static boolean otherHashes(Collection<String> hashes) { return hashes.stream().anyMatch(SceneModels::otherHash); }
     static boolean loginDoor(Map<String,Object> target) {
         return target!=null&&"LoginScene_Door01_Vo".equals(target.get("mesh"))&&target.get("bones") instanceof Number&&((Number)target.get("bones")).intValue()==13;
     }

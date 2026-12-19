@@ -74,12 +74,58 @@ public final class DirectImportTest {
         out.values().forEach(Collections::sort);
         return out;
     }
+    private static void mixedCategories(File root) throws Exception {
+        File mod=new File(root,"Mixed labels");
+        String weapon=Json.write(Json.of("id",0,"kind","武器","outfit",""));
+        String first=Json.write(Json.of("id",10000003,"kind","角色","outfit",""));
+        String second=Json.write(Json.of("id",10000006,"kind","角色","outfit",""));
+        for(String tags:Arrays.asList(weapon+","+first,first+","+weapon)){
+            write(mod,ModTargets.FILE,"{\"automatic\":["+tags+"]}");
+            ModTargets.Labels labels=ModTargets.read(mod);
+            require(labels.automatic.size()==2&&labels.display().size()==1&&labels.display().iterator().next().id==10000003,
+                    "an accessory added a standalone row to a character pack");
+        }
+        ModTargets.setManual(mod,Characters.LOADING,"");
+        require(ModTargets.read(mod).display().iterator().next().id==Characters.LOADING,"manual category lost priority");
+        ModTargets.setManual(mod,0,"");
+        require(ModTargets.read(mod).display().iterator().next().id==10000003,"restoring automatic category failed");
+        write(mod,ModTargets.FILE,"{\"automatic\":["+first+","+weapon+","+second+"]}");
+        Set<Integer> ids=new LinkedHashSet<>();
+        for(ModTargets.Target t:ModTargets.read(mod).display())ids.add(t.id);
+        require(ids.equals(new LinkedHashSet<>(Arrays.asList(10000003,10000006))),"multi-character groups changed");
+        write(mod,ModTargets.FILE,"{\"automatic\":["+weapon+"],\"candidates\":["+first+"]}");
+        require("武器".equals(ModTargets.read(mod).display().iterator().next().kind),"an uncertain character hid a weapon");
+    }
+    private static void sceneCategories(File root,File assets) throws Exception {
+        File library=new File(root,"library"),models=new File(root,"converted");
+        File mod=new File(library,"Object");
+        for(String hash:Arrays.asList("708a8fef","ddcd0f8b")){
+            write(mod,"object.ini","[TextureOverrideObject]\nhash = "+hash+"\nmatch_first_index = 0\n");
+            ModTargets.Labels labels=ModTargets.identify(mod,assets);
+            require(labels.display().size()==1&&labels.display().iterator().next().kind.equals("其他"),
+                    "known non-character geometry missing from Other");
+        }
+        write(mod,"object.ini","[ShaderOverrideObject]\nhash = 708a8fef\n");
+        require(ModTargets.identify(mod,assets).display().isEmpty(),"shader mistaken for geometry");
+        write(mod,ModTargets.FILE,"{\"automatic\":[],\"manual\":null}");
+        write(new File(models,"Object"),"model.json", Json.write(Json.of("format","gibox-model","version",3,
+                "name","Object","generation","one","character",Json.of("id",Characters.SCENE,
+                "targets",Collections.singletonList(Json.of("target",Json.of("mesh","LoginScene_Door01_Vo")))))));
+        Importer.Mod cached=Importer.list(library,models).get(0);
+        require(cached.converted&&cached.id==Characters.LOADING&&cached.targets.display().iterator().next().kind.equals("其他"),
+                "empty legacy labels hid the converted Other category");
+        ModTargets.setManual(mod,Characters.SCENE,"");
+        require(Importer.list(library,models).get(0).targets.display().iterator().next().id==Characters.SCENE,
+                "manifest overrode a manual category");
+    }
     public static void main(String[] args) throws Exception {
         File assets=new File(args[0]);
         Outfits.use(Outfits.load(new File(assets,"outfits.json")));
         allIb(assets);
         File root=Files.createTempDirectory("gibox-direct-import").toFile();
         try {
+            mixedCategories(root);
+            sceneCategories(new File(root,"Scene categories"),assets);
             File mod=new File(root,"Arbitrary label");
             write(mod,"a.ini","[TextureOverrideFirst]\nhash = 24a33401\n");
             File costumes=new File(root,"Classification");
