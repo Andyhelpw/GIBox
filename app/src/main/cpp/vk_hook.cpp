@@ -15361,51 +15361,109 @@ struct IslandWindow {
   intersect(site,bTarget(insn,site),slot);
  }
 };
+// One summary per failed install. Do not retain map lines, paths or process addresses.
+struct PageAttempts {
+ unsigned attempts=0,below=0,above=0,nulls=0,failed=0;
+ int lastError=0;
+ void failure(int error){++failed;lastError=error;}
+ unsigned outside()const{return below+above+nulls;}
+ void describe(std::ostream& out,const char* source)const{
+  out<<" "<<source<<"[attempts="<<attempts<<" below="<<below<<" above="<<above
+     <<" null="<<nulls<<" failed="<<failed;
+  if(failed)out<<" last_errno="<<lastError;
+  out<<"]";
+ }
+};
+struct InstallTrace {
+ const char* stage="dlopen";
+ const char* gipa="pending";
+ const char* gdpa="pending";
+ long pageSize=0;
+ size_t windowPages=0,gaps=0,largestPages=0,parsed=0,malformed=0;
+ const char* mapsState="not-read";
+ int mapsError=0,protectError=0,patchResult=0;
+ PageAttempts scan,probe;
+ void gap(size_t pages){++gaps;largestPages=std::max(largestPages,pages);}
+ std::string describe()const{
+  std::ostringstream out;
+  out<<"stage="<<stage<<" gipa="<<gipa<<" gdpa="<<gdpa;
+  if(pageSize){
+   out<<" page="<<pageSize<<" window_pages="<<windowPages<<" maps="<<mapsState;
+   if(mapsError)out<<" open_errno="<<mapsError;
+   out<<" parsed="<<parsed<<" malformed="<<malformed<<" gaps="<<gaps<<" largest_pages="<<largestPages;
+   scan.describe(out,"scan");probe.describe(out,"probe");
+  }
+  if(protectError)out<<" mprotect_errno="<<protectError;
+  if(patchResult)out<<" patch_rc="<<patchResult;
+  return out.str();
+ }
+};
 // The map is only a hint. A concurrent mapping may occupy a gap before
 // mmap runs. Never replace a mapping, and always check the returned address.
 template<class TryPage>
-bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,TryPage tryPage){
+bool visitIslandGaps(std::istream& maps,uintptr_t first,uintptr_t last,size_t page,InstallTrace& trace,TryPage tryPage){
  uintptr_t cursor=first;
  std::string line;
+ trace.mapsState="ok";
  while(cursor<=last&&std::getline(maps,line)){
   unsigned long start,end;
-  if(std::sscanf(line.c_str(),"%lx-%lx",&start,&end)!=2||start>=end||end<=cursor)continue;
+  if(std::sscanf(line.c_str(),"%lx-%lx",&start,&end)!=2||start>=end){
+   ++trace.malformed;trace.mapsState="partial";continue;
+  }
+  ++trace.parsed;
+  if(end<=cursor)continue;
   if(start>cursor&&start-cursor>=page){
    const uintptr_t back=std::min(last,uintptr_t(start-page)&~uintptr_t(page-1));
+   trace.gap((back-cursor)/page+1);
    if(tryPage(cursor)||(back>cursor&&tryPage(back)))return true;
   }
   if(end>last)return false;
   cursor=(end+page-1)&~uintptr_t(page-1);
  }
+ if(maps.bad()||(maps.fail()&&!maps.eof()))trace.mapsState="read-failed";
+ else if(!trace.parsed)trace.mapsState=trace.malformed?"unparsed":"empty";
+ else if(cursor<=last)trace.gap((last-cursor)/page+1);
  return cursor<=last&&tryPage(cursor);
 }
-uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note){
+uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& trace){
+ trace.stage="page-size";
  const long size=sysconf(_SC_PAGESIZE);
+ trace.pageSize=size;
  if(size<64||(size&(size-1))){note="系统页大小无效 "+std::to_string(size);return nullptr;}
  const size_t page=size;
+ trace.stage="common-window";
  IslandWindow window;window.includeStub(gi,0);window.includeStub(gd,32);
  const uintptr_t first=(uintptr_t(window.low)+page-1)&~uintptr_t(page-1);
  note="页大小 "+std::to_string(page);
  if(window.high<int64_t(first)){note+="，两个入口没有共同可达页";return nullptr;}
  const uintptr_t last=uintptr_t(window.high)&~uintptr_t(page-1);
+ trace.windowPages=(last-first)/page+1;
+ trace.stage="page-allocation";
  uint32_t* result=nullptr;
- unsigned attempts=0,outside=0;int error=0;
+ PageAttempts* pass=&trace.scan;
  auto tryPage=[&](uintptr_t hint){
-  ++attempts;
+  ++pass->attempts;
   void* p=mmap(reinterpret_cast<void*>(hint),page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-  if(p==MAP_FAILED){error=errno;return false;}
+  if(p==MAP_FAILED){pass->failure(errno);return false;}
   const uintptr_t address=reinterpret_cast<uintptr_t>(p);
-  if(!address||address<first||address>last){++outside;munmap(p,page);return false;}
+  if(!address||address<first||address>last){
+   if(!address)++pass->nulls;else if(address<first)++pass->below;else ++pass->above;
+   munmap(p,page);return false;
+  }
   result=static_cast<uint32_t*>(p);return true;
  };
  std::ifstream maps("/proc/self/maps");
- if(maps&&visitIslandGaps(maps,first,last,page,tryPage))return result;
+ if(!maps){trace.mapsError=errno;trace.mapsState="open-failed";}
+ else if(visitIslandGaps(maps,first,last,page,trace,tryPage))return result;
  // Retain bounded probes when maps is unavailable or the snapshot raced.
+ pass=&trace.probe;
  const uintptr_t center=gi&~uintptr_t(page-1);
  for(uintptr_t delta=page;delta<(1u<<27);delta+=2u<<20){
   if(center>=delta&&center-delta>=first&&center-delta<=last&&tryPage(center-delta))return result;
   if(center+delta>=first&&center+delta<=last&&tryPage(center+delta))return result;
  }
+ const unsigned attempts=trace.scan.attempts+trace.probe.attempts,outside=trace.scan.outside()+trace.probe.outside();
+ const int error=trace.probe.failed?trace.probe.lastError:trace.scan.lastError;
  note+="，尝试 "+std::to_string(attempts)+"，返回范围外 "+std::to_string(outside)+"，最后 mmap errno "+std::to_string(error);
  return nullptr;
 }
@@ -15421,9 +15479,20 @@ bool prepare(uintptr_t at,void* hook,uint32_t* island,Redirect& r,std::string& w
  char b[128];std::snprintf(b,sizeof b,"入口 %s，+%u 处的 b 改经 0x%lx",before.c_str(),unsigned(site-at),static_cast<unsigned long>(reinterpret_cast<uintptr_t>(island)));
  r.site=site;r.jump=jump;r.original=island+4;r.what=b;return true;}
 // Our page executable, then each stub's branch rewritten (4 bytes, one aligned store).
-bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why){const size_t page=size_t(sysconf(_SC_PAGESIZE));void* p=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(island)&~uintptr_t(page-1));
- if(mprotect(p,page,PROT_READ|PROT_EXEC)!=0){why="GIBox 页的 mprotect 失败";return false;}__builtin___clear_cache(static_cast<char*>(p),static_cast<char*>(p)+page);
- for(auto* r:rs){if(DobbyCodePatch(reinterpret_cast<void*>(r->site),reinterpret_cast<uint8_t*>(&r->jump),4)!=0){why="写入入口跳转失败";return false;}}return true;}
+bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why,InstallTrace& trace){
+ const size_t page=size_t(sysconf(_SC_PAGESIZE));void* p=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(island)&~uintptr_t(page-1));
+ trace.stage="mprotect";
+ if(mprotect(p,page,PROT_READ|PROT_EXEC)!=0){trace.protectError=errno;why="GIBox 页的 mprotect 失败";return false;}
+ __builtin___clear_cache(static_cast<char*>(p),static_cast<char*>(p)+page);
+ trace.stage="patch";
+ for(auto* r:rs){
+  auto& status=(r==*rs.begin()?trace.gipa:trace.gdpa);
+  trace.patchResult=DobbyCodePatch(reinterpret_cast<void*>(r->site),reinterpret_cast<uint8_t*>(&r->jump),4);
+  if(trace.patchResult!=0){status="failed";why="写入入口跳转失败";return false;}
+  status="patched";
+ }
+ return true;
+}
 }
 
 namespace ms::vkhook {
@@ -18241,11 +18310,14 @@ void preparePaimonTextures(const std::string& modelDir,bool skin){
 #endif
 }
 // Hooks the loader's two lookup functions; the result and the reason when it cannot are kept in the tracker's stats.
-bool install(std::string& detail){
+static bool installLoader(std::string& detail,InstallTrace& trace){
  void* lib=dlopen("libvulkan.so",RTLD_NOW);if(!lib){detail="无法加载 libvulkan.so";vkcap::tracker().installed(false,detail);return false;}
+ trace.stage="lookup";
  void* gipa=dlsym(lib,"vkGetInstanceProcAddr");void* gdpa=dlsym(lib,"vkGetDeviceProcAddr");
+ trace.gipa=gipa?"resolved":"missing";trace.gdpa=gdpa?"resolved":"missing";
  if(!gipa||!gdpa){detail="libvulkan.so 没有导出 vkGetInstanceProcAddr / vkGetDeviceProcAddr";vkcap::tracker().installed(false,detail);return false;}
  // The loader's trampolines the wrappers call (see wrap).
+ trace.stage="exports";
  auto get=[lib](auto& slot,const char* name){slot.store(reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name)));};
  get(createBuffer,"vkCreateBuffer");get(destroyBuffer,"vkDestroyBuffer");get(bindBufferMemory,"vkBindBufferMemory");get(bindBufferMemory2,"vkBindBufferMemory2");get(bindBufferMemory2KHR,"vkBindBufferMemory2KHR");
  get(mapMemory,"vkMapMemory");get(unmapMemory,"vkUnmapMemory");get(freeMemory,"vkFreeMemory");get(cmdCopyBuffer,"vkCmdCopyBuffer");get(cmdBindIndexBuffer,"vkCmdBindIndexBuffer");
@@ -18325,16 +18397,35 @@ bool install(std::string& detail){
 #endif
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
  auto shape=[](void* at){uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);return isB(w0)||(isLanding(w0)&&isB(w1));};
- if(!shape(gipa)||!shape(gdpa)){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
+ trace.stage="shape";
+ const bool giShape=shape(gipa),gdShape=shape(gdpa);
+ trace.gipa=giShape?"checked":"unsupported";trace.gdpa=gdShape?"checked":"unsupported";
+ if(!giShape||!gdShape){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
  std::string pageInfo;
- uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo);
+ uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo,trace);
  if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，"+pageInfo+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  Redirect gi,gd;std::string why;
- if(!prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why)||!prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why)){
+ trace.stage="prepare";
+ const bool giReady=prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why);
+ trace.gipa=giReady?"prepared":"failed";
+ const bool gdReady=giReady&&prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why);
+ if(giReady)trace.gdpa=gdReady?"prepared":"failed";
+ if(!gdReady){
   munmap(island,size_t(sysconf(_SC_PAGESIZE)));
   detail=why+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
  vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
- if(!patch(island,{&gi,&gd},why)){detail=why;vkcap::tracker().installed(false,detail);return false;}
+ if(!patch(island,{&gi,&gd},why,trace)){detail=why;vkcap::tracker().installed(false,detail);return false;}
  detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
+bool install(std::string& detail,std::string* failureDebug){
+ InstallTrace trace;
+ if(failureDebug)failureDebug->clear();
+ auto report=[&](){
+  if(failureDebug)try{*failureDebug=trace.describe();}catch(const std::exception&){}
+ };
+ bool installed;
+ try{installed=installLoader(detail,trace);}catch(const std::exception&){report();throw;}
+ if(!installed)report();
+ return installed;
+}
 }

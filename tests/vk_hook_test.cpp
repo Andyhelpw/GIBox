@@ -7,9 +7,13 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
-static int patches=0;
-extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){std::memcpy(address,buffer,size);patches++;return 0;}
+static int patches=0,failPatchAt=-1;
+extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){
+ if(patches==failPatchAt)return -7;
+ std::memcpy(address,buffer,size);patches++;return 0;
+}
 #include "../app/src/main/cpp/vk_hook.cpp"
+#include "../app/src/main/cpp/logfmt.hpp"
 #include <cassert>
 #include <iostream>
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
@@ -6059,6 +6063,8 @@ $choice = $choice + 1
 }
 #endif
 static void islandWindowTrial(){
+ assert(ms::levelOf("vulkan-install-diag")==ms::Level::Debug);
+ assert(ms::levelOf("vulkan-capture-disabled")==ms::Level::Warning);
  constexpr uintptr_t base=0x40000000,reach=1u<<27;
  IslandWindow both;both.intersect(base,base+reach-4,0);both.intersect(base+64,base+64-reach,32);
  uint32_t word;
@@ -6072,10 +6078,34 @@ static void islandWindowTrial(){
   std::ostringstream data;data<<std::hex<<base<<"-"<<base+page<<" r-xp\n"
    <<base+2*page<<"-"<<base+5*page<<" r--p\n"<<base+6*page<<"-"<<base+8*page<<" rw-p\n";
   std::istringstream maps(data.str());std::vector<uintptr_t> visited;
-  assert(visitIslandGaps(maps,base,base+7*page,page,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
+  InstallTrace found;
+  assert(visitIslandGaps(maps,base,base+7*page,page,found,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
   assert((visited==std::vector<uintptr_t>{base+page,base+5*page}));
+  assert(found.gaps==2&&found.largestPages==1&&found.parsed==3);
   std::istringstream full("40000000-40100000 r-xp\n");
-  assert(!visitIslandGaps(full,base,base+7*page,page,[](uintptr_t){assert(false);return false;}));
+  InstallTrace t;t.pageSize=page;t.stage="page-allocation";
+  assert(!visitIslandGaps(full,base,base+7*page,page,t,[](uintptr_t){assert(false);return false;}));
+  t.probe.attempts=128;t.probe.above=128;
+  const auto line=t.describe();
+  assert(line.find("maps=ok parsed=1 malformed=0 gaps=0")!=line.npos);
+  assert(line.find("scan[attempts=0")!=line.npos&&line.find("probe[attempts=128 below=0 above=128 null=0 failed=0]")!=line.npos);
+  assert(line.find("errno")==line.npos&&line.find("40000000")==line.npos);
+  InstallTrace tail;tail.pageSize=page;
+  std::istringstream partial("invalid\n40000000-40001000 r-xp /private/path\n");
+  assert(!visitIslandGaps(partial,base,base+7*page,page,tail,[&](uintptr_t){
+   ++tail.scan.attempts;tail.scan.failure(ENOMEM);return false;
+  }));
+  assert(tail.gaps==1&&tail.largestPages==7&&tail.malformed==1);
+  const auto failure=tail.describe();
+  assert(failure.find("maps=partial")!=failure.npos&&failure.find("/private")==failure.npos);
+  assert(failure.find("failed=1 last_errno="+std::to_string(ENOMEM))!=failure.npos);
+  for(bool broken:{false,true}){
+   InstallTrace unread;std::istringstream empty;
+   if(broken)empty.setstate(std::ios::badbit);
+   unsigned tries=0;
+   assert(!visitIslandGaps(empty,base,base+7*page,page,unread,[&](uintptr_t){++tries;return false;}));
+   assert(tries==1&&unread.gaps==0&&std::string(unread.mapsState)==(broken?"read-failed":"empty"));
+  }
  }
 }
 int main(){
@@ -6083,9 +6113,10 @@ int main(){
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
- islandWindowTrial();std::string why;uint32_t* island=islandNear(stub,plain,why);assert(island);int hook=0,hook2=0;Redirect a,b;
+ islandWindowTrial();InstallTrace trace;std::string why;uint32_t* island=islandNear(stub,plain,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
+ assert(trace.pageSize==long(page)&&trace.windowPages>0&&trace.scan.attempts+trace.probe.attempts>0);
  assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
- assert(patch(island,{&a,&b},why)&&patches==2&&a.original==island+4&&b.original==island+12);
+ assert(patch(island,{&a,&b},why,trace)&&patches==2&&a.original==island+4&&b.original==island+12);
  assert(code[0]==0xD503245Fu&&(code[1]&0xFC000000u)==0x14000000u&&target(code[1],stub+4)==reinterpret_cast<uintptr_t>(island));   // landing pad kept, b -> island
  uint64_t h;std::memcpy(&h,island+2,8);assert(island[0]==0x58000051u&&island[1]==0xD61F0220u&&h==reinterpret_cast<uint64_t>(&hook));   // ldr x17,#8; br x17; .quad hook
  assert((island[4]&0xFC000000u)==0x14000000u&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==internal);   // the original: b internal
@@ -6094,6 +6125,11 @@ int main(){
  // Anything else is refused and left as it was.
  code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(reinterpret_cast<uintptr_t>(code+128),&hook,island+16,c,why)&&why.find("不是 [bti] + b 形式的入口，开头为 a9bf7bfd 910003fd")==0&&code[128]==0xA9BF7BFDu);
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
+ InstallTrace failed;failPatchAt=patches+1;
+ assert(!patch(island,{&a,&b},why,failed));
+ assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7");
+ failPatchAt=-1;
+ std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
  publicShaderProofTrial();vertexRegexModuleTrial();

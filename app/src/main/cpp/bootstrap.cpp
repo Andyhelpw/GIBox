@@ -126,11 +126,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  bool vulkanInstalled=false;
  {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
   std::string loadingFit;std::vector<std::string> compatibility;
-  auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false;
+  auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false,debugInstall=false;
   auto install=[&](){
-   try{installed=ms::vkhook::install(detail);}catch(const std::exception& e){detail=e.what();}
+   std::string failure;
+   try{installed=ms::vkhook::install(detail,debugInstall?&failure:nullptr);}catch(const std::exception& e){detail=e.what();}
+   if(!installed&&!failure.empty())bootLog(pkg,"vulkan-install-diag",failure);
   };
   try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
+   debugInstall=ms::logThreshold(c)==int(ms::Level::Debug);
    if(t.type==ms::Json::Object||t.type==ms::Json::Null){auto flag=[&](const char* k){return t.at(k).type==ms::Json::Bool&&t.at(k).boolean;};
     mode=ms::vkcap::modeFrom(t.at("hashMode").type==ms::Json::String?t.at("hashMode").string:std::string(),flag("ibHash"),flag("capture"));
     master=c.at("enabled").type==ms::Json::Bool&&c.at("enabled").boolean;
