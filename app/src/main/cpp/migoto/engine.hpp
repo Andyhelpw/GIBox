@@ -896,7 +896,12 @@ public:
   if(!result&&!params.count({69,'w'})&&!params.count({70,'x'}))return result;
   for(size_t i=0;i<result.params.size();i++){
    const auto at=params.find({69+int(i/4),"xyzw"[i%4]});
-   if(at!=params.end()&&std::isfinite(at->second)){result.params[i]=at->second;}
+   if(at==params.end())continue;
+   if(std::isfinite(at->second)){result.params[i]=at->second;}
+   // Missing strengths default to one. Invalid arithmetic must not turn a
+   // disabled mask into full-strength emission or enable invalid flags.
+   else if(i==1||i==2){result.params[i]=0.f;}
+   else if(!i){return {};}
   }
   if(std::fmod(std::fabs(result.params[0]),2.0f)>=1.0f)return {};
   const auto& scope=publicScope&&publicScope->texFxTransparency[0]?*publicScope:*this;
