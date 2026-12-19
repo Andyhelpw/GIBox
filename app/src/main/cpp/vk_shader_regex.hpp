@@ -1108,14 +1108,22 @@ struct Patch : Module {
     // TexFx applies green to the encoded o1.w. Mobile has no separate
     // o4.x, so keep blue in the native linear bloom path. Fractional
     // coverage and transparency layers retain their linear blend units.
-    const auto glow=id(),glowScale=id(),glowDelta=id(),bloomMask=id(),bloomScale=id(),bloomDelta=id();
+    // PC mad_sat saturates two independent outputs. Each can change by
+    // at most one unit in either direction. Bound the weighted contribution
+    // before folding it into the shared mobile channel, not the INI strength
+    // (a faint mask with gain > 1 is valid).
+    const auto minusOne=id();
+    emit(sampling,SpvOpFNegate,{floatType,minusOne,oneFloat});
+    const auto contribution=[&](uint32_t lane){
+     const auto value=id(),gain=id(),scaled=id(),bounded=id();
+     emit(sampling,SpvOpCompositeExtract,{floatType,value,pixel,lane});
+     emit(sampling,SpvOpCompositeExtract,{floatType,gain,tune,lane});
+     emit(sampling,SpvOpFMul,{floatType,scaled,value,gain});
+     emit(sampling,SpvOpExtInst,{floatType,bounded,glsl,clampOp,scaled,minusOne,oneFloat});
+     return bounded;
+    };
+    const auto glowDelta=contribution(1),bloomDelta=contribution(2);
     const auto combined=id();
-    emit(sampling,SpvOpCompositeExtract,{floatType,glow,pixel,1});
-    emit(sampling,SpvOpCompositeExtract,{floatType,glowScale,tune,1});
-    emit(sampling,SpvOpFMul,{floatType,glowDelta,glow,glowScale});
-    emit(sampling,SpvOpCompositeExtract,{floatType,bloomMask,pixel,2});
-    emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
-    emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
     uint32_t linearGlow=glowDelta;
     if(opacity){
      const auto opaque=id();

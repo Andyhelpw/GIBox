@@ -298,13 +298,27 @@ OpBranch %finish
   std::set<uint32_t> normalized;
   unsigned stores=0,encodedAdds=0;
   std::set<uint32_t> roots;
+  // Both weighted channels must be bounded separately, including on the
+  // transparent passes. Clamping only the final mobile sum loses this.
+  uint32_t minusOne=0;
+  std::map<uint32_t,uint32_t> lanes,products;
+  std::set<uint32_t> bounded;
   for(const auto& op:parsed.instructions){
+   if(op.is(SpvOpFNegate,4)&&op[3]==parsed.oneFloat)minusOne=op[2];
+   if(op.is(SpvOpCompositeExtract,5))lanes[op[2]]=op[4];
+   if(op.is(SpvOpFMul,5)&&lanes.count(op[3])&&lanes.count(op[4])&&lanes.at(op[3])==lanes.at(op[4])){
+    products[op[2]]=lanes.at(op[3]);
+   }
+   if(op.is(SpvOpExtInst,8)&&op[4]==clampOp&&op[6]==minusOne&&op[7]==parsed.oneFloat&&products.count(op[5])){
+    bounded.insert(products.at(op[5]));
+   }
    if(op.is(SpvOpFMul,5)&&parsed.constant(op[4],0x3d4ccccd,parsed.floatType)){normalized.insert(op[2]);}
    if(op.is(SpvOpFAdd,5)&&normalized.count(op[4])){++stores;}
    if(op.is(SpvOpExtInst,6)&&op[4]==sqrtOp)roots.insert(op[2]);
    if(op.is(SpvOpFAdd,5)&&roots.count(op[3]))++encodedAdds;
   }
   assert(stores==2&&encodedAdds==(effect==Bloom?2u:0u));
+  assert(minusOne&&bounded==std::set<uint32_t>({1,2}));
  }
  constexpr unsigned litChannels=emissiveChannel|bloomChannel|hsvChannel|cutoutChannel;
  auto recycled=deferred;
@@ -4850,6 +4864,7 @@ static void partialTextureTrial(){
  const auto notes=vkhook::publishVulkanRegistry(true,selected,{},"original");
  auto contains=[&](const auto& token){return std::any_of(notes.begin(),notes.end(),[&](const auto& row){return row.find(token)!=row.npos;});};
  assert(T().ownsRenderMod(name)&&T().ownsRenderMod("Profile")&&T().ownsRenderMod("Loading"));
+ assert(T().textureLodSegments.empty()); // rejected segment and unrelated hashes on the same IB
  assert(contains("A broken binding：转换包缺少贴图 missing")&&contains("Face diffuse：PC 贴图对应的部件缺少原始 IB")&&
         contains("Unknown PC texture")&&contains("namecard"));
  assert(texturePrograms.size()==3&&texturePrograms[0].rules.size()==2&&texturePrograms[1].rules.size()==1&&sharedImages.size()==6);
@@ -4951,6 +4966,19 @@ filename = Color.dds
  assert(companion.original->hashes.count(0x98765432u)&&!companion.original->hashes.count(0xaabbccddu));
  assert(companion.rules.size()==1&&companion.rules[0].ib==0x10203040u);
  assert(!textureIBPrograms.count(0xaabbccddu)&&textureIBPrograms.count(0x10203040u));
+ assert(T().textureLodSegments.empty()); // packed model owns both segments
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"paint","character":{"id":0},
+  "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
+  "diag":{"format":"gibox-texture-diag","version":1,"rules":[
+   {"section":"TextureOverrideFirst","kind":"segment","hash":"AABBCCDD","first":0,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideNext","kind":"segment","hash":"aabbccdd","first":12,"indexCount":18,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideIndependent","kind":"hash-unknown","hash":"98765432","textures":[{"slot":"this","resource":"resourcecolor","role":"diffuse"}]}
+  ]}})json");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ vkhook::publishVulkanRegistry(true,{name},{}, "original");
+ const auto& segments=T().textureLodSegments.at(name);
+ assert(segments.size()==2&&segments[0].ib=="aabbccdd"&&!segments[0].first&&!segments[0].count);
+ assert(segments[1].first==12&&segments[1].count==18);
  const std::string geometry=R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g6","character":{"id":1},
   "gpuIni":"source.ini","variants":{},"textures":[],
   "gpuBuffers":[{"resource":"resourcegeometry","file":"buffers/0.bin","bytes":6}],

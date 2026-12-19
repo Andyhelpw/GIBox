@@ -1680,9 +1680,32 @@ struct Runtime::Impl {
   }
   return {};
  }
+ // Resolve the registry against the bundled full-detail IB table once per
+ // publication. Never call game APIs while holding the Vulkan registry lock.
+ uint64_t textureLodVersion=0;
+ std::weak_ptr<const pcdb::DeviceMap> textureLodMap;
+ std::map<std::string,std::set<std::string>> textureLodOutfits;
+ void refreshTextureLodTargets(){
+  auto& capture=vkcap::tracker();
+  std::shared_lock<std::shared_mutex> lock(capture.registryMutex);
+  if(textureLodVersion==capture.registryVersion&&textureLodMap.lock()==bundledMap)return;
+  textureLodOutfits.clear();
+  for(const auto& [mod,segments]:capture.textureLodSegments){
+   for(const auto& segment:segments){
+    const auto* mesh=bundledMap->find(segment.ib);
+    if(!mesh||mesh->avatar.rfind("avatar_",0)!=0||lowerLod(mesh->mesh))continue;
+    for(const auto& [first,count]:mesh->subs){
+     if(count&&first==segment.first&&(!segment.count||segment.count==count)){
+      textureLodOutfits[mod].insert(mesh->avatar);break;
+     }
+    }
+   }
+  }
+  textureLodVersion=capture.registryVersion;textureLodMap=bundledMap;
+ }
  bool lodTarget(unsigned id,const std::string* prefab=nullptr){
   auto& capture=vkcap::tracker();
-  if(!ctl.enabled||!id||!capture.allSkins||!capture.enabled||!capture.routesReady.load(std::memory_order_acquire))return false;
+  if(!ctl.enabled||!id||!capture.enabled||!capture.routesReady.load(std::memory_order_acquire))return false;
   std::string world;
   auto matches=[&](const std::string& want,bool allowUnknown=false){
    if(want.empty())return true;
@@ -1690,7 +1713,7 @@ struct Runtime::Impl {
    return *prefab==want||(allowUnknown&&prefab->empty());
   };
   const bool inWorld=!prefab;
-  for(const auto& m:models){
+  if(capture.allSkins)for(const auto& m:models){
    if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end())continue;
    bool match=false;
    if(m.id==id){
@@ -1701,6 +1724,16 @@ struct Runtime::Impl {
     if(target.first==id&&matches(target.second)){match=true;break;}
    }
    if(match&&capture.hasSkin(m.name)&&modelSwitchOn(m))return true;
+  }
+  if(capture.renderTextures&&bundledMap){
+   refreshTextureLodTargets();
+   for(const auto& mod:ctl.selected){
+    auto target=textureLodOutfits.find(mod);
+    if(target==textureLodOutfits.end())continue;
+    for(const auto& outfit:target->second){
+     if(previewId(outfit)==id&&matches(outfit))return true;
+    }
+   }
   }
   return false;
  }
@@ -1791,7 +1824,7 @@ struct Runtime::Impl {
   }
   const unsigned id=avatar.empty()?0:previewId(avatar);
   if(!lodTarget(id,&avatar)){
-   log("lod-allow",name(helper)+" prefab="+avatar+" id="+std::to_string(id)+"：未确认启用中的模型，保留游戏降级");return false;
+   log("lod-allow",name(helper)+" prefab="+avatar+" id="+std::to_string(id)+"：未匹配已启用的模型或贴图规则，保留游戏降级");return false;
   }
   try{earlyLod(root,id,avatar);}
   catch(const std::exception& ex){log("lod-early-wait",avatar+"："+ex.what());}

@@ -7,6 +7,7 @@
 #include "ui_input.hpp"
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <sstream>
 using namespace migoto;
 
@@ -297,6 +298,22 @@ post x69 = 1
  CHECK_EQ(result.draws[1].shaderRegex.params[1],0.0f);
  CHECK_EQ(result.draws[1].shaderRegex.params[2],0.75f);
  CHECK(!e.draw(draw).draws[0].shaderRegex);
+ // Missing gains use the library defaults. Nonfinite calculations must
+ // disable just that contribution without changing the author's variables.
+ const std::map<std::string,Ref> mask{{"ps-t69",Ref::mod("resourcemask")}};
+ e.params.clear();
+ const auto defaults=e.regexInputs(mask);
+ CHECK(defaults.params[1]==1.f&&defaults.params[2]==1.f);
+ e.params[{69,'y'}]=std::numeric_limits<float>::quiet_NaN();
+ e.params[{69,'z'}]=4.f;
+ const auto bloom=e.regexInputs(mask);
+ CHECK(bloom.params[1]==0.f&&bloom.params[2]==4.f);
+ e.params[{69,'y'}]=-2.f;
+ e.params[{69,'z'}]=std::numeric_limits<float>::infinity();
+ const auto dim=e.regexInputs(mask);
+ CHECK(dim.params[1]==-2.f&&dim.params[2]==0.f);
+ e.params[{69,'x'}]=std::numeric_limits<float>::quiet_NaN();
+ CHECK(!e.regexInputs(mask));
 }
 static void shaderRegexHsvSnapshots(){
  Engine engine;
