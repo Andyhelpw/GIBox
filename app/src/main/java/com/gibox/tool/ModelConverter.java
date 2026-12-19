@@ -79,7 +79,7 @@ public final class ModelConverter {
         boolean resourceOnly,localConditions;
         int sampledSlots;
         boolean packingAlternates;
-        final Set<String> liveTextures=new LinkedHashSet<>();
+        final Map<String,Integer> liveTextures=new LinkedHashMap<>();
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
         String geometrySelector;
         int geometryValue;
@@ -1152,6 +1152,11 @@ public final class ModelConverter {
     // Without PC shader filters, use the default on a tie between supported input layouts.
     private static final int[][] ORFIX_LAYOUTS={{1,2,0},{0,1,-1},{2,3,0}};
     private static final String[] ORFIX_ROLES={"diffuse","lightmap","normal"};
+    private static int textureRole(Resource image,String reference){
+        String file=lower(image.file.getName());
+        String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(reference);
+        return role.contains("lightmap")?1:role.contains("normal")?2:role.contains("diffuse")?0:-1;
+    }
     private static Resource[] textures(Draw d,Map<String,Resource> rs){Resource diffuse=null,light=null,normal=null;
         if(d.bindings.containsKey("mat-nn-color")){
             String color=d.bindings.get("mat-nn-color"),mask=d.bindings.get("mat-nn-light");
@@ -1164,11 +1169,11 @@ public final class ModelConverter {
             return new Resource[]{resource(rs,d.bindings.get("ps-t1")),resource(rs,d.bindings.get("ps-t2")),resource(rs,d.bindings.get("ps-t0"))};
         for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){
             if(binding.getKey().equals("ps-t69")||binding.getKey().equals("ps-t70"))continue;
-            Resource r=resource(rs,binding.getValue());String file=lower(r.file.getName());
+            Resource r=resource(rs,binding.getValue());
             // Resource names often keep the semantic role when the file is called Skin.dds or has a typo (Ayaka's
             // ResourceAyakaHeadDiffuse.hair_type_2.black points at HairDifuse_Type_2_black.dds). Preserve file hints first.
-            String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(binding.getValue());
-            if(role.contains("lightmap"))light=r;else if(role.contains("normal"))normal=r;else if(role.contains("diffuse"))diffuse=r;}
+            int role=textureRole(r,binding.getValue());
+            if(role==1)light=r;else if(role==2)normal=r;else if(role==0)diffuse=r;}
         Resource[] out={diffuse,light,normal};String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
         for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);if(!unbound(v))out[k]=resource(rs,v);}
         if(d.bindings.containsKey("mat-or0")){
@@ -2575,12 +2580,19 @@ public final class ModelConverter {
             if(!ini.liveTextures.isEmpty()){
                 Map<String,Object> dynamic=new LinkedHashMap<>();
                 Map<String,Resource> resources=resources(ini,src,ini.vars);
-                for(String resource:ini.liveTextures){
+                for(String resource:ini.liveTextures.keySet()){
                     String key=logicRef(resource,table,mainNs);
                     check(key!=null,"实时材质缺少资源身份："+resource);
                     Resource image=resources.get(resource);
-                    String label=lower(image.file.getName()+" "+resource);
-                    int role=label.contains("lightmap")?1:label.contains("normal")?2:0;
+                    int role=textureRole(image,resource);
+                    if(role<0){
+                        int slots=ini.liveTextures.get(resource);
+                        if(Integer.bitCount(slots)!=1){
+                            log.append("实时材质对应多个槽位且用途不明，相关绘制保留原版：").append(resource).append('\n');
+                            continue;
+                        }
+                        role=Integer.numberOfTrailingZeros(slots);
+                    }
                     Resource[] channels=new Resource[3];channels[role]=image;
                     dynamic.put(key,packedMaterial(build,channels,false).name);
                 }
@@ -2948,13 +2960,13 @@ public final class ModelConverter {
                     packed.lines.add(line);
                 }else if(k.equals("ib")){
                     if(!files.containsKey(v)||!assigned.add(k))return null;
-                    packed.lines.add(line);
+                    packed.lines.add(k+" = "+v);
                 }else if(k.matches("vb[0-9]+")){
                     if(!files.containsKey(v)){
                         ini.compatibility.add("["+section.name+"] "+a[1]+" 由运行时生成，未确认几何身份时保留原版绘制");
                         continue;
                     }
-                    if(assigned.add(k))packed.lines.add(line);
+                    if(assigned.add(k))packed.lines.add(k+" = "+v);
                     else if(draws||path.isEmpty())return null;
                     else{
                         int kind=streamKind(files.get(v),k);
@@ -2966,7 +2978,7 @@ public final class ModelConverter {
                         if(choices.putIfAbsent(String.join(" && ",path),v)!=null)return null;
                     }
                 }else if(k.matches("ps-t[012]")&&files.containsKey(v)){
-                    ini.liveTextures.add(v);
+                    ini.liveTextures.merge(v,1<<(k.charAt(4)-'0'),(previous,slot)->previous|slot);
                 }else if(k.equals("run")&&MATERIAL_CALLS.containsKey(v))return null;
             }
             view.put(entry.getKey(),packed);

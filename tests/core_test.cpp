@@ -46,6 +46,35 @@ int main(int argc,char**argv){
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
+ if(argc==4&&std::string(argv[1])=="--live-slots"){
+  auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
+  LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
+  std::set<std::string> keys;
+  for(const auto& part:m->parts)for(const auto& row:part.runtimeDraws){
+   keys.insert(row.resourceKeys.begin(),row.resourceKeys.end());
+  }
+  assert(m->logic.sampledSlots==1&&m->logic.slotMaterials.size()==2);
+  std::string signature,material;
+  for(const uint32_t texture:{0xabcd1234u,0x12345678u,0xabcd1234u}){
+   bool seen=false;
+   for(const auto& pass:m->logic.passes){
+    migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
+    for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
+    if(!m->logic.parts.count(pass.name)){driver.useRelated(pass.name,driver.observe(d));continue;}
+    if(pass.name!=argv[3])continue;
+    d.bindings["ps-t0"]=migoto::Ref::game(texture);
+    const auto draw=driver.drawLive(pass.name,d);
+    assert(draw.packed==1&&keys.count(draw.signature)&&draw.slotMaterials.size()==1);
+    const auto& image=draw.slotMaterials.at(0)[0];
+    if(signature.empty()){signature=draw.signature;material=image;}
+    assert(!image.empty()&&signature==draw.signature&&(material==image)==(texture==0xabcd1234u));
+    seen=true;
+   }
+   assert(seen);
+  }
+  std::cout<<"Live slots: PASS (filter_index switches materials, packed geometry preserved)\n";
+  return 0;
+ }
  // Drive a converted model through the same live passes as the Vulkan path.
  if(argc==5&&std::string(argv[1])=="--live-branches"){
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);

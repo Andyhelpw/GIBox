@@ -237,8 +237,9 @@ public final class CompatibilityTest {
         for(int n;(n=p.getInputStream().read(chunk))>0;)bytes.write(chunk,0,n);String reply=new String(bytes.toByteArray(),"UTF-8").trim();ok(p.waitFor()==0,"native tool "+flag+": "+reply);return reply;}
     private static void localFilters(File base)throws Exception{
         String cfg=GimiPatternsTest.ini("global $tag = 1\nglobal $speed = 0.5\n","","","")
+            .replace("vb0 = ResourceCitlaliPosition","vb0 = ref ResourceCitlaliPosition")
             .replace("ps-t0 = ResourceCitlaliHeadDiffuse","local $Tag = ps-t0\nif $TAG == 17\nps-t0 = ResourceCitlaliHeadDiffuse\nelif $tag == 18\nps-t0 = ResourceCitlaliBodyDiffuse\nendif")
-            +"\n[TextureOverrideTag]\nhash=abcd1234\nfilter_index=17\n[Present]\nif $speed > 0.005\n$speed=$speed*0.5\nendif\n"
+            +"\n[TextureOverrideTag]\nhash=abcd1234\nfilter_index=17\n[TextureOverrideOther]\nhash=12345678\nfilter_index=18\n[Present]\nif $speed > 0.005\n$speed=$speed*0.5\nendif\n"
             +"[CommandListUnused]\nlocal $other = ps-t2\nif $other == 42\nendif\n";
         File src=GimiPatternsTest.mod(base,"local-filters",cfg),out=new File(base,"out-local-filters");
         ModelConverter.Ini parsed=new ModelConverter.Ini(src);
@@ -250,6 +251,10 @@ public final class CompatibilityTest {
         ok(Json.obj(logic.get("slotMaterials"),"slots").size()==2&&((Number)logic.get("sampledSlots")).intValue()==1,"live slots");
         ok(Arrays.equals(Files.readAllBytes(new File(src,"Citlali.ini").toPath()),Files.readAllBytes(new File(out,"logic/0.ini").toPath())),"original logic");
         Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"rows",2,2);
+        if(nativeChecker!=null){
+            Process p=new ProcessBuilder(nativeChecker,"--live-slots",out.getAbsolutePath(),"CitlaliHead").inheritIO().start();
+            ok(p.waitFor()==0,"native local filters");
+        }
         try{
             new ModelConverter.Ini(GimiPatternsTest.mod(base,"local-scope",cfg+"\n[CommandListScope]\nif 1\nlocal $ghost = 4\nendif\nif $ghost == 4\nendif\n"));
             throw new AssertionError("local escaped its branch");
