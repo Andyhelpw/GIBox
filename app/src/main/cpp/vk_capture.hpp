@@ -166,10 +166,15 @@ struct DrawStats {uint32_t hash=0;uint64_t uploads=0;size_t draws=0;};
 struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
  std::optional<uint32_t> iniHash{};
+ bool skipRemainder=false;
  explicit operator bool()const{return profile!=~0u;}
 };
 struct SkinRoute {uint32_t hash=0,total=0;unsigned profile=0;std::vector<std::pair<uint32_t,uint32_t>> ranges;bool pcRule=false;};
-struct IniSkinRule {unsigned profile=0,slot=0;int64_t first=-1,count=-1;};
+struct IniSkinRule {
+ unsigned profile=0,slot=0;int64_t first=-1,count=-1;
+ // A verified hash-wide skip owns only ranges without an authored segment.
+ std::shared_ptr<const std::set<uint32_t>> excludedFirst{};
+};
 enum class ResourceKind : uint8_t {Index,Vertex,Texture,Shader,Constant,Storage,Total};
 struct ResourceSlot {
  ResourceKind kind;uint32_t set=0,binding=0,element=0;
@@ -377,6 +382,7 @@ struct ShaderDrawSample {
  std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
+enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Total};
 enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Coverage,Total};
 enum class SkinBranch : unsigned {IniParams,ImageCopy,BufferCopy,Clear,Output,Compute,TexFx,Total};
 inline constexpr const char* skinBranchNames[]={"customshader_iniparams","image_copy","buffer_copy","clear","attachment_binding","customshader_compute","texfx_layers"};
@@ -695,14 +701,42 @@ private:
  // Keep a conservative envelope until free, including mappings that have
  // since been removed. Unrelated suballocations outside it cannot alias a host write.
  struct HostSpan {uint64_t first=UINT64_MAX,end=0,changed=0;};
- std::unordered_map<uint64_t,HostSpan> mappedMemory;
+ // A staging ring and a pose can occupy disjoint slices of one allocation.
+ // Keep recent handoffs by byte range. On overflow merge conservatively, never
+ // forget an older exposure that may still invalidate a submitted producer.
+ struct HostHistory {
+  std::vector<HostSpan> spans;
+  void record(uint64_t first,uint64_t bytes,uint64_t stamp){
+   const auto end=bytes>UINT64_MAX-first?UINT64_MAX:first+bytes;
+   for(auto& span:spans){
+    if(span.first==first&&span.end==end){span.changed=stamp;return;}
+   }
+   if(spans.size()>=32){
+    for(const auto& span:spans){
+     spans.front().first=std::min(spans.front().first,span.first);
+     spans.front().end=std::max(spans.front().end,span.end);
+     spans.front().changed=std::max(spans.front().changed,span.changed);
+    }
+    spans.resize(1);
+   }
+   spans.push_back({first,end,stamp});
+  }
+  uint64_t last(uint64_t first,uint64_t bytes)const{
+   uint64_t stamp=0;
+   for(const auto& span:spans){
+    if(first<span.end&&span.first<first+bytes)stamp=std::max(stamp,span.changed);
+   }
+   return stamp;
+  }
+ };
+ std::unordered_map<uint64_t,HostHistory> mappedMemory;
  bool hostExposed(const Buffer& buffer,const ResourceBinding& range)const{
   if(!buffer.bound||buffer.generation!=range.generation||!range.size||range.offset>=buffer.size||
      range.size>buffer.size-range.offset||buffer.size>UINT64_MAX-buffer.memoryOffset)return true;
   const auto at=mappedMemory.find(buffer.memory);
   if(at==mappedMemory.end())return false;
   const auto first=buffer.memoryOffset+range.offset;
-  return first<at->second.end&&at->second.first<first+range.size;
+  return at->second.last(first,range.size)!=0;
  }
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
@@ -2081,14 +2115,16 @@ public:
   const auto at=buffers.find(range.handle);
   if(at==buffers.end())return {};
   const auto& b=at->second;
-  if(!hostExposed(b,range))return {false,false,0};
+  if(!b.bound||b.generation!=range.generation||!range.size||range.offset>=b.size||
+     range.size>b.size-range.offset||b.size>UINT64_MAX-b.memoryOffset)return {};
   const auto history=mappedMemory.find(b.memory);
-  if(history==mappedMemory.end()||!b.bound||range.generation!=b.generation)return {};
+  if(history==mappedMemory.end())return {false,false,0};
   const auto active=maps.find(b.memory);
   const auto first=b.memoryOffset+range.offset;
   const bool live=active!=maps.end()&&active->second.offset<first+range.size&&
      (first<=active->second.offset||first-active->second.offset<active->second.size);
-  return {true,live,history->second.changed};
+  const auto stamp=history->second.last(first,range.size);
+  return {stamp!=0,live,stamp};
  }
  bool skinHostMapped(const ResourceBinding& range){
   return skinMapping(range).exposed;
@@ -2236,6 +2272,7 @@ public:
  // Host completion and mapping lifetimes are independent. Mapping an unrelated
  // staging allocation does not let the CPU modify a live skin output.
  std::atomic<uint64_t> skinHostEpoch{1},skinMapEpoch{1};
+ std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
@@ -2442,15 +2479,21 @@ public:
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
-  auto& span=mappedMemory[memory];
-  span.changed=1+skinMapEpoch.fetch_add(1,std::memory_order_release);
-  span.first=std::min(span.first,offset);
-  span.end=std::max(span.end,size>UINT64_MAX-offset?UINT64_MAX:offset+size);
+  mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
  void unmapped(uint64_t memory){
   std::lock_guard<std::mutex> l(m);
-  if(maps.erase(memory))mappedMemory[memory].changed=1+skinMapEpoch.fetch_add(1,std::memory_order_release);
+  const auto at=maps.find(memory);
+  if(at==maps.end())return;
+  mappedMemory[memory].record(at->second.offset,at->second.size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
+  maps.erase(at);
+ }
+ void skinHostRange(uint64_t memory,uint64_t offset,uint64_t size){
+  std::lock_guard<std::mutex> l(m);
+  const auto at=maps.find(memory);
+  if(at==maps.end()||!size){skinHostEpoch.fetch_add(1,std::memory_order_release);return;}
+  mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
  }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
@@ -2995,7 +3038,7 @@ public:
   begin+=state.offset;
   int part=-1;
   bool conflict=false,compatConflict=false,iniChecked=false;
-  SkinHit compatibility;
+  SkinHit compatibility,remainder;bool remainderConflict=false;
   std::shared_ptr<const SkinFrameSelection> pinned;
   bool frameRead=false;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
@@ -3035,6 +3078,9 @@ public:
       iniChecked=true;if(lodWatching)lodRule=hash;
       for(const auto& rule:rules->second){
        if(baseVertex||count%3||upload.bytes%state.width)continue;
+       if(rule.excludedFirst&&instances==1&&!firstInstance&&!rule.excludedFirst->count(relative)&&skinActive(rule.profile)){
+        accept(remainder,rule.profile,rule.slot,relative,remainderConflict,hash);
+       }
        if(rule.first>=0?relative!=rule.first:(relative||uint64_t(count)*state.width!=upload.bytes))continue;
        if(rule.count>=0&&count!=rule.count)continue;
        accept(*skin,rule.profile,rule.slot,relative,conflict,hash);
@@ -3065,7 +3111,9 @@ public:
   if(skin){
    if(conflict){*skin={};noteSkinMiss(SkinMiss::Ambiguous);}
    else if(!*skin){
-    if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
+    if(remainderConflict)noteSkinMiss(SkinMiss::Ambiguous);
+    else if(remainder&&!compatibility&&!compatConflict){*skin=remainder;skin->skipRemainder=true;}
+    else if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
     else if(compatConflict)noteSkinMiss(SkinMiss::Ambiguous);
     else *skin=compatibility;
    }

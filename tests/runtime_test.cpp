@@ -665,6 +665,9 @@ int main(){
   assert(gpu.beforeAvatarLodShift(helper,0)==0&&gpu.beforeAvatarLodShift(helper,-1)==-1);
   assert(lodHeld[loader]==0&&lodNow[loader]==0); // zero-shift preview, no published player and no tick
   tick();assert(lodHeld[loader]==0);
+  lodNow[loader]=2;
+  const auto beforeRefresh=lodImmediateCalls;
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&lodImmediateCalls==beforeRefresh+1);
   lodHeld[loader]=1;lodNow[loader]=1; // game reuses this loader on re-entry
   assert(gpu.beforeAvatarLodShift(helper,0)==0&&lodHeld[loader]==0);
   assert(gpu.beforeAvatarLodShift(helper,1)==0&&gpu.beforeAvatarLodShift(helper,1)==0);

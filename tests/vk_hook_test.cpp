@@ -3508,6 +3508,14 @@ drawindexedinstanced = auto
   const std::string signature="kind=drawindexed;count=6;start=0;base=0;ib=mod-geometry;|kind=drawindexed;count=auto;start=0;base=0;ib=mod-geometry;|";
   match.rows.emplace(signature,std::vector<size_t>{0,1});
   const ms::vkcap::SkinHit hit{1,0,0,9,ibHash};
+  // A prevalidated hash-wide skip must not replay this slot's INI draws.
+  auto omitted=hit;omitted.first=12;omitted.skipRemainder=true;
+  const auto hidden=tintDraw(c,0,omitted);
+  assert(hidden.skip&&hidden.draws.empty()&&!hidden.replacement);
+  assert(!tintDraw(c,0,omitted,0,nullptr,1,{},false).skip);
+  skin.seenOutputs[state.vertex[0]].bones=11;
+  assert(!tintDraw(c,0,omitted).skip);
+  skin.seenOutputs[state.vertex[0]].bones=21;
   const auto active=tintDraw(c,0,hit,5,nullptr,3);
   assert(active.replacement==original&&active.draws.size()==3);
   assert(active.draws[0].instances.callerGeometry&&active.draws[0].instances.first==5&&active.draws[0].instances.count==3);
@@ -5160,6 +5168,19 @@ static void skinBranchTrial(){
  std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
 }
 static void skinGateArgumentsTrial(){
+ const auto remainder=[](std::string command){
+  migoto::Engine engine;
+  engine.load({{"test.ini","[TextureOverrideAll]\nhash = 12345678\n"+command+
+   "\n[TextureOverrideFirst]\nhash = 12345678\nmatch_first_index = 0\ndrawindexed = 3,0,0\n"
+   "[TextureOverrideOther]\nhash = 12345678\nmatch_first_index = 9\nhandling = skip\n"}},true);
+  return ms::vkhook::skinSkipRemainder(engine,0x12345678);
+ };
+ const auto omitted=remainder("handling = skip");
+ assert(omitted&&omitted->count(0)&&omitted->count(9)&&!omitted->count(3));
+ assert(!remainder("if 1\nhandling = skip\nendif"));
+ assert(!remainder("handling = skip\npost draw = 3, 0"));
+ assert(!remainder("match_index_count = 3\nhandling = skip"));
+ assert(!remainder("handling = skip\ndrawindexed = auto"));
  TintDraw plan;
  ms::LogicDriver::LiveDraw selection;
  auto& component=selection.effects.emplace_back();
@@ -5352,7 +5373,27 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  dev.trackedSkinHostAccess=true;
  auto epoch=tracker.skinHostEpoch.load();
+ const auto earlyFence=fake<VkFence>(9611),producerFence=fake<VkFence>(9612);
+ const SkinSubmitStamp earlyStamp(epoch),producerStamp(epoch);
+ submittedCommand(queue,first,true,producerStamp);
+ dev.skinFences[earlyFence]=earlyStamp.serial;
+ dev.skinFences[producerFence]=producerStamp.serial;
+ completeSkinFences(device,1,&earlyFence);
+ check({{consumer}},true,queue);
+ completeSkinFences(device,1,&producerFence);
+ check({{consumer}},false,queue);
  submittedCommand(queue,first,true,epoch);
+ check({{consumer}},true,queue);
+ forgetSkinFences(device,1,&earlyFence);
+ completeSkinFences(device,1,&earlyFence);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,120,64);
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,119,1);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  check({{consumer}},true,queue);
  // Menu staging mappings have no access to this pose.
  tracker.mapped(9555,0,hostOutput.size(),hostOutput.data());
@@ -5383,6 +5424,9 @@ static void skinSubmissionTrial(){
  tracker.unmapped(9530);
  check({{consumer}},false,queue); // a short write window invalidates this pose
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.mapped(9530,120,hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9530);
  // Another frame has a different mapped range even while the previous command is in flight.
  check({{consumer}},true,queue);
  submittedCommand(queue,consumer);

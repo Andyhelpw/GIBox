@@ -426,6 +426,18 @@ int main(){
   probe.iniSkinRules[pc].push_back({1,0,3,-1});
   SkinHit ambiguous;probe.drawIndexed(1,3,1,0,0,0,&ambiguous);
   assert(!ambiguous&&probe.skinMisses[unsigned(SkinMiss::Ambiguous)]==1);
+  probe.iniSkinRules[pc].resize(1);
+  probe.iniSkinRules[pc][0].excludedFirst=std::make_shared<const std::set<uint32_t>>(std::set<uint32_t>{3});
+  probe.skinMods={"Synthetic"};probe.setSkinReplacement(true,true,{"Synthetic"});
+  probe.indexBound(2,16,1,0);
+  SkinHit hidden,normal,foreign,inactive;
+  probe.drawIndexed(1,3,1,0,0,0,&hidden);
+  probe.drawIndexed(1,3,1,3,0,0,&normal);
+  probe.drawIndexed(1,3,2,0,0,0,&foreign);
+  assert(hidden&&hidden.skipRemainder&&normal&&!normal.skipRemainder&&!foreign);
+  probe.setSkinReplacement(true,true,{});
+  probe.drawIndexed(1,3,1,0,0,0,&inactive);
+  assert(!inactive);
  }
  {Tracker gpu;gpu.allSkins=true;gpu.inspectResources=true;gpu.probeOnly=true;gpu.skinMods={"GPU"};gpu.setSkinReplacement(true,true,{"GPU"});
   const std::array<uint8_t,64> stagingBytes=[](){std::array<uint8_t,64> b{};for(unsigned i=0;i<b.size();i++)b[i]=uint8_t(i+19);return b;}();

@@ -905,6 +905,14 @@ struct Runtime::Impl {
      if(n){order+=" "+std::string(orderReasons[i])+"="+std::to_string(n);}
     }
     if(!order.empty()){log("vulkan-skin-order",order.substr(1));}
+    static constexpr const char* hostReasons[]={"untracked","wait","mapping","sync","fence"};
+    static_assert(std::size(hostReasons)==unsigned(vkcap::SkinHostReject::Total));
+    std::string hostDetail;
+    for(size_t i=0;i<std::size(hostReasons);++i){
+     const auto n=capture.skinHostFailures[i].load(std::memory_order_relaxed);
+     if(n)hostDetail+=" "+std::string(hostReasons[i])+"="+std::to_string(n);
+    }
+    if(!hostDetail.empty())log("vulkan-skin-host",hostDetail.substr(1));
     std::string branch;
     for(size_t i=0;i<std::size(vkcap::skinBranchNames);++i){
      const auto n=capture.skinBranchFailures[i].load(std::memory_order_relaxed);
@@ -1709,7 +1717,8 @@ struct Runtime::Impl {
   auto& pin=it->second;
   if(renderer)pin.renderers.insert_or_assign(renderer,load<Ptr>(renderer+0x10));
   if(id){
-   pin.earlyId=id;pin.earlyPrefab=where;pin.retry=0;
+   pin.earlyId=id;pin.earlyPrefab=where;pin.retry=0;pin.attempts=0;
+   pin.verified.clear();
    lodPinAt=0;
   }
   return true;
@@ -1721,7 +1730,14 @@ struct Runtime::Impl {
   try{
    auto type=managedName("MiHoYoLodLoader");pin(tmp,type);
    auto loader=e.call<Ptr>(abi::componentByName,go,type,Ptr(0));
-   if(!holdLod(loader,avatar,0,id))log("lod-early-wait",avatar+"：加载器尚未就绪，等待世界渲染器");
+   if(!holdLod(loader,avatar,0,id)){
+    log("lod-early-wait",avatar+"：加载器尚未就绪，等待世界渲染器");
+   }else if(lodGroupApi()&&lodHeldLevel(loader)==0){
+    // A pooled preview loader may still display its previous level while
+    // already requesting level zero. Do not wait for the next world tick.
+    const auto current=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0));
+    if(current>0&&current<=7)e.call<bool>(abi::lodImmediate,loader,false,Ptr(0));
+   }
   }catch(...){freeOwned(tmp);throw;}
   freeOwned(tmp);
  }
