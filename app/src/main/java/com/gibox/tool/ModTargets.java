@@ -24,7 +24,15 @@ public final class ModTargets {
         public final Set<String> kinds=new LinkedHashSet<>();
         public Target manual;
         public Collection<Target> display() {
-            return manual==null?Collections.unmodifiableSet(automatic):Collections.singleton(manual);
+            if(manual!=null)return Collections.singleton(manual);
+            // A character pack may also override equipment. Keep all evidence
+            // on disk, but don't list the same pack again as a standalone item.
+            if(automatic.size()>1){
+                Set<Target> characters=new LinkedHashSet<>();
+                for(Target t:automatic)if(t.id>=10000000&&"角色".equals(t.kind))characters.add(t);
+                if(!characters.isEmpty())return Collections.unmodifiableSet(characters);
+            }
+            return Collections.unmodifiableSet(automatic);
         }
     }
     private static final class Evidence {
