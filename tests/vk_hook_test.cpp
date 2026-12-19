@@ -1,4 +1,4 @@
-// The one-instruction redirect of vk_hook.cpp, checked as bytes on the host (the code is ARM64 and is not run here):
+// The one-instruction redirect of vk_hook.cpp, checked as bytes and on ARM64 with private test functions:
 // a [bti c] + b stub keeps its landing pad, its b goes to our page, our page goes on to the hook and back to the target;
 // both entries are ready before either stub is written.
 #include <array>
@@ -6164,15 +6164,86 @@ static void earlyPageTrial(uint32_t* code){
  assert(munmap(reserved,size_t(t.pageSize))==0);
  std::cout<<"Vulkan early reservation: PASS (no writes, unsupported layout, changed target, single ownership)\n";
 }
+#if defined(__aarch64__)
+using TestLookup=uintptr_t(*)(uintptr_t,uintptr_t);
+static TestLookup originalLookup;
+static uintptr_t framedLookup(uintptr_t a,uintptr_t b){return originalLookup(a,b)+7;}
+#endif
+static void framedLookupTrial(){
+ const size_t page=size_t(sysconf(_SC_PAGESIZE));
+ auto* code=static_cast<uint32_t*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
+ assert(code!=MAP_FAILED);
+ // A compiler frame with one call and no other work. Both functions here
+ // share our private test implementation of "return a+b", in opposite directions.
+ const std::array<uint32_t,5> frame={0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u};
+ std::copy(frame.begin(),frame.end(),code);
+ code[8]=0x8b010000u;code[9]=0xd65f03c0u;
+ std::copy(frame.begin(),frame.end(),code+16);code[18]=0x97fffff6u;
+ const auto targetAddress=reinterpret_cast<uintptr_t>(code+8);
+ const LoaderEntry gi(code),gd(code+16);
+ assert(gi.framed&&gd.framed&&gi.target==targetAddress&&gd.target==targetAddress);
+ assert(gi.site==reinterpret_cast<uintptr_t>(code+2)&&gd.site==reinterpret_cast<uintptr_t>(code+18));
+ for(size_t i=0;i<frame.size();++i){
+  const uint32_t before=code[i];
+  code[i]=i==2?0x14000006u:0xd503201fu;
+  assert(!LoaderEntry(code).site);
+  code[i]=before;
+ }
+ code[2]=0x94000000u;assert(!LoaderEntry(code).site);code[2]=frame[2];
+ auto* truncated=code+page/4-3;
+ std::copy_n(frame.begin(),3,truncated);
+ assert(mprotect(code+page/4,page,PROT_NONE)==0);
+ assert(!LoaderEntry(truncated).site);
+ InstallTrace trace;trace.debug=true;std::string why;
+ PageReservation stale;stale.reserve(code,code+16,true);assert(stale.page);
+ ++code[2];
+ assert(!stale.take(code,code+16,why,trace)&&std::string(trace.reservation)=="changed");
+ code[2]=frame[2];
+ PageReservation early;early.reserve(code,code+16,true);
+ auto* island=early.take(code,code+16,why,trace);assert(island);
+ assert(trace.describe().find("gipa_layout=frame-bl gdpa_layout=frame-bl")!=std::string::npos);
+ Redirect a,b;
+#if defined(__aarch64__)
+ void* replacement=reinterpret_cast<void*>(&framedLookup);
+#else
+ int dummy=0;void* replacement=&dummy;
+#endif
+ assert(prepare(gi,replacement,island,a,why)&&prepare(gd,replacement,island+8,b,why));
+ assert((a.jump&0xfc000000u)==0x94000000u&&target(a.jump,gi.site)==reinterpret_cast<uintptr_t>(island));
+ assert((b.jump&0xfc000000u)==0x94000000u&&target(b.jump,gd.site)==reinterpret_cast<uintptr_t>(island+8));
+ assert(isB(island[4])&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==targetAddress);
+ assert(isB(island[12])&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==targetAddress);
+ const int prior=patches;bool published=false;
+ code[20]=0;
+ assert(!patch(island,{&a,&b},why,trace,[&](){published=true;}));
+ assert(patches==prior&&!published&&code[2]==frame[2]);
+ code[20]=frame[4];
+ assert(patch(island,{&a,&b},why,trace,[&](){assert(patches==prior);published=true;}));
+ assert(published&&patches==prior+2);
+ for(size_t i:{0u,1u,3u,4u})assert(code[i]==frame[i]&&code[16+i]==frame[i]);
+#if defined(__aarch64__)
+ assert(mprotect(code,page,PROT_READ|PROT_EXEC)==0);
+ __builtin___clear_cache(reinterpret_cast<char*>(code),reinterpret_cast<char*>(code)+page);
+ for(auto* redirect:{&a,&b}){
+  originalLookup=reinterpret_cast<TestLookup>(redirect->original);
+  auto lookup=reinterpret_cast<TestLookup>(redirect->entry.address);
+  for(uintptr_t i=0;i<1024;i++)assert(lookup(i,3*i)==4*i+7);
+ }
+ std::cout<<"Vulkan ARM64 framed calls: PASS (2048 calls, arguments and return values)\n";
+#endif
+ assert(munmap(island,page)==0&&munmap(code,page*2)==0);
+ std::cout<<"Vulkan framed lookups: PASS (signed targets, balanced frame, truncated entry and stale reservation)\n";
+}
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
  earlyPageTrial(code);
- islandWindowTrial();InstallTrace trace;trace.debug=true;std::string why;uint32_t* island=islandNear(stub,plain,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
+ const LoaderEntry gi(code),gd(code+64);
+ islandWindowTrial();InstallTrace trace;trace.debug=true;std::string why;uint32_t* island=islandNear(gi,gd,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
  assert(trace.pageSize==long(page)&&trace.windowPages>0&&trace.scan.attempts+trace.probe.attempts>0);
- assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
+ assert(prepare(gi,&hook,island,a,why)&&prepare(gd,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
  assert(patch(island,{&a,&b},why,trace)&&patches==2&&a.original==island+4&&b.original==island+12);
  assert(code[0]==0xD503245Fu&&(code[1]&0xFC000000u)==0x14000000u&&target(code[1],stub+4)==reinterpret_cast<uintptr_t>(island));   // landing pad kept, b -> island
  uint64_t h;std::memcpy(&h,island+2,8);assert(island[0]==0x58000051u&&island[1]==0xD61F0220u&&h==reinterpret_cast<uint64_t>(&hook));   // ldr x17,#8; br x17; .quad hook
@@ -6180,12 +6251,14 @@ int main(){
  assert(a.what.find("入口 d503245f 14000400")==0&&a.what.find("+4 处的 b")!=std::string::npos);
  assert(target(code[64],plain)==reinterpret_cast<uintptr_t>(island+8)&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==plain+32&&b.what.find("+0 处的 b")!=std::string::npos);
  // Anything else is refused and left as it was.
- code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(reinterpret_cast<uintptr_t>(code+128),&hook,island+16,c,why)&&why.find("不是 [bti] + b 形式的入口，开头为 a9bf7bfd 910003fd")==0&&code[128]==0xA9BF7BFDu);
+ code[128]=0xA9BF7BFDu;code[129]=0x910003FDu;Redirect c;assert(!prepare(LoaderEntry(code+128),&hook,island+16,c,why)&&why.find("a9bf7bfd 910003fd")!=why.npos&&code[128]==0xA9BF7BFDu);
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
+ code[1]=gi.words[1];code[64]=gd.words[0];
  InstallTrace failed;failPatchAt=patches+1;
  assert(!patch(island,{&a,&b},why,failed));
  assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7 result=failure");
  failPatchAt=-1;
+ framedLookupTrial();
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION

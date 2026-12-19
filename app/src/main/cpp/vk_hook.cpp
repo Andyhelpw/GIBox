@@ -10,9 +10,8 @@
 // mapped with branch target checks, so an indirect branch may only land on a "bti" / "paciasp" instruction. Dobby
 // relocated the exported stub's direct "b" into the loader's internal GetInstanceProcAddr as "br x17", which lands on a
 // function only ever reached by direct branches: SIGILL ILL_ILLOPC at its first instruction, x17 = pc. Here exactly one
-// instruction of each stub is rewritten: its direct "b" becomes a direct "b" into a page of ours within 128 MiB, which
-// goes on to the wrapper; the original target is reached from that page by a direct "b" too. A stub of another shape is
-// left alone and its first words are logged.
+// instruction of each stub is rewritten. Preserve a tail branch as B or a framed call as BL so the loader still
+// restores its own frame. The original target is reached from the shared page by a direct B in both cases.
 #include "vk_capture.hpp"
 #include "dobby.h"
 #include <algorithm>
@@ -15346,7 +15345,55 @@ bool isB(uint32_t w){return (w&0xFC000000u)==kB;}
 bool isLanding(uint32_t w){return w==0xD503245Fu||w==0xD503249Fu||w==0xD50324DFu||w==0xD503233Fu;}   // bti c / j / jc, paciasp
 uintptr_t bTarget(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000){imm-=0x04000000;}return uintptr_t(int64_t(at)+imm*4);}
 bool bTo(uintptr_t from,uintptr_t to,uint32_t& out){int64_t d=int64_t(to)-int64_t(from);if(d%4||d<-(int64_t(1)<<27)||d>=(int64_t(1)<<27))return false;out=kB|(uint32_t(d/4)&0x03FFFFFFu);return true;}
-std::string instructionWords(uintptr_t at){char b[64];uint32_t w[3];std::memcpy(w,reinterpret_cast<const void*>(at),12);std::snprintf(b,sizeof b,"%08x %08x %08x",w[0],w[1],w[2]);return b;}
+// The two Vulkan lookups are forwarding functions. Accept a call only when
+// the entire frame is balanced and the return value passes through untouched.
+struct LoaderEntry {
+ uintptr_t address=0,site=0,target=0;
+ std::array<uint32_t,5> words{};
+ size_t count=0;
+ bool framed=false;
+ const char* layout="unsupported";
+ explicit LoaderEntry(const void* entry=nullptr){
+  address=reinterpret_cast<uintptr_t>(entry);
+  if(!address||address%4)return;
+  const long page=sysconf(_SC_PAGESIZE);
+  if(page<=0)return;
+  // Never read through a page boundary on an unknown or truncated entry.
+  const size_t available=(size_t(page)-address%size_t(page))/4;
+  count=std::min<size_t>(3,available);
+  std::memcpy(words.data(),entry,count*4);
+  size_t index=0;
+  if(isB(words[0]))layout="b";
+  else if(isLanding(words[0])&&isB(words[1])){layout="landing-b";index=1;}
+  else if(words[0]==0xa9bf7bfdu&&words[1]==0x910003fdu){
+   // stp x29,x30,[sp,#-16]! / mov x29,sp / bl / ldp x29,x30,[sp],#16 / ret
+   if(available<words.size()){layout="frame-truncated";return;}
+   count=words.size();
+   std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,8);
+   if((words[2]&0xfc000000u)!=0x94000000u){layout="frame-call-mismatch";return;}
+   if(words[3]!=0xa8c17bfdu||words[4]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+   index=2;framed=true;layout="frame-bl";
+  }else return;
+  const uintptr_t branch=address+4*index;
+  target=bTarget(words[index],branch);
+  if(!target||(target>=address&&target<address+4*(framed?count:index+1))){
+   layout="invalid-target";return;
+  }
+  site=branch;
+ }
+ bool unchanged()const{
+  return site&&std::memcmp(words.data(),reinterpret_cast<const void*>(address),count*4)==0;
+ }
+ std::string describe()const{
+  std::string result;
+  for(size_t i=0;i<count;i++){
+   char word[12];std::snprintf(word,sizeof word,"%08x",words[i]);
+   if(i)result+=' ';
+   result+=word;
+  }
+  return result;
+ }
+};
 // The two loader stubs share one page. Both entry branches and both returns
 // must fit a signed imm26 scaled by four, including each slot's offset.
 struct IslandWindow {
@@ -15355,12 +15402,6 @@ struct IslandWindow {
   constexpr int64_t reach=int64_t(1)<<27;
   low=std::max({low,site-reach-slot,target-reach+4-slot-16});
   high=std::min({high,site+reach-4-slot,target+reach-slot-16});
- }
- void includeStub(uintptr_t at,unsigned slot){
-  uint32_t first;std::memcpy(&first,reinterpret_cast<void*>(at),4);
-  const uintptr_t site=isB(first)?at:at+4;
-  uint32_t insn;std::memcpy(&insn,reinterpret_cast<void*>(site),4);
-  intersect(site,bTarget(insn,site),slot);
  }
 };
 // One debug summary per install. Do not retain map lines, paths or process addresses.
@@ -15417,6 +15458,7 @@ struct InstallTrace {
  const char* stage="dlopen";
  const char* gipa="pending";
  const char* gdpa="pending";
+ const char *instanceLayout=nullptr,*deviceLayout=nullptr;
  long pageSize=0;
  size_t windowPages=0;
  bool debug=false;
@@ -15431,6 +15473,7 @@ struct InstallTrace {
  std::string describe(bool installed=false)const{
   std::ostringstream out;
   out<<"stage="<<(installed?"ready":stage)<<" gipa="<<gipa<<" gdpa="<<gdpa;
+  if(instanceLayout&&deviceLayout)out<<" gipa_layout="<<instanceLayout<<" gdpa_layout="<<deviceLayout;
   if(pageSize){
    out<<" page="<<pageSize<<" window_pages="<<windowPages;
    window.describe(out,windowPages);
@@ -15489,14 +15532,15 @@ void measureWindow(uintptr_t first,uintptr_t last,size_t page,WindowStats& stats
   visitIslandGaps(maps,first,last,page,stats,[](uintptr_t){return false;},true);
  }catch(const std::exception&){stats.mapsState="read-failed";}
 }
-uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& trace,bool reserveOnly=false){
+uint32_t* islandNear(const LoaderEntry& gi,const LoaderEntry& gd,std::string& note,InstallTrace& trace,bool reserveOnly=false){
+ if(!gi.site||!gd.site){note="Vulkan 查询入口结构不支持";return nullptr;}
  trace.stage="page-size";
  const long size=sysconf(_SC_PAGESIZE);
  trace.pageSize=size;
  if(size<64||(size&(size-1))){note="系统页大小无效 "+std::to_string(size);return nullptr;}
  const size_t page=size;
  trace.stage="common-window";
- IslandWindow window;window.includeStub(gi,0);window.includeStub(gd,32);
+ IslandWindow window;window.intersect(gi.site,gi.target,0);window.intersect(gd.site,gd.target,32);
  const uintptr_t first=(uintptr_t(window.low)+page-1)&~uintptr_t(page-1);
  note="页大小 "+std::to_string(page);
  if(window.high<int64_t(first)){note+="，两个入口没有共同可达页";return nullptr;}
@@ -15528,7 +15572,7 @@ uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& t
  // Only the normal installation runs the fallback probes.
  if(reserveOnly)return nullptr;
  pass=&trace.probe;
- const uintptr_t center=gi&~uintptr_t(page-1);
+ const uintptr_t center=gi.address&~uintptr_t(page-1);
  for(uintptr_t delta=page;delta<(1u<<27);delta+=2u<<20){
   if(center>=delta&&center-delta>=first&&center-delta<=last&&tryPage(center-delta))return result;
   if(center+delta>=first&&center+delta<=last&&tryPage(center+delta))return result;
@@ -15538,18 +15582,12 @@ uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& t
  note+="，尝试 "+std::to_string(attempts)+"，返回范围外 "+std::to_string(outside)+"，最后 mmap errno "+std::to_string(error);
  return nullptr;
 }
-bool loaderShape(const void* at){
- uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);
- return isB(w0)||(isLanding(w0)&&isB(w1));
-}
 // Loader runs both JNI calls on the same worker. Keep the library alive and
 // reserve only a writable page. No dispatch state or code is changed here.
 struct PageReservation {
  using Clock=std::chrono::steady_clock;
  void* library=nullptr;
- void* instance=nullptr;
- void* device=nullptr;
- std::array<uint32_t,4> signature{};
+ LoaderEntry instance,device;
  uint32_t* page=nullptr;
  InstallTrace snapshot;
  std::string note;
@@ -15566,18 +15604,18 @@ struct PageReservation {
   if(page){munmap(page,size_t(snapshot.pageSize));page=nullptr;}
  }
  void reserve(void* gi,void* gd,bool debug){
-  instance=gi;device=gd;
   if(!gi||!gd){outcome="lookup-failed";return;}
-  if(!loaderShape(gi)||!loaderShape(gd)){outcome="unsupported";return;}
-  std::memcpy(signature.data(),gi,8);std::memcpy(signature.data()+2,gd,8);
+  instance=LoaderEntry(gi);device=LoaderEntry(gd);
+  if(!instance.site||!device.site){outcome="unsupported";return;}
+  snapshot.instanceLayout=instance.layout;snapshot.deviceLayout=device.layout;
   snapshot.debug=debug;
-  page=islandNear(reinterpret_cast<uintptr_t>(gi),reinterpret_cast<uintptr_t>(gd),note,snapshot,true);
+  page=islandNear(instance,device,note,snapshot,true);
   outcome=page?"reserved":"miss";
   finished=Clock::now();
  }
  uint32_t* take(void* gi,void* gd,std::string& info,InstallTrace& trace){
-  const bool same=page&&gi==instance&&gd==device&&
-   !std::memcmp(signature.data(),gi,8)&&!std::memcmp(signature.data()+2,gd,8);
+  const bool same=page&&reinterpret_cast<uintptr_t>(gi)==instance.address&&reinterpret_cast<uintptr_t>(gd)==device.address&&
+   instance.unchanged()&&device.unchanged();
   if(same){
    info=note;
    const bool debug=trace.debug;
@@ -15594,27 +15632,44 @@ struct PageReservation {
  }
 };
 thread_local std::unique_ptr<PageReservation> pendingPage;
-// The stub at `at`: [landing pad] b target. Fills island[0..4]: ldr x17, #8; br x17; .quad hook (where the stub's "b"
-// will go), then "b target" (the original, returned). The page must be writable; nothing in the stub is written here:
-// `site` and `jump` are the stub's branch and its new encoding, written by patch() once every entry is ready.
-struct Redirect {uintptr_t site=0;uint32_t jump=0;void* original=nullptr;std::string what;};
-bool prepare(uintptr_t at,void* hook,uint32_t* island,Redirect& r,std::string& why){uint32_t w0,w1;std::memcpy(&w0,reinterpret_cast<const void*>(at),4);std::memcpy(&w1,reinterpret_cast<const void*>(at+4),4);
- uintptr_t site=0;if(isB(w0))site=at;else if(isLanding(w0)&&isB(w1))site=at+4;const std::string before=instructionWords(at);
- if(!site){why="不是 [bti] + b 形式的入口，开头为 "+before;return false;}uint32_t insn;std::memcpy(&insn,reinterpret_cast<const void*>(site),4);uintptr_t target=bTarget(insn,site);
- uint32_t back,jump;if(!bTo(reinterpret_cast<uintptr_t>(island+4),target,back)||!bTo(site,reinterpret_cast<uintptr_t>(island),jump)){why="GIBox 的页超出跳转范围";return false;}
+// The original call path always tail-branches to the saved callee. A framed
+// wrapper must retain BL at its call site to return through its own epilogue.
+struct Redirect {
+ LoaderEntry entry;
+ uint32_t jump=0;
+ void* original=nullptr;
+ std::string what;
+};
+bool prepare(const LoaderEntry& entry,void* hook,uint32_t* island,Redirect& r,std::string& why){
+ if(!entry.site){why="不支持的 Vulkan 入口 "+entry.describe();return false;}
+ uint32_t back,jump;
+ if(!bTo(reinterpret_cast<uintptr_t>(island+4),entry.target,back)||
+    !bTo(entry.site,reinterpret_cast<uintptr_t>(island),jump)){why="GIBox 的页超出跳转范围";return false;}
+ if(entry.framed)jump|=0x80000000u;
  island[0]=kLdrX17;island[1]=kBrX17;uint64_t h=reinterpret_cast<uint64_t>(hook);std::memcpy(island+2,&h,8);island[4]=back;
- char b[128];std::snprintf(b,sizeof b,"入口 %s，+%u 处的 b 改经 0x%lx",before.c_str(),unsigned(site-at),static_cast<unsigned long>(reinterpret_cast<uintptr_t>(island)));
- r.site=site;r.jump=jump;r.original=island+4;r.what=b;return true;}
+ char b[160];std::snprintf(b,sizeof b,"入口 %s，+%u 处的 %s 改经 0x%lx",entry.describe().c_str(),
+  unsigned(entry.site-entry.address),entry.framed?"bl":"b",static_cast<unsigned long>(reinterpret_cast<uintptr_t>(island)));
+ r.entry=entry;r.jump=jump;r.original=island+4;r.what=b;return true;
+}
 // Our page executable, then each stub's branch rewritten (4 bytes, one aligned store).
-bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why,InstallTrace& trace){
+bool patch(uint32_t* island,std::initializer_list<Redirect*> rs,std::string& why,InstallTrace& trace,
+           const std::function<void()>& publish={}){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));void* p=reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(island)&~uintptr_t(page-1));
+ trace.stage="recheck";
+ for(auto* r:rs){
+  if(!r->entry.unchanged()){
+   (r==*rs.begin()?trace.gipa:trace.gdpa)="changed";
+   why="Vulkan 查询入口发生变化，未写入";return false;
+  }
+ }
  trace.stage="mprotect";
  if(mprotect(p,page,PROT_READ|PROT_EXEC)!=0){trace.protectError=errno;why="GIBox 页的 mprotect 失败";return false;}
  __builtin___clear_cache(static_cast<char*>(p),static_cast<char*>(p)+page);
+ if(publish)publish();
  trace.stage="patch";
  for(auto* r:rs){
   auto& status=(r==*rs.begin()?trace.gipa:trace.gdpa);
-  trace.patchResult=DobbyCodePatch(reinterpret_cast<void*>(r->site),reinterpret_cast<uint8_t*>(&r->jump),4);
+  trace.patchResult=DobbyCodePatch(reinterpret_cast<void*>(r->entry.site),reinterpret_cast<uint8_t*>(&r->jump),4);
   if(trace.patchResult!=0){status="failed";why="写入入口跳转失败";return false;}
   status="patched";
  }
@@ -18537,28 +18592,34 @@ static bool installLoader(std::string& detail,InstallTrace& trace,PageReservatio
 #endif
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
  trace.stage="shape";
- const bool giShape=loaderShape(gipa),gdShape=loaderShape(gdpa);
- trace.gipa=giShape?"checked":"unsupported";trace.gdpa=gdShape?"checked":"unsupported";
- if(!giShape||!gdShape){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
+ const LoaderEntry instance(gipa),device(gdpa);
+ trace.instanceLayout=instance.layout;trace.deviceLayout=device.layout;
+ trace.gipa=instance.site?"checked":"unsupported";trace.gdpa=device.site?"checked":"unsupported";
+ if(!instance.site||!device.site||instance.site==device.site){
+  detail="libvulkan.so 查询入口不兼容（vkGetInstanceProcAddr "+instance.describe()+"，vkGetDeviceProcAddr "+device.describe()+"），未写入";
+  vkcap::tracker().installed(false,detail);return false;
+ }
  std::string pageInfo;
  uint32_t* island=early?early->take(gipa,gdpa,pageInfo,trace):nullptr;
- if(!island)island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo,trace);
+ if(!island)island=islandNear(instance,device,pageInfo,trace);
  if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，"+pageInfo+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  auto releasePage=[size=size_t(trace.pageSize)](uint32_t* p){munmap(p,size);};
  std::unique_ptr<uint32_t,decltype(releasePage)> unused(island,releasePage);
  Redirect gi,gd;std::string why;
  trace.stage="prepare";
- const bool giReady=prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why);
+ const bool giReady=prepare(instance,reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why);
  trace.gipa=giReady?"prepared":"failed";
- const bool gdReady=giReady&&prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why);
+ const bool gdReady=giReady&&prepare(device,reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why);
  if(giReady)trace.gdpa=gdReady?"prepared":"failed";
  if(!gdReady){
   detail=why+"，未写入";vkcap::tracker().installed(false,detail);return false;}
- instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
- vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
- // Once patching starts a partial installation may still need the page.
- unused.release();
- if(!patch(island,{&gi,&gd},why,trace)){detail=why;vkcap::tracker().installed(false,detail);return false;}
+ auto publish=[&](){
+  // After both checks and RX permission, but before either lookup can reach the wrapper.
+  instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
+  vkcap::tracker().installed(true,"");
+  unused.release(); // A partial installation may still need this page.
+ };
+ if(!patch(island,{&gi,&gd},why,trace,publish)){detail=why;vkcap::tracker().installed(false,detail);return false;}
  detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
 bool install(std::string& detail,std::string* installDebug){
  InstallTrace trace;trace.debug=installDebug!=nullptr;
