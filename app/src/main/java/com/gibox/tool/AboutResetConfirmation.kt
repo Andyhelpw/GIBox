@@ -105,7 +105,7 @@ internal fun AboutResetConfirmation(
 }
 
 @Composable
-private fun ResetAction(modifier: Modifier, text: String, surface: Color, ink: Color,
+internal fun ResetAction(modifier: Modifier, text: String, surface: Color, ink: Color,
     enabled: Boolean, click: () -> Unit) {
     val source = remember { MutableInteractionSource() }
     Box(modifier.heightIn(min = CouiDialogDefaults.buttonHeight)

@@ -39,10 +39,19 @@ public final class ConversionTest {
             check(GpuTextures.astcBlock(GpuTextures.COLOR,GpuTextures.DEFAULT_COMPRESSION)==6);
             check(GpuTextures.astcBlock(GpuTextures.NORMAL,GpuTextures.DEFAULT_COMPRESSION)==4);
             check(GpuTextures.astcBlock(GpuTextures.UI,GpuTextures.DEFAULT_COMPRESSION)==4);
+            List<Integer> levels=GpuTextures.COMPRESSION_LEVELS;
+            check(levels.size()==8&&levels.get(0)==0&&levels.get(levels.size()-1)==100);
+            check(levels.contains(GpuTextures.DEFAULT_COMPRESSION));
+            check(GpuTextures.compressionStep(5)==GpuTextures.compressionStep(10));
+            for(int step=0;step<levels.size();step++){
+                check(GpuTextures.compressionStep(levels.get(step))==step);
+                if(step>0)check(levels.get(step)>levels.get(step-1));
+            }
             for(int role=0;role<=3;role++){
                 int prev=0;
                 for(int rate=0;rate<=100;rate++){
                     int side=GpuTextures.astcBlock(role,rate);
+                    check(side==GpuTextures.astcBlock(role,levels.get(GpuTextures.compressionStep(rate))));
                     check(side>=prev&&side<=(role==GpuTextures.COLOR?12:6));
                     check((side==0)==(role==GpuTextures.EXACT||rate==0));
                     prev=side;

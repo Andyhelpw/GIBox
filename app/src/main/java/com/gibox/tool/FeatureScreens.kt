@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -195,36 +196,57 @@ internal fun SettingsScreen(state: AppState, target: String?) {
 @Composable
 private fun TextureCompressionRow(state: AppState, target: String?) {
     val title = "自定义贴图压缩率"
+    val levels = GpuTextures.COMPRESSION_LEVELS
+    val savedStep = GpuTextures.compressionStep(state.textureCompression)
     var open by rememberSaveable { mutableStateOf(false) }
-    var draft by rememberSaveable { mutableStateOf(state.textureCompression) }
+    var step by rememberSaveable { mutableStateOf(savedStep) }
+    var confirmReset by rememberSaveable { mutableStateOf(false) }
+    val draft = levels[step]
     fun label(rate: Int) = if (rate == GpuTextures.DEFAULT_COMPRESSION) "$rate%（默认）" else "$rate%"
-    ActionRow(title, label(state.textureCompression), showNext = true, modifier = focusRow(title, target)) {
-        draft = state.textureCompression
+    ActionRow(title, label(levels[savedStep]), showNext = true, modifier = focusRow(title, target)) {
+        step = savedStep
+        confirmReset = false
         open = true
     }
     if (!hasBeenShown(open)) return
     Dialog(
-        visible = open, title = title, placement = CouiDialogPlacement.Center, material = dialogMaterial(),
+        visible = open && !confirmReset, title = title, placement = CouiDialogPlacement.Bottom, material = dialogMaterial(),
         onDismissRequest = { open = false },
         confirmAction = primaryDialogAction("确定") { state.saveTextureCompression(draft); open = false },
-        dismissAction = CouiDialogAction("重置", {
-            state.saveTextureCompression(GpuTextures.DEFAULT_COMPRESSION)
-            open = false
-        }),
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.contentPadding)
             .padding(bottom = CouiDialogDefaults.messageBottom)) {
             Text(text = label(draft), kind = CouiTextKind.ItemTitle)
-            Slider(modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
-                value = draft.toFloat(), valueRange = 0f..100f, steps = 99,
-                onValueChange = { draft = it.roundToInt().coerceIn(0, 100) })
+            Slider(modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = title
+                stateDescription = label(draft)
+            }, value = step.toFloat(), valueRange = 0f..levels.lastIndex.toFloat(),
+                steps = levels.size - 2, showTickMarks = false,
+                onValueChange = { step = it.roundToInt().coerceIn(levels.indices) })
             val color = GpuTextures.astcBlock(GpuTextures.COLOR, draft)
             val detail = GpuTextures.astcBlock(GpuTextures.NORMAL, draft)
             val mode = if (draft == 0) "关闭额外 ASTC 压缩" else "颜色 ${color}×$color　法线与界面 ${detail}×$detail"
             Text(text = "$mode\n导入或重新转换 MOD 后生效", kind = CouiTextKind.ItemSummary,
                 color = CouiTheme.colorScheme.onSurfaceVariant)
         }
+        ResetAction(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.buttonEdgePadding),
+            text = "重置", surface = CouiTheme.colorScheme.onSurface.copy(alpha = .08f),
+            ink = CouiDialogDefaults.themeColors().action, enabled = open && !confirmReset,
+        ) { confirmReset = true }
     }
+    if (!hasBeenShown(confirmReset)) return
+    Dialog(
+        visible = open && confirmReset, placement = CouiDialogPlacement.Bottom, material = dialogMaterial(),
+        title = "是否要重置", message = "请选择下方的操作",
+        onDismissRequest = { confirmReset = false },
+        dismissAction = CouiDialogAction("取消", { confirmReset = false }),
+        confirmAction = primaryDialogAction("确定") {
+            state.saveTextureCompression(GpuTextures.DEFAULT_COMPRESSION)
+            confirmReset = false
+            open = false
+        },
+    )
 }
 
 private fun exportPublicZip(context: Context, pkg: String, createMod: Boolean): String {

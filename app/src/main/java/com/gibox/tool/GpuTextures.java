@@ -11,7 +11,19 @@ final class GpuTextures {
     static final int MODEL_VERSION=2;
     static final int COLOR=0,NORMAL=1,EXACT=2,UI=3;
     static final int DEFAULT_COMPRESSION=50;
+    static final List<Integer> COMPRESSION_LEVELS=Collections.unmodifiableList(
+        Arrays.asList(0,10,30,DEFAULT_COMPRESSION,70,80,90,100));
     private GpuTextures() {}
+
+    // Old preferences stored arbitrary percentages. Match both footprints, not the nearest label.
+    static int compressionStep(int rate) {
+        int color=astcBlock(COLOR,rate),detail=astcBlock(NORMAL,rate);
+        for(int i=0;i<COMPRESSION_LEVELS.size();i++){
+            int level=COMPRESSION_LEVELS.get(i);
+            if(astcBlock(COLOR,level)==color&&astcBlock(NORMAL,level)==detail)return i;
+        }
+        throw new IllegalStateException("缺少对应的贴图压缩档位");
+    }
 
     // ASTC bitrate is selected by block footprint. Preserve the old 6/4 defaults,
     // keep data maps exact and limit the coarser footprints to colour images.
