@@ -3555,7 +3555,9 @@ static void tintTrial(){
 hash = 12345678
 match_priority = 1
 handling = skip
-drawindexed = auto
+if first_index != 36
+ drawindexed = auto
+endif
 [TextureOverrideSurface]
 hash = 12345678
 match_first_index = 0
@@ -3573,6 +3575,15 @@ match_first_index = 27
 ib = ResourceMesh
 drawindexed = 3,0,0
 ib = null
+[TextureOverrideConditional]
+hash = 12345678
+match_first_index = 36
+ib = ResourceMesh
+if index_count == 9
+ drawindexed = 3,0,0
+else if index_count == 6
+ drawindexed = 0,0,0
+endif
 [ResourceMesh]
 [ResourcePaint]
 )ini"});
@@ -3581,7 +3592,7 @@ ib = null
   migoto::Engine definitions;
   definitions.load({{"",spec->files[0].text}},true);
   auto starts=ms::vkhook::unpackedSkinSegments(definitions,hash);
-  assert(starts.erase(0)&&starts==std::set<uint32_t>({18,27}));
+  assert(starts.erase(0)&&starts==std::set<uint32_t>({18,27,36}));
   profile.logic=spec;profile.logicPasses.resize(1);
   profile.logicPasses[0].pass=&spec->passes.front();
   ms::vkcap::SkinHit missing{1,0,18,9,hash,false,true};
@@ -3592,9 +3603,15 @@ ib = null
   assert(!tintDraw(c,0,missing).skip);
   missing.first=27;
   assert(!tintDraw(c,0,missing).skip);
+  missing.first=36;
+  assert(tintDraw(c,0,missing).skip);
+  missing.count=3;
+  assert(tintDraw(c,0,missing).skip);
+  missing.count=9;
+  assert(!tintDraw(c,0,missing).skip);
   dev.logic.erase(profile.logic.get());
   profile.logic.reset();profile.logicPasses.clear();
-  std::cout<<"Vulkan split IB: PASS (live null, conditional fallback, earlier draw preserved)\n";
+  std::cout<<"Vulkan split IB: PASS (null, zero and absent draws, live conditional fallback, earlier draw preserved)\n";
  }
  {
   auto shifted=[&]{return tintDraw(c,0,{1,0},0,nullptr,1,{},true,&position);};

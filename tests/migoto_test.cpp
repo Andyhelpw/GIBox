@@ -353,6 +353,16 @@ draw = 3, 6
  CHECK(disabled.draws.size()==3&&!disabled.draws[0].shaderRegex.hsvEnabled());
 }
 static void publicComponents(){
+ {
+  Engine key;
+  key.load({{"","[Constants]\nglobal $active = 0\n[KeyOption]\nkey = x\ntype = cycle\n"
+               "global $active\n$active = 0,1\n[TextureOverridePaint]\nhash = 11\ndrawindexed = 0\nthis = ResourcePaint\n[ResourcePaint]\n"}},true);
+  key.start();
+  CHECK_EQ(key.diag.count(Diagnostic::Warning),size_t(0));
+  CHECK(key.diag.count(Diagnostic::Notice)>=2&&key.keys.size()==1);
+  auto result=key.draw(drawOf({{"ps-t0",Ref::game(0x11)}},{"ps-t0"}));
+  CHECK(!result.unsupported&&!result.skip&&result.draws.empty()&&result.bindings.at("ps-t0").kind==Ref::Mod);
+ }
  const std::vector<IniFile> files{
   {"","[TextureOverrideGood]\nhash = 11\nrun = CommandList\\Public\\First\n"
       "[TextureOverrideMissingFilter]\nhash = 12\nrun = CommandList\\Public\\Filter\n"

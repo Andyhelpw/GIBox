@@ -330,6 +330,36 @@ public final class CompatibilityTest {
             ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
         }
     }
+    private static void conditionalMaterialDraws(File base)throws Exception{
+        // Sixteen independent toggles, but only two source ranges and no default Body draw.
+        StringBuilder switches=new StringBuilder(),condition=new StringBuilder();
+        for(int i=0;i<16;i++){
+            switches.append("\n[KeyChoice").append(i).append("]\nkey = ").append((char)('A'+i))
+                .append("\ntype = cycle\n$v").append(i).append(" = 0,1\n");
+            if(i!=0)condition.append(" || ");
+            condition.append("$v").append(i).append(" == 1");
+        }
+        String text=GimiPatternsTest.ini(GimiPatternsTest.varDecls(16),"","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","ps-t0 = ResourceCitlaliHeadDiffuse\nrun = CommandList\\TexFx\\T.1\ndrawindexed = 3,0,0\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\nrun = CommandList\\global\\ORFix\\NNFix\n"
+                +"if "+condition+"\ndrawindexed = 3,0,0\nelse\ndrawindexed = 0\nendif\n")+switches;
+        File src=GimiPatternsTest.mod(base,"conditional-materials",text),out=new File(base,"conditional-materials-out");
+        ModelConverter.Options options=new ModelConverter.Options().variants(true);
+        options.indexedVulkan=options.resourceOnly=true;
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,0,options,DECODE,log);
+        Map<String,Object> part=Fixtures.part(out,0);
+        ok(part.containsKey("runtimeDraws")&&!log.toString().contains("只用初始值"),"material calls should not force enumeration: "+log);
+        Json.arr(part.get("runtimeDraws"),"both geometry ranges",2,2);
+        Json.arr(part.get("sourceDraws"),"both source segments",2,2);
+        Map<String,Object> fields=Json.obj(Json.obj(Fixtures.manifest(out).get("logic"),"logic").get("fields"),"fields");
+        ok(Json.obj(fields.get("CitlaliBody"),"conditional fields").containsKey("mat-nn-color"),
+            "non-default material snapshots must be available to the live INI");
+        ok(Fixtures.draws(out,0,new HashMap<>()).size()==1,"conditional segment is hidden at startup");
+        GimiPatternsTest.put(src,"Citlali.ini",text+"\n[CommandList\\TexFx\\T.1]\ndrawindexed = 3,0,0\n");
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a local list can draw and cannot be projected as a material call");
+    }
     private static void staticBackend(File base)throws Exception{
         if(nativeChecker==null)return;ModelConverter.CoreDraws core=r->runNative("--draws",r,base);
         String text=GimiPatternsTest.ini("global $x = 0\n","","","");File src=GimiPatternsTest.mod(base,"backend",text);
@@ -1074,7 +1104,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

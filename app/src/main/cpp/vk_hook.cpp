@@ -14307,7 +14307,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  draw.call={{"first_index",float(hit.first)},{"index_count",float(hit.count)},{"instance_count",float(instanceCount)},{"first_instance",float(firstInstance)}};
  if(source){draw.call.emplace("vertex_count",float(source->vertices));}
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
- auto result=driver.drawLive(match.pass->name,draw,&undo,hit.nullIndexOnly);
+ auto result=driver.drawLive(match.pass->name,draw,&undo,hit.emptySegmentOnly);
  if(deferredPose&&!result.dispatches.empty()&&!gpuCmdDispatchIndirect.load()){
   T().noteSkinBranch(skinBranchBit(SkinBranch::Compute));return {};
  }
@@ -14484,7 +14484,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
-   if(shared.nullIndexOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
+   if(shared.emptySegmentOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
    if(profile.logic&&profile.logic->driven&&!live)return;
    if(!T().skinActive(shared.profile)&&profile.rigid)return;
    if(shared.slot>=profile.mesh->slots.size()||!state.index||(!state.vertex[0]&&!(live&&profile.rigid))){miss(SkinMiss::Resources);return;}

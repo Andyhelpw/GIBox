@@ -167,7 +167,7 @@ struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
  std::optional<uint32_t> iniHash{};
  bool skipRemainder=false;
- bool nullIndexOnly=false;
+ bool emptySegmentOnly=false;
  explicit operator bool()const{return profile!=~0u;}
 };
 struct SkinRoute {uint32_t hash=0,total=0;unsigned profile=0;std::vector<std::pair<uint32_t,uint32_t>> ranges;bool pcRule=false;};
@@ -3127,7 +3127,7 @@ public:
    if(conflict){*skin={};noteSkinMiss(SkinMiss::Ambiguous);}
    else if(!*skin){
     if(remainderConflict||unpackedConflict||(unpacked&&remainder))noteSkinMiss(SkinMiss::Ambiguous);
-    else if(unpacked&&!compatibility&&!compatConflict){*skin=unpacked;skin->nullIndexOnly=true;}
+    else if(unpacked&&!compatibility&&!compatConflict){*skin=unpacked;skin->emptySegmentOnly=true;}
     else if(remainder&&!compatibility&&!compatConflict){*skin=remainder;skin->skipRemainder=true;}
     else if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
     else if(compatConflict)noteSkinMiss(SkinMiss::Ambiguous);

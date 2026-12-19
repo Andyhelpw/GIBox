@@ -2395,6 +2395,12 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
  auto dk=drawKinds.find(key);
+ // XXMI requires three arguments here. Discard the incomplete zero-count
+ // placeholder with a diagnostic, without rejecting the rest of the file.
+ if(key=="drawindexed"&&val=="0"){
+  diag.add(Diagnostic::Notice,where,"已忽略缺少起点和基准顶点的零索引绘制");
+  return true;
+ }
  if(dk!=drawKinds.end()){auto c=std::make_shared<DrawCmd>();c->type=key;c->where=where;c->line=line.raw;
   if(key=="draw"&&val=="from_caller")c->fromCaller=true;else if((key=="draw"||key=="drawindexed"||key=="drawindexedinstanced")&&val=="auto")c->automatic=true;
   else if(dk->second){size_t start=0;for(;;){size_t comma=val.find(',',start);c->args.push_back(expression(val.substr(start,comma==std::string::npos?std::string::npos:comma-start),ns,&scope,true));

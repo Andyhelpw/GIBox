@@ -2362,7 +2362,10 @@ public final class ModelConverter {
         // Layer-only packages discover their first IB during the transparency probe.
         String commonSkin=multiple?null:addSkinInput(L,skinPasses,skinInputs,hash,slot);
         Map<String,Set<String>> captured=new HashMap<>();
-        for(List<Draw> draws:L.drawn)for(Draw row:draws){
+        // A material snapshot may only exist on a non-default branch.
+        List<List<Draw>> materialDraws=new ArrayList<>(L.drawn);
+        materialDraws.add(ini.runtimeDraws);
+        for(List<Draw> draws:materialDraws)for(Draw row:draws){
             Set<String> used=captured.computeIfAbsent(row.part,k->new TreeSet<>());
             for(String field:MATERIAL_FIELDS)if(row.bindings.containsKey(field))used.add(field);
         }
@@ -2818,9 +2821,19 @@ public final class ModelConverter {
                 String[] pair=kv(line);if(pair==null)return null;
                 String command=pair[0];
                 boolean conditional=!branches.isEmpty();
-                if(command.equals("drawindexed")||command.equals("drawindexedinstanced")){
-                    boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
-                    if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
+                boolean draw=command.equals("drawindexed")||command.equals("drawindexedinstanced");
+                if(draw||command.equals("run")){
+                    if(draw){
+                        if(command.equals("drawindexed")&&pair[1].equals("0"))continue;
+                        boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
+                        if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
+                    }else{
+                        // Flush the bindings at the material call, before later assignments
+                        // can change them. Unknown or local lists may issue their own draws.
+                        String target=lower(pair[1]);
+                        if(conditional||ini.sections.containsKey(target)||
+                           (!MATERIAL_CALLS.containsKey(target)&&!texFxTransparency(target)))return null;
+                    }
                     if(bindings.containsValue("")||!bindings.keySet().containsAll(emitted.keySet()))return null;
                     for(Map.Entry<String,String> bind:bindings.entrySet()){
                         if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
@@ -2840,7 +2853,7 @@ public final class ModelConverter {
                     conditionalGeometry|=conditional;
                     continue;
                 }else if(command.startsWith("draw")&&(!command.equals("draw")||indexed||conditional)
-                         ||command.startsWith("pre ")||command.startsWith("post ")||command.equals("run")||
+                         ||command.startsWith("pre ")||command.startsWith("post ")||
                          (conditional&&(binding(command)||command.startsWith("resource")||command.equals("hash")||command.startsWith("match_"))))return null;
                 projection.lines.add(line);
             }

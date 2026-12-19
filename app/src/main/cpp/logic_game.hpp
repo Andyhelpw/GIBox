@@ -160,7 +160,7 @@ public:
  void useRelated(const std::string& name,const RelatedDraw& related){
   liveBindings[name]=related.original;
   current[name].bindings=related.selected;}
- LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool nullIndexOnly=false){
+ LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
   auto result=engine.draw(d,undo?undo:&local);
   if(result.unsupported){
@@ -168,19 +168,13 @@ public:
    fallback.unsupported=std::move(result.unsupportedCommands);
    return fallback;
   }
-  if(nullIndexOnly){
-   // A sibling slot supplies the skin identity, never its geometry. Check the
-   // IB at each issued draw: a later unbind cannot cancel an earlier draw.
-   const auto unbound=[](const Bindings& bindings){
-    const auto ib=bindings.find("ib");
-    return ib!=bindings.end()&&ib->second.kind==migoto::Ref::Null;
-   };
+  if(emptySegmentOnly){
+   // A sibling slot proves identity only. A skip with no issued draws
+   // suppresses the caller even if the INI bound a non-null IB first.
    if(!result.skip||!result.shaderCalls.empty()||!result.customShaders.empty()||
       !result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty())return {};
-   if(result.draws.empty()&&!unbound(result.bindings))return {};
    for(const auto& issued:result.draws){
-    if((issued.kind!="drawindexed"&&issued.kind!="drawindexedinstanced")||issued.fromCaller||
-       !issued.shaderStack.empty()||!unbound(issued.bindings))return {};
+    if(issued.fromCaller||!issued.shaderStack.empty()||!emptyIndexed(issued))return {};
    }
   }
   auto effectSlot=[&](const std::string& slot){return (d.shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))||

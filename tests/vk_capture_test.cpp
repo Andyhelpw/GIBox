@@ -446,8 +446,8 @@ int main(){
   probe.drawIndexed(1,3,1,0,0,0,&missing);
   probe.drawIndexed(1,3,1,3,0,0,&packed);
   probe.drawIndexed(1,3,2,0,0,0,&multi);
-  assert(missing&&missing.nullIndexOnly&&!missing.skipRemainder&&missing.first==0&&missing.iniHash==pc);
-  assert(packed&&!packed.nullIndexOnly&&packed.first==3&&!multi);
+  assert(missing&&missing.emptySegmentOnly&&!missing.skipRemainder&&missing.first==0&&missing.iniHash==pc);
+  assert(packed&&!packed.emptySegmentOnly&&packed.first==3&&!multi);
   probe.setSkinReplacement(true,true,{});
   probe.drawIndexed(1,3,1,0,0,0,&inactive);
   assert(!inactive);
