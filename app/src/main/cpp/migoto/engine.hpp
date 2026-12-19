@@ -232,6 +232,8 @@ struct DrawInfo {
  const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
  bool packedMaterials=false;
  bool packedSkinInputs=false;
+ bool deformSkin=false;
+ BufferRef priorDeformation{};
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
@@ -1043,7 +1045,7 @@ public:
   if(recursive)s.recursion++;
   for(size_t i=0;i<l.commands.size()&&!s.aborted;i++){
    const auto* cmd=l.commands[i].get();
-   if(s.packedPolicy&&s.packedPolicy->omit.count(cmd)){s.result->baseSkin=true;continue;}
+   if(s.packedPolicy&&!(s.draw&&s.draw->deformSkin)&&s.packedPolicy->omit.count(cmd)){s.result->baseSkin=true;continue;}
    l.commands[i]->run(s);
   }
   if(recursive)s.recursion--;
@@ -1817,7 +1819,9 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(found.ref.buffer){
     const auto* definition=dstResource?s.e.resourceDefinition(to):nullptr;
     const auto* declared=definition&&definition->buffer?&*definition->buffer:nullptr;
-    if((dstResource&&(!definition||(!definition->values.empty()&&!declared)))||!s.draw->allocateBuffer){
+    const bool inferred=definition&&definition->values.size()==1&&definition->values.count("type")&&
+                        bufferKind(definition->values.at("type"))=="buffer"&&plainCopy();
+    if((dstResource&&(!definition||(!definition->values.empty()&&!declared&&!inferred)))||!s.draw->allocateBuffer){
      resourceUnsupported(s,where,"Buffer 操作需要可由后端创建的资源定义");return;
     }
     if(declared&&(declared->error||!s.draw->declaredBuffer||declared->size!=found.ref.buffer.size)){

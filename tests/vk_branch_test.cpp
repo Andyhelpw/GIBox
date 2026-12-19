@@ -68,11 +68,11 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   }
   T().skinMods.push_back(std::to_string(profile));T().setSkinReplacement(true,true,{T().skinMods.back()});
   pcSkinProfiles.clear();pcSkinProfiles[{ms::vkcap::crc32c(0,rest.data(),rest.size()),ms::vkcap::crc32c(0,weights.data(),weights.size())}]={profile};
-  std::array<SkinBuffer,7> buffers{};std::array<void*,7> host{};
+  std::array<SkinBuffer,12> buffers{};std::array<void*,12> host{};
   const auto make=[&](unsigned i,const void* src,size_t n,VkDeviceSize start=0){
    ms::Bytes init(n+start,0xa5);if(src)std::memcpy(init.data()+start,src,n);
    auto& b=buffers[i];const auto usage=i==4?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:
-     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
    assert(makeSkinBuffer(device,dev.upload,b,init.size(),usage,init.data(),VK_WHOLE_SIZE,nullptr,&host[i]));
    T().created(gpuHandle(b.buffer),b.size,usage);T().bound(gpuHandle(b.buffer),gpuHandle(b.memory),0);
    T().mapped(gpuHandle(b.memory),0,b.size,host[i]);return VkDescriptorBufferInfo{b.buffer,start,n};
@@ -111,12 +111,35 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   assert(expected[0]&&expected[1]);
   vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,2,expected,0,nullptr);
   vkCmdDispatch(cb,(total+63)/64,1,1);
+  // A Compute result covers only a nonzero-offset subset of packed Rest.
+  // Compare with a separately uploaded reference, then skin again to catch
+  // leakage into subsequent draws using the original immutable input.
+  auto changed=mesh.rest;
+  constexpr unsigned first=13,n=64;
+  for(unsigned i=first;i<first+n;i++){
+   float x=ms::f32(changed.data()+i*40)+2;
+   std::memcpy(changed.data()+i*40,&x,4);
+  }
+  make(7,changed.data()+first*40,n*40);make(8,mesh.rest.data()+first*40,n*40);
+  make(9,changed.data(),changed.size());make(10,nullptr,changed.size());make(11,nullptr,changed.size());
+  auto expectedInputs=gpu.input;expectedInputs[Rest]=buffers[9];
+  const SkinMorph morph{buffers[7].buffer,buffers[8].buffer,gpu.input[Rest].buffer,{0,first*40,n*40}};
+  morph.copy(cb,false);
+  const auto deform=writeSkinSet(device,skin,gpu.input,v[2],buffers[10]);
+  const auto direct=writeSkinSet(device,skin,expectedInputs,v[2],buffers[11]);
+  assert(deform&&direct);
+  issueSkin(cb,cmd,deform,gpu.count,buffers[10],total);
+  morph.copy(cb,true);
+  issueSkin(cb,cmd,direct,gpu.count,buffers[11],total);
+  issueSkin(cb,cmd,expected[0],gpu.count,buffers[6],total);
   const VkMemoryBarrier sync{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&sync,0,nullptr,0,nullptr);
   assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
   const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
   assert(vkQueueSubmit(queue,1,&submit,{})==VK_SUCCESS&&vkQueueWaitIdle(queue)==VK_SUCCESS);
   assert(!std::memcmp(host[3],host[5],rest.size()));
+  assert(!std::memcmp(host[10],host[11],mesh.rest.size()));
+  assert(std::memcmp(host[10],host[6],mesh.rest.size()));
   if(split){
    const auto begin=window.gapBegin*40,end=window.gapEnd*40;
    // The gap is never consumed. Verify its sentinel as well as both live ranges.
@@ -141,6 +164,7 @@ int main(){
  T().hotReload=true; T().allSkins=true; T().skinnedModel=true;
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
+ load(cmdCopyBuffer,"vkCmdCopyBuffer");
  #define UP(F) load(up##F,"vk" #F)
  UP(GetPhysicalDeviceProperties);
  UP(GetPhysicalDeviceMemoryProperties2);UP(EnumerateDeviceExtensionProperties);

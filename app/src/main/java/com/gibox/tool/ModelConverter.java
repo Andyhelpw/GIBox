@@ -984,10 +984,29 @@ public final class ModelConverter {
         WeightOrder(PackedVertices vertices){count=vertices.size();byte[] weights=vertices.column(32,32);for(int i=0;i<count;i++)buckets.computeIfAbsent(ByteBuffer.wrap(weights,32*i,32).slice(),k->new Bucket()).slots.add(i);}
         boolean align(Group group){if(group.vertices.size()!=count)return false;for(Bucket b:buckets.values())b.cursor=0;
             byte[] weights=group.vertices.column(32,32);int[] order=new int[count];for(int i=0;i<count;i++){Bucket b=buckets.get(ByteBuffer.wrap(weights,32*i,32).slice());if(b==null||b.cursor>=b.slots.size())return false;order[i]=b.slots.data[b.cursor++];}
+            permute(group,order);return true;}
+        static void permute(Group group,int[] order){
+            int count=order.length;
             PackedVertices old=group.vertices,sorted=new PackedVertices();sorted.count=count;sorted.trimmed=old.trimmed;sorted.requiredBones=old.requiredBones;sorted.extras=old.extras;
             for(int i=0;i<count;i+=PackedVertices.CHUNK)sorted.chunks.add(new byte[PackedVertices.CHUNK*PackedVertices.STRIDE]);
             for(int i=0;i<count;i++)System.arraycopy(old.chunk(i),old.offset(i),sorted.chunk(order[i]),sorted.offset(order[i]),PackedVertices.STRIDE);
-            for(int i=0;i<group.indices.size();i++)group.indices.data[i]=order[group.indices.data[i]];group.vertices=sorted;return true;}
+            for(int i=0;i<group.indices.size();i++)group.indices.data[i]=order[group.indices.data[i]];group.vertices=sorted;}
+    }
+    private static boolean usesCompute(Ini ini){
+        for(Section section:ini.sections.values())if(lower(section.name).startsWith("customshader"))
+            for(String line:section.lines){String[] field=kv(line);if(field!=null&&field[0].equals("cs"))return true;}
+        return false;
+    }
+    // Compute addresses the original vertex IDs. Keep complete streams in file
+    // order, remapping the packed IB and all attributes together. The runtime
+    // independently verifies the entire source before accepting a GPU write.
+    static void sourceOrder(Group g){
+        int n=g.vertices.size(),next=0;int[] order=new int[n];boolean changed=false;
+        for(int[] stream:g.compact.values())for(int slot:stream)if(slot!=0){
+            if(slot<1||slot>n||next>=n)throw new IllegalStateException("无效的顶点流重排");
+            changed|=slot-1!=next;order[slot-1]=next++;
+        }
+        if(changed&&next==n)WeightOrder.permute(g,order);
     }
     // Immutable file-backed views are borrowed by Rust for one range. Never
     // copy full vertex/index buffers onto the Java heap.
@@ -3271,6 +3290,7 @@ public final class ModelConverter {
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
             if(projected!=null)collectRuntimeDraws(ini,projected,src,bones,map,b,kept.size(),o.fallback,log);
             packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
+            if(b.indexedVulkan&&usesCompute(ini))for(Group group:b.groups.values())sourceOrder(group);
             if(b.groups.isEmpty()&&textureOnly(ini))check(false,"所选 INI "+ini.file.getName()+" 是纯贴图 MOD：只把贴图换到游戏自己的模型上，没有自己的网格（IB 和顶点缓冲）。GIBox 还不支持纯贴图 MOD；脸部贴图（FaceHeadDiffuse）目前只在带网格的 MOD 里随网格一起替换"+textureDiag(src,ini,id,dest,o,log));
             check(!b.groups.isEmpty(),"所选 INI "+ini.file.getName()+" 没有可转换的模型绘制："+(o.variants?"已开启款式枚举；请检查是否为纯贴图配置、部件全部跳过或依赖未支持的外部绘制命令":"当前只转换默认款式；可在手动转换中开启‘转换全部款式’，并检查部件映射及外部绘制命令"));
             if(o.gpuScene||o.resourceOnly)for(Group g:b.groups.values()){

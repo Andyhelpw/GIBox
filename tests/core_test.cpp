@@ -77,7 +77,9 @@ handling = skip
 local $tag = ps-t1
 ib = ResourceIndices
 run = CustomShaderStep
-run = CustomShaderWarp
+if $extra
+ run = CustomShaderWarp
+endif
 vb0 = ResourceTemporary
 if $tag == 31
  ps-t1 = ResourceColor
@@ -99,6 +101,39 @@ endif
  auto plan=driver.drawLive("Mesh",d);
  assert(plan.baseSkin&&plan.missingMaterial&&!plan.original&&plan.packed==2&&plan.slotMaterials.empty());
  assert(plan.dispatches.empty()&&plan.copies.empty()&&plan.shaderCalls.empty());
+ {
+  auto live=d;live.deformSkin=true;
+  migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
+  input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;
+  std::map<std::string,migoto::Ref> allocated;
+  live.validBuffer=[](const auto& r){return r.managed();};
+  live.checkBufferCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateBuffer=[&](uint64_t,const std::string& name,const migoto::Ref& src){
+   auto& ref=allocated[name];
+   if(!ref.buffer){
+    ref=input;ref.buffer=src.buffer;ref.buffer.handle=allocated.size();ref.buffer.offset=0;
+   }
+   return migoto::ResourceAllocation{ref};
+  };
+  live.declaredBuffer=[&](uint64_t,const std::string&,const migoto::BufferDeclaration& desc){
+   auto ref=input;ref.buffer={99,1,0,desc.size,desc.stride};
+   return migoto::ResourceAllocation{ref};
+  };
+  migoto::DrawUndo undo;
+  assert(driver.deformationSource("Skin")=="file:pos");
+  auto real=driver.drawLive("Mesh",live,&undo);
+  for(const auto& err:real.unsupported)std::cerr<<err<<"\n";
+  assert(real.dispatches.size()==2&&real.deformed.buffer&&real.signature==plan.signature);
+  assert(real.deformed.buffer.offset==0&&real.deformed.buffer.size==400&&real.deformed.buffer.stride==40);
+  assert(real.copies.size()>=3&&real.copies.back().destination==real.deformed);
+  assert(driver.set("$extra",0));
+  assert(driver.drawLive("Mesh",live).signature.empty());
+  live.priorDeformation=real.deformed.buffer;
+  assert(driver.drawLive("Mesh",live).deformed==real.deformed);
+  ++live.priorDeformation.generation;
+  assert(driver.drawLive("Mesh",live).signature.empty());
+  assert(driver.set("$extra",1));
+ }
  d.bindings["ps-t1"]=migoto::Ref::game(0xabcdef01);
  auto colored=driver.drawLive("Mesh",d);
  assert(!colored.missingMaterial&&colored.signature==plan.signature&&colored.slotMaterials.at(1)[1]=="blue");

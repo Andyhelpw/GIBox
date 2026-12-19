@@ -98,7 +98,7 @@ public:
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
                   std::map<size_t,std::array<std::string,3>> slotMaterials{};
-                  std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false;};
+                  std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false;migoto::Ref deformed{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
  struct Stats {uint64_t presents=0,gaps=0,misses=0,changes=0,keys=0,stepUs=0,maxStepUs=0;};
@@ -163,9 +163,18 @@ public:
  void useRelated(const std::string& name,const RelatedDraw& related){
   liveBindings[name]=related.original;
   current[name].bindings=related.selected;}
+ std::string deformationSource(const std::string& pass)const{
+  if(skinPolicy.omit.empty())return {};
+  const auto row=current.find(pass);
+  if(row==current.end())return {};
+  const auto position=row->second.bindings.find("vb0");
+  if(position==row->second.bindings.end())return {};
+  if(const auto* seed=positionSeed(position->second))return *seed;
+  return position->second.kind==migoto::Ref::Mod?identity(position->second):std::string{};
+ }
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
-  const bool base=d.live&&d.packedMaterials&&!d.bindings.count("vb0")&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty());
+  const bool base=d.live&&d.packedMaterials&&(d.deformSkin||!d.bindings.count("vb0"))&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty());
   auto result=engine.draw(d,undo?undo:&local,base?&skinPolicy:nullptr);
   if(result.unsupported){
    LiveDraw fallback;
@@ -222,6 +231,21 @@ public:
   if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty()){
    precedingDraws.resize(result.draws.size()+1);
   }
+  // Only a complete copy of this pose, modified by a dispatch in this
+  // command buffer, may become the packed VB. Never accept a stale scratch
+  // allocation left over from a different instance or a gated-off draw.
+  using Storage=std::pair<uint64_t,uint64_t>;
+  const auto storage=[](const migoto::Ref& r)->Storage{return {r.buffer.handle,r.buffer.generation};};
+  std::map<Storage,bool> lineage;
+  size_t copy=0;
+  if(d.deformSkin){
+   if(!d.bindings.count("vb0")||!result.skip||!result.texFxRequests.empty())return {};
+   lineage.emplace(storage(d.bindings.at("vb0")),false);
+   if(d.priorDeformation){
+    const auto& prior=d.priorDeformation;
+    lineage.emplace(Storage{prior.handle,prior.generation},true);
+   }
+  }
   for(size_t i=0;i<result.draws.size();i++){
    auto& draw=result.draws[i];
    if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
@@ -244,6 +268,36 @@ public:
     return true;
    };
    const bool procedural=draw.scopedNonIndexed()||draw.autoVertices();
+   if(d.deformSkin){
+    while(copy<result.copies.size()&&result.copies[copy].beforeDraw<=i){
+     const auto& op=result.copies[copy++];
+     if(!op.destination.buffer||op.afterCaller)continue;
+     const auto src=lineage.find(storage(op.source));
+     if(src==lineage.end())lineage.erase(storage(op.destination));
+     else lineage.insert_or_assign(storage(op.destination),src->second);
+    }
+    if(dispatch){
+     for(const auto& [slot,ref]:draw.bindings)if(migoto::startsWith(slot,"cs-u")&&ref.buffer){
+      const auto it=lineage.find(storage(ref));
+      if(it!=lineage.end()){
+       if(storage(ref)==storage(d.bindings.at("vb0")))return {};
+       it->second=true;
+      }
+     }
+    }else if(!procedural&&!draw.fromCaller){
+     const auto vb=draw.bindings.find("vb0");
+     if(vb==draw.bindings.end())return {};
+     const auto& ref=vb->second;
+     if(ref!=d.bindings.at("vb0")){
+      const auto written=lineage.find(storage(ref));
+      if(written==lineage.end()||!written->second||!ref.managed()||!ref.liveOwner()||
+         ref.buffer.offset||ref.buffer.stride!=40||ref.buffer.size!=d.bindings.at("vb0").buffer.size||
+         (plan.packed&&plan.deformed!=ref))return {};
+      plan.deformed=ref;
+      vb->second=d.bindings.at("vb0");
+     }else if(plan.deformed.buffer)return {};
+    }
+   }
    if(dispatch){
     plan.dispatches.emplace(plan.total,draw);
     instance.count=0;
@@ -336,6 +390,12 @@ public:
     layer.issued=std::move(draw);
     plan.texFxRequests.push_back(std::move(layer));
    }
+  }
+  if(plan.deformed.buffer){
+   // No late clear/copy may invalidate the version approved for another pass.
+   for(const auto& op:plan.copies)if(storage(op.destination)==storage(plan.deformed)&&
+      (op.afterCaller||op.beforeDraw>=plan.total))return {};
+   for(const auto& clear:plan.clears)if(storage(clear.buffer)==storage(plan.deformed))return {};
   }
   plan.missingMaterial=result.missingMaterial;
   if(result.baseSkin||result.missingMaterial){

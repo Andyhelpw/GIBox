@@ -1176,7 +1176,24 @@ public final class CompatibilityTest {
         ok(issues.size()==4&&issues.get(0).contains("broken.ini:1")&&issues.get(2).contains(":3")
             &&issues.get(3).contains(":5"),"line diagnostics and recovery "+issues);
     }
+    static void computeOrder(){
+        ModelConverter.Group g=new ModelConverter.Group(null,"compute");
+        g.vertices.count=5;g.vertices.chunks.add(new byte[ModelConverter.PackedVertices.STRIDE*ModelConverter.PackedVertices.CHUNK]);
+        g.compact.put("a",new int[]{2,4,1});g.compact.put("b",new int[]{5,3});
+        for(int i=0;i<5;i++){
+            Arrays.fill(g.vertices.chunk(i),g.vertices.offset(i),g.vertices.offset(i)+ModelConverter.PackedVertices.STRIDE,(byte)i);
+            g.indices.add(i);
+        }
+        ModelConverter.sourceOrder(g);
+        int[] order={2,0,4,1,3};
+        for(int i=0;i<5;i++){
+            ok(g.indices.data[i]==order[i],"remapped IB");
+            for(int j=0;j<ModelConverter.PackedVertices.STRIDE;j++)
+                ok(g.vertices.chunk(order[i])[g.vertices.offset(order[i])+j]==i,"all attributes follow Compute IDs");
+        }
+    }
     public static void main(String[] args)throws Exception{
+        computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
         try{localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}

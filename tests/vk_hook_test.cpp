@@ -553,7 +553,7 @@ static void texFxCompositionRecordingTrial(){
   cached.variant.set=2;cached.variant.layout=fake<VkPipelineLayout>(994);
   if(cached.variant.extra.empty()){cached.variant.extra.push_back({compositionBinding,VK_SHADER_STAGE_FRAGMENT_BIT,{}});}
   ShaderPipelines::Cached::Values resources{};
-  resources[0]={{},{},child.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+  resources[0]={{},{},child.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{},0,0};
   const auto descriptor=fake<VkDescriptorSet>(995);
   device.clones[descriptor].serial=1;
   cached.descriptors[resources]={descriptor,0,1};
@@ -5472,6 +5472,47 @@ static void skinBranchTrial(){
  ops.preservesOutputs=true;assert(!skinAttachmentEffects(ops));
  std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
 }
+static void skinMorphTrial(){
+ auto prior=std::move(sharedSkins);
+ auto copies=cmdCopyBuffer.exchange(fake<CmdCopyBuffer>(42));
+ const bool hot=T().hotReload;T().hotReload=true;
+ sharedSkins.clear();sharedSkins.emplace_back();
+ auto& part=sharedSkins.back();
+ auto spec=std::make_shared<ms::LogicSpec>();part.logic=spec;
+ spec->files={{"","mesh.ini","[ResourceLive]\n[TextureOverridePosition]\nhash = aabbccdd\nvb0 = ResourceLive\n"}};
+ spec->passes={{"skin",{{"vb0",0xaabbccdd}},{"vb0"},{}},{"part",{},{},{}}};
+ spec->parts["part"]={{"position","skin","vb0"}};
+ part.logicPasses.resize(1);part.iniDraws.resize(1);
+ auto& route=part.logicPasses.front();route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+ auto data=std::make_shared<ShaderResourceAssets>();part.shaderAssets=data;
+ auto seed=std::make_shared<IniGeometry>();seed->stride=40;seed->bytes.resize(80,7);
+ data->buffers["resourceseed"]=seed;spec->resources["resourceseed"]="file:stream";
+ part.mesh->vertices=5;part.mesh->rest.resize(200,7);
+ part.iniDraws[0].push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:stream;|"}, {3,5}});
+ part.mesh->rest[135]=9;indexSkinPositions(part);assert(part.positionStreams.empty());
+ part.mesh->rest[135]=7;indexSkinPositions(part);assert(part.positionStreams.at("file:stream").first==3);
+ TintDevice dev;TintCmd cmd{fake<VkCommandPool>(11)};
+ dev.singleSkinQueue=true;dev.upload.queued=true;dev.families[cmd.pool]=dev.upload.usedFamily;
+ cmd.beginFlags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+ auto& initial=dev.iniBuffers[seed];initial.buffer=fake<VkBuffer>(7);initial.size=80;
+ auto& rest=dev.skin.profiles.emplace_back().input[Rest];rest.buffer=fake<VkBuffer>(8);rest.size=200;
+ auto& logic=dev.logic.try_emplace(spec.get(),spec,"").first->second;
+ logic.initialized=true;logic.reportedFallbacks=4;
+ TemporaryBuffer temp;temp.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ auto& ref=temp.reference;ref.kind=migoto::Ref::Buffer;ref.buffer={9,2,0,80,40};
+ ref.fileSeed=std::make_shared<const std::string>("resourceseed");ref.bufferLease=std::make_shared<int>(1);
+ dev.temporaryBuffersByHandle.emplace(fake<VkBuffer>(9),&temp);
+ logic.driver.core().customResources["resourcelive"]=ref;
+ auto morph=prepareSkinMorph(dev,cmd,0,{});
+ assert(morph&&morph->range.dstOffset==120&&morph->range.size==80&&morph->seed==initial.buffer&&morph->rest==rest.buffer);
+ dev.singleSkinQueue=false;assert(!prepareSkinMorph(dev,cmd,0,{}));
+ dev.singleSkinQueue=true;++ref.buffer.generation;assert(!prepareSkinMorph(dev,cmd,0,{}));
+ TintDraw draw;draw.bindings=1;draw.vertexBase=-3;draw.draws.emplace_back().range={2,3};
+ auto args=skinGateArguments(draw,{true,3,1,0,0,2},true,true);
+ assert(args&&args->size()==2&&(*args)[0][3]==2&&(*args)[1][3]==uint32_t(-3));
+ sharedSkins=std::move(prior);T().hotReload=hot;cmdCopyBuffer.store(copies);
+ std::cout<<"Vulkan morph: PASS (exact source, input selection, offset, generation, queue, gate base vertex)\n";
+}
 static void skinGateArgumentsTrial(){
  const auto remainder=[](std::string command){
   migoto::Engine engine;
@@ -6416,6 +6457,7 @@ int main(){
  skinWorkTrial();
  skinDescriptorRangesTrial();
  skinBranchTrial();
+ skinMorphTrial();
  skinGateArgumentsTrial();
  immutableIniParamsTrial();
  selectedSkinVerticesTrial();
