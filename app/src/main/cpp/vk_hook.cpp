@@ -6952,8 +6952,12 @@ void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescrip
  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,cstate.computeSets.data(),0,nullptr);
  memory.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;memory.dstAccessMask=VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
  barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&memory,0,nullptr);
- if(paired.pipeline)T().skinPairedDispatches.fetch_add(1,std::memory_order_relaxed);
- else T().skinDispatches.fetch_add(tail.vertices?2:1,std::memory_order_relaxed);
+ if(paired.pipeline){
+  T().skinPairedDispatches.fetch_add(1,std::memory_order_relaxed);
+  if(tail.vertices)T().skinPairedSplits.fetch_add(1,std::memory_order_relaxed);
+ }
+ const unsigned separate=unsigned(!paired.pipeline)+unsigned(tail.vertices!=0);
+ if(separate)T().skinDispatches.fetch_add(separate,std::memory_order_relaxed);
  T().skinModVertices.fetch_add(vertices+tail.vertices,std::memory_order_relaxed);
 }
 bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
@@ -8888,7 +8892,10 @@ void observeNativeSkin(uintptr_t command,const std::array<VkDescriptorBufferInfo
 PairedDispatch selectPairedSkin(TintDevice& device,const TintCmd& command,const PreparedSkinJob& job,uint32_t groups){
  auto& skin=device.skin;
  const auto reject=[](std::atomic<uint64_t>& reason){reason.fetch_add(1,std::memory_order_relaxed);return PairedDispatch{};};
- if(job.tail.vertices)return reject(T().skinPairSplit);
+ // A split job has two disjoint storage windows. Fuse the first with
+ // the native kernel. issueSkin restores the stock pipeline for the tail.
+ if(job.tail.vertices&&(!job.tail.set||!job.tail.count||job.tail.vertices>=job.coverage.processed()))
+  return reject(T().skinPairState);
  if(!T().hotReload||job.reuseNative||!job.set||!job.count||
     command.upperComputeSets||command.computeRestoreUnknown||command.conditionalRendering||
     command.queryStateUnknown||command.openQueries||!command.computeSets[0]||!command.computeSets[1]||

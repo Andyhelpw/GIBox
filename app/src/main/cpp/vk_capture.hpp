@@ -2311,7 +2311,7 @@ public:
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinSharedInputs{0},skinNativeRangeReuse{0};
  std::atomic<uint64_t> skinPairedDispatches{0},skinPairFallbacks{0};
- std::atomic<uint64_t> skinPairState{0},skinPairPipeline{0},skinPairPending{0},skinPairSplit{0},skinPairMultiple{0},skinPairPublic{0};
+ std::atomic<uint64_t> skinPairState{0},skinPairPipeline{0},skinPairPending{0},skinPairedSplits{0},skinPairMultiple{0},skinPairPublic{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
 private:
  void replaceDrawHashes(const std::vector<uint32_t>& hashes){

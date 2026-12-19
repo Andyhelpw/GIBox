@@ -962,7 +962,7 @@ struct Runtime::Impl {
      " pair_state="+std::to_string(capture.skinPairState.load(std::memory_order_relaxed))+
      " pair_pipeline="+std::to_string(capture.skinPairPipeline.load(std::memory_order_relaxed))+
      " pair_pending="+std::to_string(capture.skinPairPending.load(std::memory_order_relaxed))+
-     " pair_split="+std::to_string(capture.skinPairSplit.load(std::memory_order_relaxed))+
+     " paired_split_jobs="+std::to_string(capture.skinPairedSplits.load(std::memory_order_relaxed))+
      " pair_multiple="+std::to_string(capture.skinPairMultiple.load(std::memory_order_relaxed))+
      " pair_public="+std::to_string(capture.skinPairPublic.load(std::memory_order_relaxed))+
      " separate_mod_dispatches="+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+
