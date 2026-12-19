@@ -717,6 +717,15 @@ static void sharedOverridesAndRandom(){
  random.frame(34);CHECK(seeded!=var(random,"$value"));
  random.seedRandom(41);
  random.frame(35);CHECK_EQ(var(random,"$value"),seeded);
+ Engine inputs=loaded({{"","[Constants]\nglobal $x = 0\n[TextureOverrideVB]\nhash = abcd1234\n$x = random(1)\n"}});
+ inputs.seedRandom(41);
+ auto vertex=drawOf({{"vb0",Ref::game(0xabcd1234)}},{"vb0"});
+ {
+  DrawUndo undo;undo.probing=true;
+  inputs.draw(vertex,&undo);
+  CHECK(undo.indeterminate);
+ }
+ inputs.draw(vertex);CHECK_EQ(var(inputs,"$x"),seeded);
 }
 
 static void attachmentClearCommands(){

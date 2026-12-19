@@ -46,12 +46,18 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   return set;
  };
  skin.storageAlignment=props.limits.minStorageBufferOffsetAlignment;
- for(const auto* pose:{&current,&previous})for(int extra:{-97,0,97,8192}){
+ for(const auto* pose:{&current,&previous})for(int extra:{-97,0,97,8192,int(vertices),49152}){
   const uint32_t total=vertices+extra;
   const auto profile=unsigned(sharedSkins.size());
   sharedSkins.emplace_back();skin.profiles.emplace_back();
   auto& part=sharedSkins.back();part.resourceVersion=profile+1;part.originalVertices=vertices;part.bones=paletteBytes/64;
-  const bool split=extra==8192;
+  const bool split=extra==8192||extra==49152,live=extra==int(vertices);
+  const bool compact=split&&(pose==&previous||extra==49152);
+  if(compact){
+   if(skin.compactBuild.valid())skin.compactBuild.wait();
+   if(!compactSkinReady(device,dev))std::cerr<<skin.compact.reason<<"\n";
+   assert(skin.compact.handle);
+  }
   SkinVertices window{0,total};
   if(split){
    part.presentDrivenGeometry=true;part.iniDraws.resize(1);
@@ -65,6 +71,39 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
    if(i>=vertices){std::memcpy(mesh.rest.data()+40*i,rest.data(),40);std::memcpy(mesh.weights.data()+32*i,weights.data(),32);}
    if(i%7==0){float value=ms::f32(mesh.rest.data()+40*i)+0.5f;std::memcpy(mesh.rest.data()+40*i,&value,4);}
    if(i%17==1)std::memcpy(mesh.weights.data()+32*i,weights.data()+32*((i+1)%vertices),32);
+  }
+  if(live){
+   // Two mutually exclusive streams. The inactive half must retain
+   // its sentinel even when the selected stream starts at an odd vertex.
+   auto spec=std::make_shared<ms::LogicSpec>();part.logic=spec;
+   spec->files={{"","switch.ini",R"ini(
+[Constants]
+global $mode = 0
+[ResourceA]
+[ResourceB]
+[ResourceWeights]
+[TextureOverrideSelect]
+hash = abcdabcd
+if $mode
+ vb0 = ResourceB
+else
+ vb0 = ResourceA
+endif
+vb1 = ResourceWeights
+)ini"}};
+   spec->resources={{"resourcea","file:a"},{"resourceb","file:b"},{"resourceweights","file:w"}};
+   spec->passes={{"input",{{"vb0",0xabcdabcd},{"vb1",0x12345678}},{"vb0"},{}},{"part",{},{},{}}};
+   spec->parts["part"]={{"position","input","vb0"},{"blend","input","vb1"}};
+   part.iniDraws.resize(1);part.logicPasses.resize(1);part.liveVertexBounds={{0,total}};
+   auto& route=part.logicPasses[0];route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+   part.iniDraws[0].push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:a;blend=file:w;|"},{0,vertices}});
+   part.iniDraws[0].push_back({{3,3},{},{},false,{"kind=drawindexed;position=file:b;blend=file:w;|"},{vertices,total}});
+   indexSkinWindows(part);assert(part.inputWindows.size()==2);
+   auto& logic=dev.logic.try_emplace(spec.get(),spec,"").first->second;
+   logic.initialized=true;dev.singleSkinQueue=true;
+   const bool second=pose==&previous;
+   assert(logic.driver.set("$mode",second));
+   window=skinStorageWindow(second?SkinVertices{vertices,total}:SkinVertices{0,vertices},total,skin.storageAlignment);
   }
   T().skinMods.push_back(std::to_string(profile));T().setSkinReplacement(true,true,{T().skinMods.back()});
   pcSkinProfiles.clear();pcSkinProfiles[{ms::vkcap::crc32c(0,rest.data(),rest.size()),ms::vkcap::crc32c(0,weights.data(),weights.size())}]={profile};
@@ -92,16 +131,23 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
   assert(vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
   auto& cmd=state.commands.try_emplace(cb,device,TintCmd{pool}).first->second.second;
-  cmd.compute=pipeline;cmd.computeLayout=layout;cmd.computeSets={native[0],native[1]};
+  cmd.beginFlags=begin.flags;cmd.compute=pipeline;cmd.computeLayout=layout;cmd.computeSets={native[0],native[1]};
   T().beginCommands(gpuHandle(cb));
   vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
   vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,2,native,0,nullptr);
+  const auto collapsed=T().skinCompactJobs.load();
   const auto spans=T().skinPairedSplits.load(),work=T().skinModVertices.load();
   const auto fused=T().skinPairedDispatches.load(),separate=T().skinDispatches.load();
+  const auto trimmed=T().skinLiveTrims.load(),saved=T().skinLiveSaved.load();
   skinOnCmdDispatch(cb,groups,1,1);
+  if(live){
+   assert(T().skinLiveTrims==trimmed+1&&T().skinLiveSaved==saved+total-window.count());
+   const auto& produced=cmd.sharedProduced.begin()->second.coverage;
+   assert(produced.covers(window)&&!produced.covers({0,total}));
+  }
   if(!skin.paired.reason.empty())std::cerr<<skin.paired.reason<<"\n";
-  assert(T().skinPairedDispatches==fused+1&&T().skinDispatches==separate+split&&cmd.sharedProduced.size()==1);
-  assert(T().skinPairedSplits==spans+split&&T().skinModVertices==work+window.processed());
+  assert(T().skinPairedDispatches==fused+1&&T().skinDispatches==separate+(split&&!compact)&&cmd.sharedProduced.size()==1);
+  assert(T().skinCompactJobs==collapsed+compact&&T().skinPairedSplits==spans+(split&&!compact)&&T().skinModVertices==work+window.processed());
   auto stock=v;stock[3]=reference;const auto referenceSet=setFor(stock.data(),4);
   // Only change set 0. Set 1 and the native compute pipeline must have been restored.
   vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&referenceSet,0,nullptr);
@@ -140,12 +186,18 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   assert(!std::memcmp(host[3],host[5],rest.size()));
   assert(!std::memcmp(host[10],host[11],mesh.rest.size()));
   assert(std::memcmp(host[10],host[6],mesh.rest.size()));
+  if(live){
+   const size_t start=size_t(window.first)*40,end=size_t(window.end)*40;
+   std::memcpy(host[6],blank.data(),start);
+   std::memcpy(static_cast<unsigned char*>(host[6])+end,blank.data()+end,blank.size()-end);
+   std::cout<<"Vulkan live skin: "<<window.count()<<"/"<<total<<" MOD vertices, 1 paired dispatch, offset "<<window.first<<"\n";
+  }
   if(split){
    const auto begin=window.gapBegin*40,end=window.gapEnd*40;
    // The gap is never consumed. Verify its sentinel as well as both live ranges.
    assert(!std::memcmp(static_cast<unsigned char*>(mapped)+begin,blank.data()+begin,end-begin));
    std::memcpy(static_cast<unsigned char*>(host[6])+begin,blank.data()+begin,end-begin);
-   std::cout<<"Vulkan split skin: "<<window.processed()<<"/"<<total<<" MOD vertices, 1 paired + 1 tail dispatch\n";
+   std::cout<<"Vulkan split skin: "<<window.processed()<<"/"<<total<<" MOD vertices, 1 paired + "<<(compact?0:1)<<" tail dispatch\n";
   }
   assert(!std::memcmp(mapped,host[6],mesh.rest.size()));
   assert(std::memcmp(host[3],mapped,std::min(rest.size(),mesh.rest.size())));
@@ -156,6 +208,7 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
   }
  }
  vkDestroyCommandPool(device,pool,nullptr);customShader::release(device,shaderBuildApi(),skin.paired);
+ customShader::release(device,shaderBuildApi(),skin.compact);
  releaseSkin(device,skin);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);
  state.devices.erase(device);sharedSkins.clear();pcSkinProfiles.clear();T().skinMods.clear();T().setSkinReplacement(false,false,{});
  std::cout<<"Vulkan paired skin PASS: two poses, smaller/equal/larger geometry, mixed Position and Blend, both outputs exact\n";

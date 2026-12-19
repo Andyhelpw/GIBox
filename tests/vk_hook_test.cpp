@@ -5126,13 +5126,13 @@ static void gpuLifetimeTrial(){
  assert(dev.iniBuffers.empty()&&destroyedBuffers==2);
  auto& counts=dev.skin.vertexCounts;
  for(unsigned i=1;i<=maxSkinCountVariants;++i){
-  counts.emplace(i,SkinAllocations::CountBinding{{fake<VkBuffer>(8100+i),{},4,256},fake<VkDescriptorSet>(8200+i),i});
+  counts.emplace(SkinAllocations::CountKey{i,0,0},SkinAllocations::CountBinding{{fake<VkBuffer>(8100+i),{},4,256},fake<VkDescriptorSet>(8200+i),i});
  }
  assert(skinCountFor(device,dev,2)==fake<VkDescriptorSet>(8202));
  assert(!skinCountFor(device,dev,128)&&dev.skin.countPressure);
  CommandPins countPins;countPins.catalogs.insert(dev.skinVersion);countPins.sets.insert(fake<VkDescriptorSet>(8201));
  collectGpuResources(device,dev,countPins);
- assert(counts.size()==maxSkinCountVariants-2&&counts.count(1)&&counts.count(2)&&!counts.count(3)&&!counts.count(4));
+ assert(counts.size()==maxSkinCountVariants-2&&counts.count({1,0,0})&&counts.count({2,0,0})&&!counts.count({3,0,0})&&!counts.count({4,0,0}));
  assert(destroyedBuffers==4&&freed==3&&!dev.skin.countPressure);
  collectGpuResources(device,dev,countPins);
  assert(counts.size()==maxSkinCountVariants-2);
@@ -5343,6 +5343,26 @@ static void selectedSkinVerticesTrial(){
  skin.liveVertexBounds={rightRange,{}};
  const auto live=skinVertexDemand(gpu,skin,0,leftChoice);
  assert(live.first==rightRange.first&&live.end==rightRange.end);
+ // Two distinct Blend streams may share the same Position file. A missing
+ // identity must keep full demand, and both choices need the extra layer.
+ {
+  SharedSkin pair;
+  auto spec=std::make_shared<ms::LogicSpec>();pair.logic=spec;
+  spec->passes={{"input",{{"vb0",1},{"vb1",2}},{"vb0"},{}},{"draw",{},{},{}}};
+  spec->parts["draw"]={{"position","input","vb0"},{"blend","input","vb1"}};
+  pair.mesh->vertices=512;pair.iniDraws.resize(1);pair.logicPasses.resize(1);
+  auto& route=pair.logicPasses[0];route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+  route.convertedLayers["layer"].vertices={240,256};
+  auto& rows=pair.iniDraws[0];
+  rows.push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:p;blend=file:a;|"},{0,64}});
+  rows.push_back({{3,3},{},{},false,{"kind=drawindexed;position=file:p;|"},{400,512}});
+  indexSkinWindows(pair);assert(pair.inputWindows.empty());
+  rows.back().resourceKeys={"kind=drawindexed;position=file:p;blend=file:b;|"};
+  indexSkinWindows(pair);assert(pair.inputWindows.size()==2);
+  const auto a=pair.inputWindows.at({"file:p","file:a"}),b=pair.inputWindows.at({"file:p","file:b"});
+  assert(a.covers({0,64})&&a.covers({240,256})&&!a.covers({400,512}));
+  assert(b.covers({400,512})&&b.covers({240,256})&&!b.covers({0,64}));
+ }
  assert(skinStorageWindow(live,512,0).end==512);
  for(unsigned width:{2u,4u}){
   ms::VulkanSkinPayload mesh;mesh.vertices=9000;mesh.indexBytes=width;

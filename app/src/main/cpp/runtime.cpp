@@ -954,6 +954,8 @@ struct Runtime::Impl {
      " packed_vertices="+std::to_string(capture.skinPackedVertices.load(std::memory_order_relaxed))+
      " mod_dispatch_vertices="+std::to_string(capture.skinModVertices.load(std::memory_order_relaxed))+
      " trimmed_dispatches="+std::to_string(capture.skinTrimmedDispatches.load(std::memory_order_relaxed))+
+     " live_trims="+std::to_string(capture.skinLiveTrims.load(std::memory_order_relaxed))+
+     " live_saved="+std::to_string(capture.skinLiveSaved.load(std::memory_order_relaxed))+
      " saved_vertices="+std::to_string(capture.skinSavedVertices.load(std::memory_order_relaxed))+
      " shared_inputs="+std::to_string(capture.skinSharedInputs.load(std::memory_order_relaxed))+
      " native_range_reuse="+std::to_string(capture.skinNativeRangeReuse.load(std::memory_order_relaxed))+
@@ -962,6 +964,7 @@ struct Runtime::Impl {
      " pair_state="+std::to_string(capture.skinPairState.load(std::memory_order_relaxed))+
      " pair_pipeline="+std::to_string(capture.skinPairPipeline.load(std::memory_order_relaxed))+
      " pair_pending="+std::to_string(capture.skinPairPending.load(std::memory_order_relaxed))+
+     " compact_jobs="+std::to_string(capture.skinCompactJobs.load(std::memory_order_relaxed))+
      " paired_split_jobs="+std::to_string(capture.skinPairedSplits.load(std::memory_order_relaxed))+
      " pair_multiple="+std::to_string(capture.skinPairMultiple.load(std::memory_order_relaxed))+
      " pair_public="+std::to_string(capture.skinPairPublic.load(std::memory_order_relaxed))+

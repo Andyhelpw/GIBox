@@ -1164,7 +1164,7 @@ struct Patch : Module {
 // Only called for the already verified skin kernel. Retain its arithmetic and
 // count guards verbatim. A vertex can feed both outputs only if all 18 source
 // words match at GPU execution time, including normal, tangent and Blend.
-inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code){
+inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code,bool compact=false){
  Module m(code,"main",SpvExecutionModelGLCompute);
  const auto& ops=m.instructions;
  const auto check=[](bool ok){if(!ok)throw std::runtime_error("蒙皮输入、输出或控制流无法验证");};
@@ -1201,7 +1201,17 @@ inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code){
   const auto copy=id();rebase[var]=copy;
   emit(annotations,SpvOpDecorate,{copy,SpvDecorationDescriptorSet,set+2});
   emit(annotations,SpvOpDecorate,{copy,SpvDecorationBinding,slot});
-  emit(declarations,SpvOpVariable,{types.at(var),copy,SpvStorageClassUniform});
+  if(compact&&set==1){
+   // Only the private set 3 changes. The stock set 1 and unsplit shader
+   // still take their original one-word count.
+   const auto block=id(),pointer=id();
+   emit(annotations,SpvOpDecorate,{block,SpvDecorationBlock});
+   for(uint32_t member=0;member<3;member++)
+    emit(annotations,SpvOpMemberDecorate,{block,member,SpvDecorationOffset,member*4});
+   emit(declarations,SpvOpTypeStruct,{block,word,word,word});
+   emit(declarations,SpvOpTypePointer,{pointer,SpvStorageClassUniform,block});
+   emit(declarations,SpvOpVariable,{pointer,copy,SpvStorageClassUniform});
+  }else emit(declarations,SpvOpVariable,{types.at(var),copy,SpvStorageClassUniform});
  }
  check(position&&blend&&palette&&out&&count);
  // Clone the straight-line body for unmatched vertices. Only function-local
@@ -1258,14 +1268,43 @@ inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code){
   if(result)rebase.emplace(result,id());
  }
  check(index&&limit&&countPtr&&zero&&guard&&early&&last&&inputs.size()==18&&outputs.size()==10);
+ // Compact invocation x refers to x in the first span and x + gap in
+ // the second. The original count checks use logical x. Rebase only the
+ // MOD's Position, Blend and Output accesses, never the palette or game.
+ uint32_t leftMember=0,gapMember=0;
+ if(compact){
+  leftMember=id();gapMember=id();
+  emit(declarations,SpvOpConstant,{word,leftMember,1});
+  emit(declarations,SpvOpConstant,{word,gapMember,2});
+ }
+ const auto physical=[&](std::vector<uint32_t>& dst,uint32_t logical){
+  if(!compact)return logical;
+  const auto member=[&](uint32_t n){
+   const auto pointer=id(),value=id();
+   emit(dst,SpvOpAccessChain,{countPtr,pointer,rebase.at(count),n});
+   emit(dst,SpvOpLoad,{word,value,pointer});
+   return value;
+  };
+  const auto left=member(leftMember),gap=member(gapMember);
+  const auto first=id(),right=id(),translated=id();
+  emit(dst,SpvOpULessThan,{boolean,first,logical,left});
+  emit(dst,SpvOpIAdd,{word,right,logical,gap});
+  emit(dst,SpvOpSelect,{word,translated,first,logical,right});
+  return translated;
+ };
+ uint32_t mapped=0;
  for(size_t i=m.function;i<ops.size();++i){
   const auto& x=ops[i];const auto op=SpvOp(x[0]&65535);
+  const bool stream=compact&&op==SpvOpAccessChain&&(x[3]==position||x[3]==blend||x[3]==out);
+  if(stream)check(mapped&&x.length==8&&indices.count(x[5]));
   clone.push_back(x[0]);
   for(unsigned j=1;j<x.length;++j){
+   if(stream&&j==5){clone.push_back(mapped);continue;}
    const bool literal=(op==SpvOpVectorShuffle&&j>=5)||(op==SpvOpCompositeExtract&&j>=4)||
                       (op==SpvOpFunction&&j==3)||(op==SpvOpSelectionMerge&&j==2);
    const auto at=rebase.find(x[j]);clone.push_back(!literal&&at!=rebase.end()?at->second:x[j]);
   }
+  if(i==guard)mapped=physical(clone,rebase.at(index));
  }
  Module::Insertions after;
  // A larger MOD can introduce workgroups the original dispatch never had.
@@ -1284,9 +1323,10 @@ inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code){
  emit(body,SpvOpSelectionMerge,{done,0});
  emit(body,SpvOpBranchConditional,{inside,compare,done});
  emit(body,SpvOpLabel,{compare});
+ const auto modIndex=physical(body,index);
  const auto address=[&](const Instruction& a){
   const auto p=id();
-  emit(body,SpvOpAccessChain,{a[1],p,rebase.at(a[3]),a[4],index,a[6],a[7]});
+  emit(body,SpvOpAccessChain,{a[1],p,rebase.at(a[3]),a[4],modIndex,a[6],a[7]});
   return p;
  };
  uint32_t same=0;

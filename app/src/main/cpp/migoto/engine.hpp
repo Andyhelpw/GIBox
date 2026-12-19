@@ -407,6 +407,8 @@ struct PresetTriggers {
 };
 using ResourceBindings=std::map<std::string,Ref>;
 struct DrawUndo {
+ // A speculative resource selection must never consume the real random stream.
+ bool probing=false,indeterminate=false;
  Engine* engine=nullptr;
  bool persistDirty=false;
  bool publicPersistDirty=false;
@@ -2184,7 +2186,10 @@ inline float RunState::poolValue(const std::string& name,std::optional<float> va
  return member==ResourceProperty::Filter?slotFilter(key):resourceProperty(key,member);
 }
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
-inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.randomUnit();
+inline float RunState::randomValue(float max){
+ if(max==0)return 0;
+ if(undo&&undo->probing){undo->indeterminate=true;return 0;}
+ float sign=max<0?-1.0f:1.0f;float u=e.randomUnit();
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
 
 inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where){

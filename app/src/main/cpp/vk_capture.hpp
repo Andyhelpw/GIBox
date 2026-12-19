@@ -2308,6 +2308,7 @@ public:
  }
  std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
+ std::atomic<uint64_t> skinLiveTrims{0},skinLiveSaved{0},skinCompactJobs{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinSharedInputs{0},skinNativeRangeReuse{0};
  std::atomic<uint64_t> skinPairedDispatches{0},skinPairFallbacks{0};
