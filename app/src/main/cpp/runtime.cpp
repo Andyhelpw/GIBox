@@ -955,6 +955,8 @@ struct Runtime::Impl {
      " mod_dispatch_vertices="+std::to_string(capture.skinModVertices.load(std::memory_order_relaxed))+
      " trimmed_dispatches="+std::to_string(capture.skinTrimmedDispatches.load(std::memory_order_relaxed))+
      " saved_vertices="+std::to_string(capture.skinSavedVertices.load(std::memory_order_relaxed))+
+     " shared_inputs="+std::to_string(capture.skinSharedInputs.load(std::memory_order_relaxed))+
+     " native_range_reuse="+std::to_string(capture.skinNativeRangeReuse.load(std::memory_order_relaxed))+
      " submitted_input_sets="+std::to_string(capture.skinUsageSets.load(std::memory_order_relaxed))+
      " submitted_distinct_vertices="+std::to_string(capture.skinUsedVertices.load(std::memory_order_relaxed))+
      " usage_omitted="+std::to_string(capture.skinUsageOmitted.load(std::memory_order_relaxed))+

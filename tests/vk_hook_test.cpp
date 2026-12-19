@@ -3692,7 +3692,7 @@ drawindexedinstanced = auto
                                                 {bones,0,64ull*seen.bones},{output,0,40ull*seen.vertices}}};
  skin.storage=fake<VkDescriptorSetLayout>(906);skin.uniform=fake<VkDescriptorSetLayout>(907);skin.pool=fake<VkDescriptorPool>(908);
  auto& gpu=skin.profiles[1];gpu.count=fake<VkDescriptorSet>(902);
- skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0}]=fake<VkDescriptorSet>(909);
+ skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0,1}]=fake<VkDescriptorSet>(909);
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  static unsigned dispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++dispatches;};
@@ -5177,14 +5177,54 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer={fake<VkBuffer>(9033),{},40,40};
  dev.skin.pool=fake<VkDescriptorPool>(9034);dev.skin.storage=fake<VkDescriptorSetLayout>(9035);dev.skin.uniform=fake<VkDescriptorSetLayout>(9036);
  dev.skin.profiles[0].count=fake<VkDescriptorSet>(9037);
- dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0}]=fake<VkDescriptorSet>(9038);
+ dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0,91}]=fake<VkDescriptorSet>(9038);
  static unsigned modDispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++modDispatches;};
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,[&]{assert(modDispatches==0);++native;});
  assert(native==4&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
- std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, verified reuse, distinct-input fallback, identity invalidation, incremental catalog)\n";
+ // Same skinned bytes but different materials/indices. One extra job for both,
+ // never one cached result for two different invocations of the stock shader.
+ auto& second=sharedSkins[1];
+ second.mesh=std::make_shared<ms::VulkanSkinPayload>(*sharedSkins[0].mesh);
+ second.mesh->attributes={42};second.mesh->indices={0,0};
+ second.iniDraws.resize(1);
+ indexSkinPoses(sharedSkins);
+ assert(poseKey(0)==poseKey(1)&&skinKey(0)!=skinKey(1));
+ dev.skin.profiles[1].ready=true;
+ dev.skin.sourceProfiles.clear();
+ pcSkinProfiles[{posHash,blendHash}]={0,1};
+ const auto merged=tracker.skinSharedInputs.load();
+ for(unsigned pose=0;pose<2;++pose){
+  const auto previous=recording.sharedProduced.at({output,91}).revision;
+  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+  assert(recording.sharedProduced.size()==1&&recording.sharedProduced.at({output,poseKey(1)}).revision!=previous);
+  assert(modDispatches==2+pose&&native==5+pose&&tracker.skinSharedInputs==merged+1+pose);
+ }
+ assert(dev.skin.sourceProfiles.at({position,blend}).size()==2);
+ second.mesh->weights[0]^=1;indexSkinPoses(sharedSkins);assert(poseKey(0)!=poseKey(1));
+ dev.skin.sourceProfiles.clear();
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ assert(native==7&&modDispatches==3&&recording.sharedProduced.empty());
+ second.mesh->weights.clear();second.weightOwner=0;indexSkinPoses(sharedSkins);assert(poseKey(0)==poseKey(1));
+ second.mesh->rest[0]^=1;indexSkinPoses(sharedSkins);assert(poseKey(0)!=poseKey(1));
+ // The current selection references only vertex 0. An additional, inactive
+ // packed stream must not prevent native reuse or be claimed as covered.
+ tracker.setSkinReplacement(true,true,{"Model"});
+ auto& packed=sharedSkins[0];
+ packed.mesh->vertices=2;packed.mesh->rest[0]=pos.front();packed.mesh->rest.resize(80,7);packed.mesh->weights.resize(64,8);
+ packed.presentDrivenGeometry=true;packed.liveVertexBounds={{0,1}};
+ const auto partial=tracker.skinNativeRangeReuse.load();
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ const auto& range=recording.sharedProduced.at({output,91});
+ assert(range.vertex==output&&range.coverage.covers({0,1})&&!range.coverage.covers({1,2}));
+ assert(native==8&&modDispatches==3&&tracker.skinNativeRangeReuse==partial+1);
+ packed.liveVertexBounds={{0,2}};
+ dev.skin.sharedOutput.at({output,91}).buffer.size=80;
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ assert(native==9&&modDispatches==4&&recording.sharedProduced.at({output,91}).vertex!=output);
+ std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, equivalent profiles, native range coverage, distinct-input fallback, identity invalidation, incremental catalog)\n";
 }
 static void renderKeyTrial(){
  using namespace ms::vkcap;

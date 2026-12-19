@@ -2287,6 +2287,7 @@ public:
  std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
+ std::atomic<uint64_t> skinSharedInputs{0},skinNativeRangeReuse{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
 private:
  void replaceDrawHashes(const std::vector<uint32_t>& hashes){
