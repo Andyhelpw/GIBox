@@ -19,6 +19,31 @@ public final class DeviceHashes {
      *  monster's (an owner in the table) or the glider's (Flycloak_). */
     private final Set<String> scene = new HashSet<>();
 
+    // The installed tables contain one record per line. Keep only the
+    // domain indexes, not tens of thousands of parsed JSON object trees.
+    static void meshRows(File file,java.util.function.Consumer<Map<String,Object>> consume)throws Exception{
+        Json.check(file.isFile()&&file.length()<=64L<<20,"哈希表不存在或过大");
+        try(java.io.BufferedReader in=java.nio.file.Files.newBufferedReader(file.toPath(),java.nio.charset.StandardCharsets.UTF_8)){
+            String header=in.readLine();
+            if("{\"format\":\"gibox-hash-map\",\"version\":1,\"meshes\":[".equals(header)){
+                int count=0;boolean more=true;
+                for(String row;(row=in.readLine())!=null;){
+                    row=row.trim();
+                    if(row.equals("]}")&&(!more||count==0))return;
+                    Json.check(more&&++count<=262144,"网格列表无效");
+                    more=row.endsWith(",");
+                    consume.accept(Json.obj(Json.parse(more?row.substring(0,row.length()-1):row),"mesh"));
+                }
+                throw new IllegalArgumentException("哈希表提前结束");
+            }
+            // User captures may use arbitrary JSON formatting.
+            StringBuilder text=new StringBuilder();
+            if(header!=null)text.append(header.startsWith("\ufeff")?header.substring(1):header);
+            String line;while((line=in.readLine())!=null)text.append('\n').append(line);
+            Map<String,Object> doc=Json.obj(Json.parse(text.toString()),file.getName());
+            for(Object item:Json.arr(doc.get("meshes"),"meshes",0,262144))consume.accept(Json.obj(item,"mesh"));
+        }
+    }
     private static String cachedKey; private static DeviceHashes cached;
     /** The three files as last read, by path, time and size: the bundled table is ~10 MB (1.0.3), and the character
      *  list, the outfit guess and each conversion ask for it; it is parsed again only when a file changed. */
@@ -31,21 +56,20 @@ public final class DeviceHashes {
     private static DeviceHashes read(File sharedDir) {
         DeviceHashes d = new DeviceHashes();
         for (String f : new String[]{"device-hashes.json", "hash-map.json"}) {   // a capture wins within the same avatar
-            try { Map<String, Object> j = Json.obj(Json.read(new File(sharedDir, f), 64L << 20), f);
-                for (Object m : Json.arr(j.get("meshes"), "meshes", 0, 262144)) { Map<String, Object> e = Json.obj(m, "mesh");
+            try { meshRows(new File(sharedDir,f),e->{
                     if (e.get("ib") instanceof String && !(e.get("avatar") instanceof String && !((String) e.get("avatar")).isEmpty())
                         && ((e.get("owner") instanceof String && !((String) e.get("owner")).isEmpty()) || String.valueOf(e.get("mesh")).startsWith("Flycloak_")))
                         d.scene.add(((String) e.get("ib")).toLowerCase(Locale.ROOT));
-                    if (!(e.get("ib") instanceof String) || !(e.get("avatar") instanceof String) || ((String) e.get("avatar")).isEmpty()) continue;
+                    if (!(e.get("ib") instanceof String) || !(e.get("avatar") instanceof String) || ((String) e.get("avatar")).isEmpty()) return;
                     String renderer = e.get("renderer") instanceof String ? (String) e.get("renderer") : "", mesh = e.get("mesh") instanceof String ? (String) e.get("mesh") : "";
-                    if (renderer.isEmpty()) continue;
+                    if (renderer.isEmpty()) return;
                     // The renderer as the game names it: the mesh's spelling when it is the same name (Hat_Off), else as captured.
                     String name = mesh.toLowerCase(Locale.ROOT).equals(renderer.toLowerCase(Locale.ROOT)) ? mesh : renderer;
                     String ib = ((String) e.get("ib")).toLowerCase(Locale.ROOT);
                     d.add(ib, (String) e.get("avatar"), name);
                     if (e.get("avatarAliases") instanceof List) for (Object alias : (List<?>) e.get("avatarAliases"))
                         if (alias instanceof String && !((String) alias).isEmpty()) d.add(ib, (String) alias, name);
-                } }
+                }); }
             catch (Exception ignored) {}
         }
         try { Map<String, Object> j = Json.obj(Json.read(new File(sharedDir, "pc-hashes.json"), 64L << 20), "pc-hashes.json");
@@ -59,7 +83,18 @@ public final class DeviceHashes {
 
     /** pc-hashes.json: texture hash -> {IB hash, the draw's first index, role (diffuse / lightmap / normalmap)} of every
      *  PC draw that binds it, for the converter's "this =" texture replacements. Empty when the file is missing. */
-    public static Map<String, List<String[]>> pcTextures(File sharedDir) {
+    private static String pcStamp;
+    private static Map<String,List<String[]>> pcIndex;
+    public static synchronized Map<String,List<String[]>> pcTextures(File sharedDir){
+        File file=new File(sharedDir,"pc-hashes.json");
+        String key=file.getAbsolutePath()+"|"+file.length()+"|"+file.lastModified();
+        if(!key.equals(pcStamp)){
+            pcIndex=Collections.unmodifiableMap(readPcTextures(sharedDir));
+            pcStamp=key;
+        }
+        return pcIndex;
+    }
+    private static Map<String, List<String[]>> readPcTextures(File sharedDir) {
         Map<String, List<String[]>> out = new HashMap<>();
         try { Map<String, Object> j = Json.obj(Json.read(new File(sharedDir, "pc-hashes.json"), 64L << 20), "pc-hashes.json");
             for (Object c : Json.arr(j.get("characters"), "characters", 0, 1024)) { Map<String, Object> ch = Json.obj(c, "character");

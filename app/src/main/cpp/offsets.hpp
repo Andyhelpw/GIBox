@@ -129,6 +129,9 @@ enum Offset:uintptr_t {
  // 29439, 16274). The first two are hooked (bodies of 0xbc and 0x5e4+ bytes), the others called.
  uiTextSet=0xcc4f230,uiTextPopulate=0xcc4fbe4,uiVertexClear=0x8c68bdc,behaviourEnabled=0x9dd52cc,
  componentByName=0x9577674,lodPause=0x1352d114,lodResume=0x1352d11c,lodSelfPaused=0x1352d120,lodCurrent=0x1352d074,
+ // Optional 7.3 APIs. The legacy CN profile uses the keys themselves as RVAs.
+ avatarLodShift=notFound+1,lodGroups,lodCount,lodAt,lodSet,lodApply,lodImmediate,
+ objectGetType,arrayCreate,arraySet,lodShiftGroup,
  // JDIIHHFJKBM.AAKKKEMMMCA(this, ulong key, bool success, uint handle, GameObject asset, MethodInfo*): the game's async
  // model hand-off. In handoff-20377 (7 hand-offs, 5 characters, party screen / detail page) the asset arrived as an
  // inactive GameObject whose SkinnedMeshRenderers already had Mesh, materials and bones, on the Tick thread, and nothing
@@ -235,14 +238,14 @@ inline const Profile& globalProfile(){static const Profile p{"32f920af1fd831959a
   {loadingRender,"883601b008d141f9087940f9a80000b4"},
   {profileCtor,"0867faf0e966faf0003d41fd28008052"},{profileV3Ctor,"c9aaf8900814a852203d41fd080c01b9"},
   {loginSceneUpdate,"fe4fbfa9a84402f0f30300aa09d55539"}},0x238};return p;}
-// 7.4. Match the two dumps by declaring class and full signature. Method indices
+// 7.3.0_49735282_49816948. Match the two dumps by declaring class and full signature. Method indices
 // for game classes differ by region. Only entries used by the current runtime
 // are mapped here. Never substitute an RVA from the 7.2 enum for a missing key.
 // The per-frame callback is MoleMole.GameManager.Update on the Unity main thread.
 // JGJPLLGFOCF.MJJJAMNHNIJ loads the IGCKGGHDHKB singleton (manager + slot).
 // The candidate lists contain PFFMKHBGKEA entities. Its MonoVisualEntityTool
 // and DBAMOOKHKNE's MonoInLevelMainPage move independently between regions.
-inline Profile makeProfile74(bool global){
+inline Profile makeProfile73(bool global){
  Profile p=global?Profile{
   "fb64838841d8e283d2746dda269ef9269838a17f","",0,0x93e0,0x30,0x68,
   {0x20,0x40,0x48,0x88,0xa0,0xb0,0xf8,0x108,0x150,0x188,0x190,0x210},
@@ -292,11 +295,28 @@ inline Profile makeProfile74(bool global){
   {lodResume,              0x115b8958, 0x1142c91c},
   {lodSelfPaused,          0x115b895c, 0x1142c920},
   {lodCurrent,             0x115b88b0, 0x1142c874},
+  // MonoAvatarLodLevelDownHelper slot 4 and MonoLodLevelDownHelper.get_meshGroups.
+  {avatarLodShift,         0x0a928924, 0x0a4ec0a0},
+  {lodGroups,              0x10f327f0, 0x10f87c7c},
+  // MonoLodLevelDownHelper.Awake's per-group method (MiHoYoLodMeshGroup, int).
+  {lodShiftGroup,          0x10f325b0, 0x10f87eec},
+  // MiHoYoLodMeshGroup and MiHoYoLodLoader (method indices 56754-55, 56757, 56783, 56777).
+  {lodCount,               0x115b8984, 0x1142c948},
+  {lodAt,                  0x115b89a0, 0x1142c964},
+  {lodSet,                 0x115b89a8, 0x1142c96c},
+  {lodApply,               0x115b897c, 0x1142c940},
+  {lodImmediate,           0x115b8954, 0x1142c918},
+  {objectGetType,          0x07f269c4, 0x07f2a870},
+  {arrayCreate,            0x08bb57fc, 0x092e99c4},
+  {arraySet,               0x08bb2cc4, 0x092e6e88},
   {uiTextSet,              0x0fb53dd0, 0x09e2bb40},
   {uiTextPopulate,         0x0fb54784, 0x09e2c4f4},
   {uiVertexClear,          0x10f3f6d8, 0x10f94d4c},
   {behaviourEnabled,       0x090ca204, 0x0889d670},
-  {cameraFadeSet,          0x0bdbe264, 0x086f084c},
+  // HHIKNMLNICD.AANHOPNIPNE(float) writes KKEMLJJHOLK (+0x141c CN, +0x15f0 global).
+  // DCBMLGFONBM distributes that value to both visuals before ECFICDJDBAN
+  // receives only a thresholded 0/1 shader flag. The two setters share a prologue.
+  {cameraFadeSet,          0x0bdcade8, 0x086ec740},
   {synthesisHudFrame,      0x0f869f28, 0x0fce01cc},
   {synthesisClick,         0x08db95bc, 0x094ecf00},
   {synthesisOpen,          0x1185cf80, 0x0ee0cb24},
@@ -332,7 +352,7 @@ inline Profile makeProfile74(bool global){
   {textureFilter,          0x10eae5c4, 0x10f03a8c},
  };
  for(const auto& entry:entries)p.rvas.emplace_back(entry.key,global?entry.global:entry.cn);
- // HHIKNMLNICD.ECFICDJDBAN(float), DBAMOOKHKNE.LateUpdateView(),
+ // HHIKNMLNICD.AANHOPNIPNE(float), DBAMOOKHKNE.LateUpdateView(),
  // UnityEvent.Invoke() and JCBGPHHFFOH.FANKCNAFLID(string,string,Action,entity,interaction).
  p.checks={
   {cameraFadeSet,"ffc300d1e80b00fdfe0f00f9f44f02a9"},
@@ -358,9 +378,9 @@ inline bool select(const std::string& id){
   for(const auto& c:handoffChecks)p.checks.push_back({c.rva,c.hex});
   for(const auto& c:bindChecks)p.checks.push_back({c.rva,c.hex});
   return p;}();
- static const Profile cn74=makeProfile74(false),global74=makeProfile74(true);
+ static const Profile cn73=makeProfile73(false),global73=makeProfile73(true);
  const Profile* selected=nullptr;
- for(auto* candidate:{&cn,&globalProfile(),&cn74,&global74}){
+ for(auto* candidate:{&cn,&globalProfile(),&cn73,&global73}){
   if(id==candidate->buildId){selected=candidate;break;}
  }
  if(!selected)return false;

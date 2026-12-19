@@ -6,13 +6,14 @@ root=Path(__file__).resolve().parents[1]
 out=root/'build'/'host'
 out.mkdir(parents=True,exist_ok=True)
 def run(cmd):
+    if Path(cmd[0]).name=='java':cmd=[cmd[0],f'-Djava.library.path={out}',*cmd[1:]]
     subprocess.run([str(x) for x in cmd],cwd=root,check=True)
 flags=['-std=c++17','-Wall','-Wextra','-Werror','-DGIBOX_HOST_TEST','-Iapp/src/main/cpp','-Ithird_party/bcdec']
 run(['g++',*flags,'tests/core_test.cpp','app/src/main/cpp/runtime.cpp','app/src/main/cpp/dds.cpp','-o',out/'core_test'])
 run([out/'core_test'])
 run(['g++',*flags,'-pthread','tests/portable_synthesis_test.cpp','-o',out/'portable_synthesis_test'])
 run([out/'portable_synthesis_test'])
-for client in ('--global','--cn74','--global74'):
+for client in ('--global','--cn73','--global73'):
     run([out/'portable_synthesis_test',client])
 run(['g++',*flags,'tests/camera_fade_test.cpp','-o',out/'camera_fade_test'])
 run([out/'camera_fade_test'])
@@ -41,6 +42,18 @@ for name in ['ModernEntry','Loader','Control','NativeBridge','ModuleStatus','Sha
 print('Modern entry classes: PASS (no legacy Xposed API reachable)')
 java=shutil.which('java')
 if not java:raise RuntimeError('JDK 17 is required')
+rustc=shutil.which('rustc')
+if not rustc:raise RuntimeError('rustc is required for the converter')
+rust=root/'app/src/main/rust/lib.rs'
+run([rustc,'--edition=2021','--test',rust,'-o',out/'rust_tests'])
+run([out/'rust_tests'])
+archive=out/'libgibox_conversion.a'
+run([rustc,'--edition=2021','--crate-type=staticlib','--crate-name','gibox_conversion','-C','panic=abort',
+     '-C','opt-level=2','-C','relocation-model=pic',rust,'-o',archive])
+jni=Path(java).resolve().parents[1]/'include'
+run(['g++',*flags,'-DGIBOX_NO_PNG','-DGIBOX_NO_ASTC','-fPIC','-shared','-I'+str(jni),'-I'+str(jni/'linux'),
+     'app/src/main/cpp/conversion_jni.cpp','app/src/main/cpp/dds.cpp',archive,'-Wl,--exclude-libs,ALL',
+     '-Wl,--no-undefined','-pthread','-ldl','-lm','-lz','-o',out/'libgibox.so'])
 stubsrc=out/'stub-src';stubclasses=out/'stub-classes';classes=out/'classes'
 for path in [stubsrc,stubclasses,classes]:
     if path.exists():shutil.rmtree(path)
@@ -50,6 +63,7 @@ run([java,'com.sun.tools.javac.Main','--release','8','-d',stubclasses,*stubs])
 sources=sorted((root/'app/src/main/java').rglob('*.java'))
 run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',classes,*sources,*sorted((root/'tests').glob('*.java'))])
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
+run([java,'-Xmx48m','-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ConversionTest'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.PublicValidationTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])

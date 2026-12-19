@@ -27,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -242,7 +243,7 @@ class AppState private constructor(private val context: Context) {
                 if (folder != null) folder.copyTo(target) else archive!!.copyTo(target, log)
             }
             externalLibraries.change(name, source, update != null, gameRoots(pkg).map(Control::shared), decoder, log)
-        }, ::librariesChanged)
+        }, done = ::librariesChanged)
     }
 
     internal fun deleteLibrary(name: String) {
@@ -250,7 +251,7 @@ class AppState private constructor(private val context: Context) {
         prompt = Prompt("删除公共库", "删除「$name」后，依赖它的 MOD 将缺少对应组件。", "删除", {
             work("删除公共库", "正在更新公共库…", { log ->
                 externalLibraries.change(name, null, true, gameRoots(pkg).map(Control::shared), decoder, log)
-            }, ::librariesChanged)
+            }, done = ::librariesChanged)
         }, "取消", destructive = true)
     }
 
@@ -284,6 +285,7 @@ class AppState private constructor(private val context: Context) {
         val shared = sharedModels ?: configureShared()
         fun publish(result: Importer.Result): Pair<Importer.Result, List<String>> {
             if (result.component != null) return result to result.notes
+            ConversionProgress.at("正在同步游戏目录", 95)
             val notes = shared.publish(result.model)
             runCatching { NativeBridge.missingLibraries(Control.shared(pkg), result.model) }
                 .onSuccess { missing ->
@@ -414,6 +416,7 @@ class AppState private constructor(private val context: Context) {
         if (gameRenderingRecently()) return false
         if (!synchronized(checkedTexturePacks) { checkedTexturePacks.add(pkg) }) return false
         val upgradeDecoder = object : ModelConverter.TextureDecoder by decoder {
+            override fun gpuAllowed() = false
             override fun encodeGpu(image: ByteArray, dds: Boolean, linear: Boolean, color: Int, role: Int,
                                    flip: Boolean, circle: Boolean, aspect: Float, fit: Int): ByteArray? = null
         }
@@ -438,8 +441,13 @@ class AppState private constructor(private val context: Context) {
                 AppLog.info(pkg, LOGGER, "texture-pack-upgrade ${mod.name} GPU 贴图 v${manifest.gpuTextureVersion} → v${GpuTextures.VERSION}")
                 val staging = java.nio.file.Files.createTempDirectory(model.parentFile!!.toPath(), ".texture-upgrade-").toFile()
                 try {
-                    val built = Importer.upgradeTexturePack(mod, manifest, staging, Control.bones(pkg), upgradeDecoder, log,
-                        !experiment("skip3dmConversion"))
+                    ConversionTextures.begin()
+                    val built = try {
+                        Importer.upgradeTexturePack(mod, manifest, staging, Control.bones(pkg), upgradeDecoder, log,
+                            !experiment("skip3dmConversion"))
+                    } finally {
+                        ConversionTextures.end(textureCache)
+                    }
                     if (gameRenderingRecently()) {
                         synchronized(checkedTexturePacks) { checkedTexturePacks.remove(pkg) }
                         break
@@ -495,8 +503,9 @@ class AppState private constructor(private val context: Context) {
                 val shared = sharedModels ?: configureShared(pkg)
                 val targets = gameRoots(pkg)
                 for ((file, what) in listOf("pc-hashes.json" to "PC hash 数据库", "device-hashes.json" to "手机 hash 表", OfflineSkeletons.FILE to "离线骨骼表")) {
-                    val bytes = context.assets.open(file).use { it.readBytes() }
-                    for (target in targets) if (Control.installShared(target, file, bytes)) AppLog.info(target, LOGGER, "shared-installed $what（${bytes.size / 1024} KB）")
+                    for (target in targets) if (Control.installSharedStream(target, file) { context.assets.open(file) }) {
+                        AppLog.info(target, LOGGER, "shared-installed $what")
+                    }
                 }
                 for (target in targets) Control.installShared(target, "skeleton-policy.json", OfflineSkeletons.capturePolicy(Control.shared(target)))
                 shared.prepare(pkg)
@@ -868,6 +877,7 @@ class AppState private constructor(private val context: Context) {
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
         convertJob(activate = true) { log, use3dm, review ->
+            ConversionProgress.at("正在解压 MOD", 3)
             val pending = Importer.prepare(source, modsRoot, log)
             try {
                 val name = Importer.freeName(modsRoot, modelsRoot, Importer.suggestName(source.name()))
@@ -879,6 +889,7 @@ class AppState private constructor(private val context: Context) {
                     }
                 } else {
                     File(pending, ModTargets.FILE).delete()
+                    ConversionProgress.at("正在匹配资源哈希", 10)
                     ModTargets.refresh(pending, Control.shared(game))
                     ModLibrary.setOverride(pending, "name", name)
                     ModLibrary.setOverride(pending, "id", null)
@@ -933,12 +944,12 @@ class AppState private constructor(private val context: Context) {
 
     private fun convertJob(activate: Boolean = false, job: (StringBuilder, Boolean, ModelConverter.BoneReview) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
-        work("转换", "正在转换...", { log ->
+        work("转换", "正在准备转换", { log ->
             convertShared { review ->
                 try { job(log, use3dm, review).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
                 catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
             }
-        }) { converted ->
+        }, conversions = 1) { converted ->
             if (converted == null) {
                 refresh()
                 notifyUser("已取消使用转换结果，原文件已保留")
@@ -978,22 +989,23 @@ class AppState private constructor(private val context: Context) {
             onConfirm = {
                 val use3dm = !experiment("skip3dmConversion")
                 AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
-                work("重新转换", "正在转换...", { _ ->
+                work("重新转换", "正在准备转换", { _ ->
                     val failed = ArrayList<String>()
                     var skipped = 0
-                    list.forEach { mod ->
+                    list.forEachIndexed { index, mod ->
+                        ConversionProgress.current.get()?.item(index)
                         val name = label(mod.name)
                         val log = StringBuilder()
                         try {
                             val (_, notes) = convertShared { review ->
                                 Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm, review)
-                            } ?: run { skipped++; return@forEach }
+                            } ?: run { skipped++; return@forEachIndexed }
                             AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
                             for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
                         } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
                     }
                     failed to skipped
-                }) { (failed, skipped) ->
+                }, conversions = list.size) { (failed, skipped) ->
                     refresh()
                     val summary = "成功 ${list.size - failed.size - skipped} 个" + if (skipped > 0) "，已跳过 $skipped 个" else ""
                     AppLog.info(game, LOGGER, "reconvert-done $summary，失败 ${failed.size}")
@@ -1035,7 +1047,7 @@ class AppState private constructor(private val context: Context) {
     fun manualConvert(src: String, bones: String, id: Int, name: String, mapping: String, variants: Boolean) {
         val dest = File(modelsRoot, name)
         if (dest.exists()) { prompt = Prompt("错误", "输出目录已经存在，请换一个模型名：$dest"); return }
-        work("手动转换", "正在转换...", { log ->
+        work("手动转换", "正在准备转换", { log ->
             convertShared { review ->
                 val options = ModelConverter.Options().mapping(mapping).variants(variants)
                 options.indexedVulkan = true
@@ -1044,7 +1056,7 @@ class AppState private constructor(private val context: Context) {
                     model = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
                 }
             }
-        }) { converted ->
+        }, conversions = 1) { converted ->
             if (converted == null) return@work
             val (result, failures) = converted
             val out = result.model
@@ -1166,7 +1178,30 @@ class AppState private constructor(private val context: Context) {
     })
 
     // ---------------------------------------------------------------- background work, errors
+    private val textureCache by lazy { File(context.cacheDir, "converted-textures") }
     private val decoder = object : ModelConverter.TextureDecoder {
+        override fun cacheRoot() = textureCache
+        override fun gpuAllowed() = !gameRenderingRecently()
+        override fun background() {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        }
+        override fun convertFile(source: ByteArray, output: ByteArray, options: IntArray, metadata: IntArray) {
+            val thread = android.os.Process.myTid()
+            val priority = android.os.Process.getThreadPriority(thread)
+            val lower = priority < android.os.Process.THREAD_PRIORITY_BACKGROUND
+            if (lower) background()
+            try {
+                ConversionIO.texture(source, output, options, metadata)
+            } finally {
+                if (lower) android.os.Process.setThreadPriority(thread, priority)
+            }
+        }
+        override fun availableBytes(): Long {
+            val info = ActivityManager.MemoryInfo()
+            val manager = context.getSystemService(ActivityManager::class.java) ?: return Runtime.getRuntime().maxMemory()
+            manager.getMemoryInfo(info)
+            return (info.availMem - info.threshold).coerceAtLeast(0L)
+        }
         override fun decode(image: ByteArray): ByteArray = NativeBridge.decodeTexture(image)
         override fun decodeModel(image: ByteArray, linear: Boolean, colorSpace: Int): ByteArray =
             NativeBridge.decodeModelTexture(image, linear, colorSpace)
@@ -1185,13 +1220,43 @@ class AppState private constructor(private val context: Context) {
             }
         }
     }
-    private fun <T> work(title: String, text: String, job: suspend (StringBuilder) -> T, done: (T) -> Unit) {
-        busy = text
+    private var workId = 0L
+    private fun <T> work(title: String, text: String, job: suspend (StringBuilder) -> T, conversions: Int = 0, done: (T) -> Unit) {
+        if (busy != null) return
+        val id = ++workId
+        val progress = if (conversions > 0) ConversionProgress(conversions) { stage, percent ->
+            scope.launch {
+                if (id == workId && busy != null) busy = "$stage\n$percent%"
+            }
+        } else null
+        busy = if (progress == null) text else "$text\n0%"
         scope.launch {
             val log = StringBuilder()
-            val result = withContext(Dispatchers.IO) { runCatching { job(log) } }
-            busy = null
-            result.fold(onSuccess = done, onFailure = { fail(title, it, log) })
+            try {
+                val result = withContext(Dispatchers.IO + ConversionProgress.current.asContextElement(progress)) {
+                    runCatching {
+                        ConversionTextures.begin()
+                        try { job(log) } finally {
+                            runCatching { ConversionTextures.end(textureCache) }
+                                .onFailure { AppLog.warning(game, LOGGER, "texture-cache-cleanup $it") }
+                        }
+                    }
+                }
+                if (result.isSuccess && progress != null && result.getOrNull() != null) {
+                    ++workId
+                    busy = (if (conversions > 1) "批量处理结束" else "转换完成") + "\n100%"
+                    kotlinx.coroutines.delay(120)
+                }
+                result.fold(onSuccess = done, onFailure = {
+                    progress?.let { p ->
+                        log.append("\n失败阶段：").append(p.diagnostic())
+                        AppLog.warning(game, LOGGER, "conversion-stage ${p.diagnostic()} ${it.stackTrace.firstOrNull()}")
+                    }
+                    fail(title, it, log)
+                })
+            } finally {
+                busy = null
+            }
         }
     }
     fun fail(what: String, e: Throwable, log: StringBuilder?) {

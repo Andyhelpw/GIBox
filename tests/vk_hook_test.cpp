@@ -3266,14 +3266,59 @@ static void vertexLayoutTrial(){
  for(unsigned b=0;b<40;b++)mesh.attributes.push_back(uint8_t(b+1));
  auto repacked=packSkinAttributes(mesh,packed.attributes);
  assert(repacked.size()==24&&repacked[0]==1&&repacked[11]==12&&repacked[12]==21&&repacked[23]==32);
+ vertex.vertexAttributeDescriptionCount=2;
+ auto colorOnly=skinDrawLayout(pipeline,nullptr);
+ assert(colorOnly.attributes.bytes!=packed.attributes.bytes);
+ assert(colorOnly.storage(20).bytes==packed.storage(20).bytes);
+ assert(packSkinAttributes(mesh,colorOnly.storage(20))==repacked);
+ vertex.vertexAttributeDescriptionCount=attributes.size();
  bindings[1].stride=24;
  auto padded=skinDrawLayout(pipeline,nullptr);
  assert(padded.bindings==3&&padded.attributes.stride==24&&packSkinAttributes(mesh,padded.attributes)[23]==0);
+ assert(padded.storage(20).fits(mesh)&&padded.storage(20).bytes==padded.attributes.bytes);
  bindings[1].stride=8;attributes[1]={2,1,VK_FORMAT_R32G32_SFLOAT,0};vertex.vertexAttributeDescriptionCount=2;
  std::array<uint8_t,32> semantics{};semantics[2]=5;
  auto uvOnly=skinDrawLayout(pipeline,&semantics);
  assert(uvOnly.bindings==3&&uvOnly.attributes.stride==8&&packSkinAttributes(mesh,uvOnly.attributes)[8]==25);
  assert(!skinDrawLayout(pipeline,nullptr).bindings);
+ {
+  // A wider model may use a narrow depth pass and duplicate the last UV at two shader locations.
+  ms::VulkanSkinPayload wide;wide.vertices=2;wide.attributeStride=28;
+  for(unsigned b=0;b<56;++b)wide.attributes.push_back(uint8_t(b+1));
+  auto narrow=packSkinAttributes(wide,packed.attributes);
+  assert(narrow.size()==24&&narrow[12]==29&&narrow[23]==40);
+  semantics[2]=7;
+  auto third=skinDrawLayout(pipeline,&semantics);
+  assert(packSkinAttributes(wide,third.attributes)[8]==49&&packSkinAttributes(mesh,third.attributes).empty());
+  std::array<VkVertexInputAttributeDescription,7> extended{{attributes[0],{1,2,VK_FORMAT_R32G32B32_SFLOAT,0},
+   {2,1,VK_FORMAT_R8G8B8A8_UNORM,0},{3,1,VK_FORMAT_R32G32_SFLOAT,4},{4,1,VK_FORMAT_R32G32_SFLOAT,12},
+   {5,1,VK_FORMAT_R32G32_SFLOAT,20},{6,1,VK_FORMAT_R32G32_SFLOAT,20}}};
+  vertex.pVertexAttributeDescriptions=extended.data();vertex.vertexAttributeDescriptionCount=extended.size();
+  bindings[1].stride=28;
+  for(unsigned history:{0u,40u}){
+   bindings[2].stride=history;auto layout=skinDrawLayout(pipeline,nullptr);
+   assert(layout.bindings==(history?7u:3u)&&layout.attributes.packed(wide.attributeStride));
+   assert(packSkinAttributes(wide,layout.attributes)==wide.attributes&&!layout.attributes.fits(mesh));
+  }
+  // Compact auxiliary streams need semantics and may reorder the original UVs.
+  auto compact=extended;
+  compact[2]={2,1,VK_FORMAT_R32G32_SFLOAT,0};compact[3]={3,1,VK_FORMAT_R32G32_SFLOAT,8};
+  vertex.pVertexAttributeDescriptions=compact.data();vertex.vertexAttributeDescriptionCount=4;
+  bindings[1].stride=16;semantics[2]=7;semantics[3]=5;
+  auto mapped=skinDrawLayout(pipeline,&semantics);
+  assert(mapped.storage(28).bytes==mapped.attributes.bytes);
+  auto pairs=packSkinAttributes(wide,mapped.attributes);
+  assert(pairs.size()==32&&pairs[0]==21&&pairs[8]==5&&pairs[16]==49&&pairs[24]==33);
+  assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  vertex.pVertexAttributeDescriptions=extended.data();vertex.vertexAttributeDescriptionCount=extended.size();
+  bindings[1].stride=28;
+  extended.back().offset=28;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  bindings[1].stride=36;auto four=skinDrawLayout(pipeline,nullptr);
+  assert(four.attributes.packed(36)&&!four.attributes.fits(wide));
+  extended.back().offset=24;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  extended.back().offset=28;extended.back().format=VK_FORMAT_R32G32_UINT;assert(!skinDrawLayout(pipeline,nullptr).bindings);
+  vertex.pVertexAttributeDescriptions=attributes.data();bindings[2].stride=0;
+ }
  bindings[1].stride=12;attributes[1]={6,1,VK_FORMAT_R8G8B8A8_UNORM,0};vertex.vertexAttributeDescriptionCount=attributes.size();
  bindings[0].stride=32;assert(!skinDrawLayout(pipeline,nullptr).bindings);bindings[0].stride=40;
  attributes[0].offset=12;assert(!skinDrawLayout(pipeline,nullptr).bindings);attributes[0].offset=0;
@@ -3482,6 +3527,14 @@ drawindexedinstanced = auto
   const std::string signature="kind=drawindexed;count=6;start=0;base=0;ib=mod-geometry;|kind=drawindexed;count=auto;start=0;base=0;ib=mod-geometry;|";
   match.rows.emplace(signature,std::vector<size_t>{0,1});
   const ms::vkcap::SkinHit hit{1,0,0,9,ibHash};
+  // A prevalidated hash-wide skip must not replay this slot's INI draws.
+  auto omitted=hit;omitted.first=12;omitted.skipRemainder=true;
+  const auto hidden=tintDraw(c,0,omitted);
+  assert(hidden.skip&&hidden.draws.empty()&&!hidden.replacement);
+  assert(!tintDraw(c,0,omitted,0,nullptr,1,{},false).skip);
+  skin.seenOutputs[state.vertex[0]].bones=11;
+  assert(!tintDraw(c,0,omitted).skip);
+  skin.seenOutputs[state.vertex[0]].bones=21;
   const auto active=tintDraw(c,0,hit,5,nullptr,3);
   assert(active.replacement==original&&active.draws.size()==3);
   assert(active.draws[0].instances.callerGeometry&&active.draws[0].instances.first==5&&active.draws[0].instances.count==3);
@@ -3549,6 +3602,7 @@ drawindexedinstanced = auto
  };
  const auto expected=std::vector<uintptr_t>{34,204,204,2000,14,5,23,101,200,201};
  for(unsigned i=0;i<2;i++){
+  if(i==1)dev.demandOnlySkins.insert(1); // No reservation: still bind the resident material.
   call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
   assert(call==expected&&updates==5&&dispatches==2&&T().lightMapDraws==i+1);
  }
@@ -3557,9 +3611,11 @@ drawindexedinstanced = auto
  refreshWarmSelection(dev);
  assert(dev.upload.warm==std::set<unsigned>{1});
  assert((dev.upload.protectedWarm==std::set<unsigned>{0,1}));
+ dev.demandOnlySkins.insert(1);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{26226})&&dev.upload.requested==std::set<unsigned>{1});
  dev.upload.images[1].view=lightView;dev.upload.requested.clear();dev.upload.warm.clear();sharedImages.clear();
+ dev.demandOnlySkins.clear();
  // The same draw executor can select its model by a Vulkan shader and vertex upload without a PC IB rule.
  T().iniSkinRules.clear();
  const uint32_t code[]={0x07230203u,0x10000u,0u,8u,0u};const unsigned usedVertex=203;
@@ -4474,7 +4530,9 @@ static void ordinaryTextureTrial(){
  dev.shaders.cached.emplace(ShaderPipelines::Key{other,statePair,{}},
                             ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
  const auto draw=ms::vkcap::RenderDraw{false,12,1,0,0,0};
+ dev.demandOnlyTextures.insert(0);
  const auto waiting=planTextureDraw(command,draw);
+ dev.demandOnlyTextures.clear();
  assert(waiting&&waiting->skip&&waiting->before.size()==1);
  assert(dev.shaders.pending.size()==2);
  const auto& requested=dev.shaders.pending.back();
@@ -4722,6 +4780,41 @@ static void partialTextureTrial(){
  assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
         texturePrograms[0].original->staticTextures.at(0x98765432u)==0&&
         std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
+ // A model and a texture companion share the same source INI. Recreating
+ // material overrides as stand-alone routes would block deferred skin draws.
+ write(dir+"/source.ini",R"ini([TextureOverrideMesh]
+hash = aabbccdd
+handling = skip
+drawindexed = auto
+[TextureOverrideFirst]
+hash = aabbccdd
+match_first_index = 0
+ps-t0 = ResourceColor
+[TextureOverrideNext]
+hash = aabbccdd
+match_first_index = 12
+ps-t0 = ResourceColor
+[TextureOverrideIndependent]
+hash = 98765432
+this = ResourceColor
+[ResourceColor]
+filename = Color.dds
+)ini");
+ write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g5b","character":{"id":1},
+  "gpuIni":"source.ini","variants":{},"textures":[{"resource":"resourcecolor","file":"textures/0.rgba","width":2,"height":2}],
+  "diag":{"format":"gibox-texture-diag","version":1,"packedHashes":["AABBCCDD"],"rules":[
+   {"section":"TextureOverrideFirst","kind":"segment","hash":"aabbccdd","first":0,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideNext","kind":"segment","hash":"aabbccdd","first":12,"textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"TextureOverrideIndependent","kind":"hash-unknown","hash":"98765432","textures":[{"slot":"this","resource":"resourcecolor","role":"diffuse"}]},
+   {"section":"OtherIB","kind":"whole-ib","hash":"10203040","textures":[{"slot":"ps-t0","resource":"resourcecolor","role":"diffuse"}]}
+  ]}})json");
+ vkhook::stageVulkanRegistry(shared,{name},{});
+ vkhook::publishVulkanRegistry(true,{name},{}, "original");
+ assert(texturePrograms.size()==1&&texturePrograms[0].original);
+ const auto& companion=texturePrograms[0];
+ assert(companion.original->hashes.count(0x98765432u)&&!companion.original->hashes.count(0xaabbccddu));
+ assert(companion.rules.size()==1&&companion.rules[0].ib==0x10203040u);
+ assert(!textureIBPrograms.count(0xaabbccddu)&&textureIBPrograms.count(0x10203040u));
  const std::string geometry=R"json({"format":"gibox-texture-mod","version":3,"name":"Mixed","generation":"g6","character":{"id":1},
   "gpuIni":"source.ini","variants":{},"textures":[],
   "gpuBuffers":[{"resource":"resourcegeometry","file":"buffers/0.bin","bytes":6}],
@@ -4809,6 +4902,25 @@ static void gpuLifetimeTrial(){
  evictImages(device,dev,{},0,128,true);assert(upload.images[0].view==held);
  evictImages(device,dev,{},64,64);
  assert((destroyedViews==std::vector<VkImageView>{idle,held})&&freed==1&&destroyedBuffers==1&&upload.imageBytes==0);
+ // A cold prefetch must not evict the active scene.
+ upload.images={{fake<VkImage>(8007),{},held,64},{fake<VkImage>(8008),{},idle,64}};
+ upload.resident.emplace(heldKey,ResidentImage{upload.images[0],20});
+ upload.resident.emplace(idleKey,ResidentImage{upload.images[1],10});
+ upload.residentViews[held]=&upload.resident.at(heldKey);
+ upload.residentViews[idle]=&upload.resident.at(idleKey);
+ upload.imageBytes=128;upload.protectedWarm={1};
+ assert(skinImage(upload,0)==held);
+ assert(roomForLiveImages(dev,{},128)==64);
+ upload.clock+=30;
+ assert(roomForLiveImages(dev,{},128)==128);
+ upload.clock++;
+ upload.readingWarm=true;upload.readingIds={2};
+ assert(discardColdBatch(upload,64,128)&&upload.readingIds.empty());
+ assert(!discardColdBatch(upload,64,128));
+ evictImages(device,dev,{},64,128);
+ assert(upload.images[0].view==held&&!upload.images[1].view);
+ evictImages(device,dev,{},64,64);
+ assert(upload.imageBytes==0);
  const auto textBuffer=fake<VkBuffer>(8018);
  {
   auto asset=std::make_shared<IniGeometry>();
@@ -5110,6 +5222,19 @@ static void skinBranchTrial(){
  std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
 }
 static void skinGateArgumentsTrial(){
+ const auto remainder=[](std::string command){
+  migoto::Engine engine;
+  engine.load({{"test.ini","[TextureOverrideAll]\nhash = 12345678\n"+command+
+   "\n[TextureOverrideFirst]\nhash = 12345678\nmatch_first_index = 0\ndrawindexed = 3,0,0\n"
+   "[TextureOverrideOther]\nhash = 12345678\nmatch_first_index = 9\nhandling = skip\n"}},true);
+  return ms::vkhook::skinSkipRemainder(engine,0x12345678);
+ };
+ const auto omitted=remainder("handling = skip");
+ assert(omitted&&omitted->count(0)&&omitted->count(9)&&!omitted->count(3));
+ assert(!remainder("if 1\nhandling = skip\nendif"));
+ assert(!remainder("handling = skip\npost draw = 3, 0"));
+ assert(!remainder("match_index_count = 3\nhandling = skip"));
+ assert(!remainder("handling = skip\ndrawindexed = auto"));
  TintDraw plan;
  ms::LogicDriver::LiveDraw selection;
  auto& component=selection.effects.emplace_back();
@@ -5302,8 +5427,72 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  dev.trackedSkinHostAccess=true;
  auto epoch=tracker.skinHostEpoch.load();
+ const auto earlyFence=fake<VkFence>(9611),producerFence=fake<VkFence>(9612);
+ const SkinSubmitStamp earlyStamp(epoch),producerStamp(epoch);
+ submittedCommand(queue,first,true,producerStamp);
+ dev.skinFences[earlyFence]=earlyStamp.serial;
+ dev.skinFences[producerFence]=producerStamp.serial;
+ completeSkinFences(device,1,&earlyFence);
+ check({{consumer}},true,queue);
+ completeSkinFences(device,1,&producerFence);
+ check({{consumer}},false,queue);
  submittedCommand(queue,first,true,epoch);
  check({{consumer}},true,queue);
+ forgetSkinFences(device,1,&earlyFence);
+ completeSkinFences(device,1,&earlyFence);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,120,64);
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,119,1);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ check({{consumer}},true,queue);
+ // Old GPU timestamp reads must not revoke a newer pose. Resubmitting
+ // the same command updates the proof even when the CB was not re-recorded.
+ const auto poolTime=fake<VkQueryPool>(9613);
+ dev.trackSkinQueries=true;
+ recordSkinTimestamp(child,poolTime,2);
+ recordSkinTimestamp(child,poolTime,3);
+ const auto occlusion=fake<VkQueryPool>(9614);
+ captureAttachmentQuery(child,true);
+ captureAttachmentQuery(child,false,occlusion,1);
+ trackExecutedResources(parent,1,&child);
+ resolveSkinSubmission(queue,{{parent}},earlyStamp.serial);
+ completeSkinQueries(device,occlusion,1,1);
+ assert(dev.skinQueryThrough==earlyStamp.serial);
+ completeSkinQueries(device,poolTime,2,2);
+ assert(dev.skinQueryThrough==earlyStamp.serial);
+ check({{consumer}},true,queue);
+ const SkinSubmitStamp later(tracker.skinHostEpoch.load());
+ resolveSkinSubmission(queue,{{parent}},later.serial);
+ completeSkinQueries(device,poolTime,3,1);
+ assert(dev.skinQueryThrough==later.serial);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ check({{consumer}},true,queue);
+ completeSkinQueries(device,poolTime,1,2);
+ check({{consumer}},false,queue); // one unknown index
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ forgetSkinQueries(device,poolTime);
+ completeSkinQueries(device,poolTime,2,1);
+ check({{consumer}},false,queue);
+ assert(!skinMayWaitForHost(1,nullptr,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,0,nullptr));
+ assert(skinMayWaitForHost(1,nullptr,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,0,nullptr,0,nullptr));
+ VkDependencyInfo waits{};VkMemoryBarrier2 barrier{};
+ waits.memoryBarrierCount=1;waits.pMemoryBarriers=&barrier;
+ barrier.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+ assert(!skinMayWaitForHost(1,nullptr,&waits));
+ barrier.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;
+ assert(skinMayWaitForHost(1,nullptr,&waits));
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ // Menu staging mappings have no access to this pose.
+ tracker.mapped(9555,0,hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9555);
+ check({{consumer}},true,queue);
+ tracker.freedMemory(9555);
  VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,nullptr,consumer,1};
  VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,0,nullptr,1,&commandInfo,0,nullptr};
  resolveSkinSubmit2(queue,1,&submit);
@@ -5318,8 +5507,24 @@ static void skinSubmissionTrial(){
  tracker.skinHostEpoch.fetch_add(1);
  check({{consumer}},false,queue);
  check({{first},{consumer}},true,queue);
- tracker.unmapped(9530);
+ tracker.allocatedExplicitFlush(9530);
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.skinHostSync(SkinSync::Idle);
+ check({{consumer}},true,queue);
+ tracker.skinHostRange(9530,16,32);
+ check({{consumer}},false,queue);
+ tracker.unmapped(9530);
+ check({{consumer}},false,queue);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.skinHostEpoch.fetch_add(1);
+ check({{consumer}},true,queue); // producer ran after the last unmap
+ tracker.mapped(9530,0,hostOutput.size(),hostOutput.data());
+ tracker.unmapped(9530);
+ check({{consumer}},false,queue); // a short write window invalidates this pose
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ tracker.mapped(9530,120,hostOutput.size(),hostOutput.data());
+ check({{consumer}},true,queue);
+ tracker.unmapped(9530);
  // Another frame has a different mapped range even while the previous command is in flight.
  check({{consumer}},true,queue);
  submittedCommand(queue,consumer);
@@ -5347,8 +5552,34 @@ static void skinSubmissionTrial(){
  std::cout<<"Vulkan skin submit selection: PASS (ordered and swapped batches, previous pose, secondary, replay, overwrite and fallback)\n";
 }
 static void startupTextureBudgetTrial(){
+ constexpr uint64_t mib=1ull<<20;
+ const HostMemory ample{8192*mib,3072*mib};
+ assert(memoryTarget(ample,8192*mib,0,0,0)>512*mib);
+ assert(memoryTarget(ample,1024*mib,0,0,0)==256*mib);
+ assert(memoryTarget(ample,8192*mib,128*mib,1024*mib,896*mib)==128*mib);
+ assert(memoryTarget(ample,8192*mib,128*mib,1024*mib,1200*mib)==0);
+ assert(memoryTarget({},0,0,0,0)==unknownMemoryLimit);
+ assert(memoryTarget({8192*mib,2048*mib},8192*mib,0,0,0)==
+        memoryTarget({8192*mib,1748*mib},8192*mib,300*mib,0,0));
+ VkPhysicalDeviceMemoryProperties props{};
+ props.memoryTypeCount=3;props.memoryHeapCount=2;
+ props.memoryHeaps[0].size=1024*mib;props.memoryHeaps[1].size=8192*mib;
+ props.memoryTypes[0]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT,0};
+ props.memoryTypes[1]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,0};
+ props.memoryTypes[2]={VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,1};
+ assert(uploadHeap(props)==1);
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
+ // A small successful attachment must not cancel the larger pending output.
+ {
+  const bool previous=tracker.hotReload;tracker.hotReload=true;
+  TintDevice scene;scene.upload.imageBytes=scene.budget.limit-(1u<<20);
+  assert(!geometryRoom(scene,4u<<20));
+  assert(geometryRoom(scene,65536)&&scene.upload.meshDemand==(4u<<20));
+  scene.upload.imageBytes-=4u<<20;
+  assert(geometryRoom(scene,4u<<20)&&!scene.upload.meshDemand);
+  tracker.hotReload=previous;
+ }
  tracker.skinMods={"Large","Medium","Small"};
  tracker.setSkinReplacement(true,true,tracker.skinMods);
  sharedSkins[0].images={0,1};sharedSkins[1].images={2,~0u};sharedSkins[2].images={3,~0u};
@@ -5359,21 +5590,73 @@ static void startupTextureBudgetTrial(){
  tracker.renderMods={"Texture"};tracker.setRenderReplacement(true,tracker.renderMods,"original");
  TintDevice dev;
  dev.skin.profiles.resize(sharedSkins.size());dev.upload.images.resize(sharedImages.size());
+ dev.upload.memory=props;dev.budget.heap=uploadHeap(props);
+ updateDeviceBudget(dev,{8192*mib,832*mib},true);
+ assert(dev.budget.limit==192*mib);
  refreshWarmSelection(dev);
  assert((dev.upload.warm==std::set<unsigned>{2,3,4})&&dev.upload.warm==dev.upload.protectedWarm);
  assert(dev.skinPreload.size()==3);
  sharedImages[0].ref.len=170ull<<20;
  dev.warmDirty=true;
- dev.upload.requested={0,1};
  refreshWarmSelection(dev);
- assert(dev.oversizedSkins==Profiles{0}&&dev.upload.requested.empty()&&!dev.upload.warm.count(0));
+ assert(dev.demandOnlySkins==Profiles{0}&&dev.upload.overBudget.empty()&&!dev.upload.warm.count(0));
+ requestSkinImages(dev,{0});assert(dev.upload.requested.empty());
+ // A large archive is not itself a draw. A 170 MiB pass can run at 192 MiB,
+ // a 234 MiB pass cannot, and another pass can still request a shared ID.
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,0);skinImage(dev.upload,1);
+ }
+ assert(dev.upload.requested.empty());
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,0);skinImage(dev.upload,0);
+ }
+ assert(dev.upload.requested==Profiles{0});
+ {
+  DrawImageDemand pass(dev,true);skinImage(dev.upload,1);skinImage(dev.upload,0);
+ }
+ assert(dev.upload.requested==Profiles{0});
+ dev.upload.requested.clear();
+ // Restore the entire 342 MiB working set without toggling the catalog.
+ updateDeviceBudget(dev,ample);refreshWarmSelection(dev);
+ assert(dev.demandOnlySkins.empty()&&dev.upload.overBudget.empty());
+ assert((dev.upload.warm==std::set<unsigned>{0,1,2,3,4}));
+ const auto steady=dev.budget.limit;
+ updateDeviceBudget(dev,{8192*mib,3060*mib});
+ assert(dev.budget.limit==steady&&!dev.warmDirty);
+ updateDeviceBudget(dev,{8192*mib,832*mib});refreshWarmSelection(dev);
+ assert(dev.demandOnlySkins==Profiles{0});
+ // References to one resource count once, but different generations cannot alias.
+ {
+  auto& upload=dev.upload;
+  const ImageKey key{"scene","revision","texture.json","1",0,0,0,0,false,false,0,0,""};
+  upload.imageKeys={key,key};
+  assert(missingWarmBytes(upload,{0,1},{})==170*mib);
+  {DrawImageDemand pass(dev,true);skinImage(upload,0);skinImage(upload,1);}
+  assert((upload.requested==Profiles{0,1}));upload.requested.clear();
+  assert(missingWarmBytes(upload,{1},{key})==0);
+  std::get<1>(upload.imageKeys[1])="changed";
+  assert(missingWarmBytes(upload,{0,1},{})==234*mib);
+  upload.imageKeys.clear();
+ }
+ // A budget drop between catalog construction and publication cannot
+ // deadlock hot reload waiting for two copies to be resident together.
+ {
+  TintDevice staged;staged.budget.limit=192*mib;staged.upload.imageBytes=128*mib;
+  staged.upload.assets={sharedImages[0]};staged.upload.images.resize(1);
+  auto next=std::make_shared<StagedCatalog>();
+  staged.preparingCatalog=next;staged.preparedImages.insert(0);
+  auto prior=std::atomic_exchange(&stagedCatalog,next);
+  serviceStagedCatalog({},staged);
+  assert(next->gpuPrepared&&staged.preparedImages.empty()&&staged.upload.warm.empty());
+  std::atomic_store(&stagedCatalog,prior);
+ }
  // Packed menu images are admitted as a complete working set, independently of the oversized model.
  sharedImages.resize(7);dev.upload.images.resize(7);
  sharedImages[5].ref.len=1u<<20;sharedImages[6].ref.len=1u<<20;
  sharedSkins[0].presentImages={5,6};
  dev.warmDirty=true;refreshWarmSelection(dev);
  assert((dev.upload.presentWarm==std::set<unsigned>{5,6}));
- assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.oversizedSkins==Profiles{0});
+ assert((dev.upload.warm==std::set<unsigned>{2,3,4,5,6})&&dev.demandOnlySkins==Profiles{0});
  SkinImage model;
  model.ref={1024,1024,0,ms::textureBytes(1024,1024,11),11,ms::TextureColor::Srgb};
  model.ref.gpu={{"gpu/full-rgba.bin",4096,4096,13,ms::TextureColor::Srgb,ms::TextureStorage::Rgba8}};
@@ -5388,6 +5671,36 @@ static void startupTextureBudgetTrial(){
  assert(!uploadVariant(model,{VK_FORMAT_BC7_SRGB_BLOCK},8192,dev.upload.allocations));
  std::cout<<"Vulkan startup textures: PASS (small complete sets fit a shared budget across model and texture MODs)\n";
 }
+static void sharedAnimationTrial(){
+ using namespace ms::vkhook;
+ Catalog package,combined;
+ package.skins.resize(3);
+ for(auto& skin:package.skins){
+  skin.animated=true;skin.mesh->vertices=3;
+  skin.mesh->weights.assign(96,1);
+ }
+ auto& base=package.skins.front();
+ auto& changed=package.skins.back();
+ changed.mesh->weights.back()=2;
+ assert(!shareAnimationWeights(changed,base,0)&&!changed.weightOwner);
+ auto& next=package.skins[1];
+ assert(shareAnimationWeights(next,base,0)==96&&next.mesh->weights.empty());
+ combined.skins.resize(1);
+ appendPackage(combined,package);
+ assert(combined.skins[2].weightOwner==1&&package.skins[1].weightOwner==0);
+ sharedSkins=combined.skins;
+ ms::vkcap::SkinFrameSelection frames;
+ frames.version=19;frames.profiles={0,2,2,2};
+ SkinSource old;old.preparedCatalog=19;old.preparedProfiles={1};
+ assert(previousAnimationProfile(2,old,19,frames)==1);
+ assert(previousAnimationProfile(2,old,20,frames)==2);
+ assert(previousAnimationProfile(3,old,19,frames)==3);
+ old.preparedProfiles={2};frames.profiles={0,1,1,1};
+ assert(previousAnimationProfile(1,old,19,frames)==2);
+ frames.profiles[2]=2;
+ assert(previousAnimationProfile(1,old,19,frames)==1);
+ sharedSkins.clear();
+}
 static void animationFrameTrial(){
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
@@ -5400,7 +5713,7 @@ static void animationFrameTrial(){
  assert(tracker.skinFrame(2)==1);
  dev.renderFrame=1;selectSkinFrames(&dev,true);
  dev.renderFrame=2;selectSkinFrames(&dev,true);
- assert(tracker.skinFrame(1)==1);
+ assert(tracker.skinFrame(1)==1&&dev.frameDemand.count(2));
  dev.skin.profiles[2].ready=true;
  dev.upload.images.resize(1);sharedSkins[2].images={0};
  dev.renderFrame=3;selectSkinFrames(&dev,true);
@@ -5613,12 +5926,32 @@ $choice = $choice + 1
  std::cout<<"Vulkan package scope: PASS (shared raw INI across geometry and textures, native skin evidence gate)\n";
 }
 #endif
+static void islandWindowTrial(){
+ constexpr uintptr_t base=0x40000000,reach=1u<<27;
+ IslandWindow both;both.intersect(base,base+reach-4,0);both.intersect(base+64,base+64-reach,32);
+ uint32_t word;
+ for(auto address:{both.low,both.high}){
+  assert(bTo(base,address,word)&&bTo(address+16,base+reach-4,word));
+  assert(bTo(base+64,address+32,word)&&bTo(address+48,base+64-reach,word));
+ }
+ assert(!bTo(both.low-4+16,base+reach-4,word)&&!bTo(both.high+4+48,base+64-reach,word));
+ for(size_t page:{4096u,16384u}){
+  // Only two one-page gaps, neither on the old 2 MiB grid. Lose the first to another mapping.
+  std::ostringstream data;data<<std::hex<<base<<"-"<<base+page<<" r-xp\n"
+   <<base+2*page<<"-"<<base+5*page<<" r--p\n"<<base+6*page<<"-"<<base+8*page<<" rw-p\n";
+  std::istringstream maps(data.str());std::vector<uintptr_t> visited;
+  assert(visitIslandGaps(maps,base,base+7*page,page,[&](uintptr_t hint){visited.push_back(hint);return hint==base+5*page;}));
+  assert((visited==std::vector<uintptr_t>{base+page,base+5*page}));
+  std::istringstream full("40000000-40100000 r-xp\n");
+  assert(!visitIslandGaps(full,base,base+7*page,page,[](uintptr_t){assert(false);return false;}));
+ }
+}
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
- uint32_t* island=islandNear(stub);assert(island);std::string why;int hook=0,hook2=0;Redirect a,b;
+ islandWindowTrial();std::string why;uint32_t* island=islandNear(stub,plain,why);assert(island);int hook=0,hook2=0;Redirect a,b;
  assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet
  assert(patch(island,{&a,&b},why)&&patches==2&&a.original==island+4&&b.original==island+12);
  assert(code[0]==0xD503245Fu&&(code[1]&0xFC000000u)==0x14000000u&&target(code[1],stub+4)==reinterpret_cast<uintptr_t>(island));   // landing pad kept, b -> island
@@ -5675,6 +6008,7 @@ int main(){
  selectedSkinVerticesTrial();
  skinSubmissionTrial();
  startupTextureBudgetTrial();
+ sharedAnimationTrial();
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();

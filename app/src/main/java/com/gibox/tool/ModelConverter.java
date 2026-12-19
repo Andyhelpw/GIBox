@@ -15,6 +15,13 @@ import java.util.regex.*;
 public final class ModelConverter {
     public interface TextureDecoder {
         byte[] decode(byte[] image) throws Exception;
+        default File cacheRoot(){return null;}
+        default boolean gpuAllowed(){return false;}
+        default long availableBytes(){return Runtime.getRuntime().maxMemory();}
+        default void background(){}
+        default void convertFile(byte[] source,byte[] output,int[] options,int[] metadata)throws Exception{
+            ConversionIO.texture(source,output,options,metadata);
+        }
         default byte[] decodeModel(byte[] image, boolean linear, int colorSpace) throws Exception { return decode(image); }
         default byte[] packDdsBlocks(byte[] image) throws Exception { return null; }
         default byte[] encodeGpu(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) throws Exception { return null; }
@@ -273,14 +280,13 @@ public final class ModelConverter {
     }
     private static String streamKey(int kind){return "vertex-stream:"+kind;}
     private static String streamName(int kind){return new String[]{"Position","Blend","Texcoord","Packed28"}[kind];}
-    private static int streamKind(Resource r){
-        String n=lower(r.file.getName());
-        if(n.contains("texcoord"))return 2;
-        if(n.contains("blend"))return 1;
-        if(n.contains("position"))return 0;
+    private static int streamKind(Resource r,String slot){
+        // In the supported layouts VB0 can be a single interleaved static mesh.
+        // A 28-byte auxiliary stream instead contains color and three float2 UVs.
+        // Bindings are per draw: the same file can be used by different views.
+        if(r.stride==28&&(slot.equals("vb0")||slot.equals(streamKey(3))))return 3;
         if(r.stride>=40)return 0;
         if(r.stride==32)return 1;
-        if(r.stride==28)return 3;
         if(texcoordStride(r.stride))return 2;
         return -1;
     }
@@ -289,9 +295,9 @@ public final class ModelConverter {
         if(key.matches("vb[0-9]+")){
             String previous=bindings.get(key);
             if(unbound(value)){
-                if(!unbound(previous)){int kind=streamKind(resource(rs,previous));if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
+                if(!unbound(previous)){int kind=streamKind(resource(rs,previous),key);if(kind>=0&&previous.equals(bindings.get(streamKey(kind))))bindings.remove(streamKey(kind));}
             }else{
-                int kind=streamKind(resource(rs,value));
+                int kind=streamKind(resource(rs,value),key);
                 // One physical slot can carry different logical data in separate stages.
                 if(kind>=0)bindings.put(streamKey(kind),value);
             }
@@ -392,7 +398,7 @@ public final class ModelConverter {
     private static Resource localStream(Map<String,Resource> rs,Map<String,String> bindings,int kind){
         LinkedHashMap<String,Resource> hits=new LinkedHashMap<>();
         for(Map.Entry<String,String> a:bindings.entrySet())if((a.getKey().matches("vb[0-9]+")||a.getKey().equals(streamKey(kind)))&&!unbound(a.getValue())){
-            Resource r=resource(rs,a.getValue());if(streamKind(r)==kind)hits.put(identity(r),r);
+            Resource r=resource(rs,a.getValue());if(streamKind(r,a.getKey())==kind)hits.put(identity(r),r);
         }
         check(hits.size()<=1,"局部 "+streamName(kind)+" 顶点流有歧义："+hits.keySet());
         return hits.isEmpty()?null:hits.values().iterator().next();
@@ -597,6 +603,42 @@ public final class ModelConverter {
     static List<String> conditionVars(Ini ini){
         Set<String> used=new HashSet<>();for(Section s:conversionSections(ini))if(!controlSection(s.name))used.addAll(sectionVars(ini,s,new HashSet<>()));
         List<String> out=new ArrayList<>();for(String k:ini.vars.keySet())if(used.contains(k)&&ini.choices.containsKey(k))out.add(k);return out;}
+    // Only memoize the offline geometry signature. Keep all authored key values, runtime
+    // assignments and table indices. Any arithmetic, write or indirect use opts out.
+    static Map<String,Map<Integer,Integer>> equivalentChoices(Ini ini,List<String> names){
+        Map<String,Set<Integer>> tests=new HashMap<>();
+        for(String name:names)tests.put(name,new HashSet<>());
+        if(tests.isEmpty())return Collections.emptyMap();
+        Pattern literal=Pattern.compile("("+CONDITION_VAR.pattern()+")\\s*(?:==|!=)\\s*(-?[0-9]{1,7})");
+        for(Section section:ini.sections.values()){
+            String kind=lower(section.name);
+            if(kind.startsWith("key")||kind.equals("constants")||kind.equals("persist"))continue;
+            for(String line:section.lines){
+                if(line.indexOf('$')<0)continue;
+                String expr=condition(line);
+                Matcher simple=literal.matcher(expr==null?"":expr.trim());
+                if(simple.matches()){
+                    Set<Integer> seen=tests.get(simple.group(1));
+                    if(seen!=null)seen.add(Integer.parseInt(simple.group(2)));
+                }else{
+                    Matcher vars=CONDITION_VAR.matcher(lower(line));
+                    while(vars.find())tests.remove(vars.group());
+                }
+            }
+        }
+        Map<String,Map<Integer,Integer>> result=new HashMap<>();
+        for(Map.Entry<String,Set<Integer>> row:tests.entrySet()){
+            if(row.getValue().isEmpty())continue;
+            Map<Integer,Integer> aliases=new HashMap<>();
+            Integer other=null;
+            for(int value:ini.choices.get(row.getKey())){
+                if(Math.abs((long)value)>16777216||row.getValue().contains(value))continue;
+                if(other==null)other=value;else aliases.put(value,other);
+            }
+            if(!aliases.isEmpty())result.put(row.getKey(),aliases);
+        }
+        return result;
+    }
     /**
      * The variables in groups that change what is drawn independently of each other: variables read by one section
      * (with its CommandLists) belong together, so do those of the sections drawing one IB hash, and those of a section that
@@ -606,7 +648,9 @@ public final class ModelConverter {
     static List<List<Integer>> groupVars(Ini ini,List<String> names){
         int[] up=new int[names.size()];for(int i=0;i<up.length;i++)up[i]=i;
         java.util.function.IntUnaryOperator root=x->{while(up[x]!=x){up[x]=up[up[x]];x=up[x];}return x;};
-        java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=names.indexOf(v);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
+        Map<String,Integer> positions=new HashMap<>();
+        for(int i=0;i<names.size();i++)positions.put(names.get(i),i);
+        java.util.function.Consumer<Collection<String>> join=vs->{int first=-1;for(String v:vs){int k=positions.getOrDefault(v,-1);if(k<0)continue;if(first<0)first=k;else up[root.applyAsInt(k)]=root.applyAsInt(first);}};
         Map<String,Set<String>> byHash=new HashMap<>(),resources=new HashMap<>();List<Set<String>> providers=new ArrayList<>();Map<Section,Set<String>> own=new LinkedHashMap<>();
         for(Section s:conversionSections(ini)){if(controlSection(s.name))continue;Set<String> vs=sectionVars(ini,s,new HashSet<>());own.put(s,vs);join.accept(vs);if(vs.isEmpty())continue;
             String hash="";boolean draws=false,binds=false;for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))hash=lower(a[1]);if(a[0].equals("drawindexed")||a[0].equals("drawindexedinstanced"))draws=true;if(a[0].matches("vb[0-9]+"))binds=true;}
@@ -635,6 +679,11 @@ public final class ModelConverter {
         final List<Map<String,Integer>> runs=new ArrayList<>();final List<int[]> runOf=new ArrayList<>();  // {group, local index}
         // runAt[g][i]: the run of group g's local assignment i (0.7.107: run() searched every run, and drawTable asks it
         // for every draw x variable x assignment, about 3e9 steps for Varka's 4096 outfits).
+        // Bound auxiliary row sets even when there are thousands of different signatures.
+        final Map<String,Set<String>> signatures=new LinkedHashMap<String,Set<String>>(64,.75f,true){
+            protected boolean removeEldestEntry(Map.Entry<String,Set<String>> row){return size()>64;}
+        };
+        Set<String> rows(String signature){return signatures.computeIfAbsent(signature,ModelConverter::lines);}
         final int[][] runAt;
         Variation(Ini ini,List<String> names,List<List<Integer>> groups){this.ini=ini;this.names=names;this.groups=groups;for(String k:names)values.add(new ArrayList<>(ini.choices.get(k)));
             runs.add(new LinkedHashMap<>(ini.vars));runOf.add(new int[]{-1,0});runAt=new int[groups.size()][];
@@ -651,10 +700,14 @@ public final class ModelConverter {
     interface Sig {String of(Map<String,Integer> assignment)throws Exception;}
     /** What some groups changed together draw, against what each one's own run adds and removes (lines as sets). */
     static boolean consistent(Ini ini,Variation var,String[] sig,Map<Integer,Integer> set,Sig sigOf)throws Exception{
-        Set<String> base=lines(sig[0]),want=new HashSet<>(base);Map<String,Integer> a=new LinkedHashMap<>(ini.vars);
+        int changed=0;
+        for(Map.Entry<Integer,Integer> e:set.entrySet())if(var.run(e.getKey(),e.getValue())!=0)changed++;
+        // The default and each single-group assignment have already been evaluated.
+        if(changed<2)return true;
+        Set<String> base=var.rows(sig[0]),want=new HashSet<>(base);Map<String,Integer> a=new LinkedHashMap<>(ini.vars);
         for(Map.Entry<Integer,Integer> e:set.entrySet()){int g=e.getKey(),i=e.getValue();Map<String,Integer> mine=var.assignment(g,i);for(int v:var.groups.get(g))a.put(var.names.get(v),mine.get(var.names.get(v)));
-            Set<String> l=lines(sig[var.run(g,i)]);for(String x:base)if(!l.contains(x))want.remove(x);for(String x:l)if(!base.contains(x))want.add(x);}
-        return lines(sigOf.of(a)).equals(want);}
+            Set<String> l=var.rows(sig[var.run(g,i)]);for(String x:base)if(!l.contains(x))want.remove(x);for(String x:l)if(!base.contains(x))want.add(x);}
+        return var.rows(sigOf.of(a)).equals(want);}
     /** The t-th pair of n groups (0,1), (0,2) … (n-2,n-1): does it include group g? */
     static boolean pairHas(int t,int n,int g){for(int a=0;a<n;a++)for(int b=a+1;b<n;b++){if(t--==0)return g==a||g==b;}return false;}
     /** Variables a draw depends on in more than one group: the groups were not independent after all. */
@@ -762,7 +815,17 @@ public final class ModelConverter {
             else{map.put(lower(part),"skip");if(draws)log.append(part).append("：IB hash ").append(h).append(" 在设备 hash 表中是游戏的 ").append(r).append("，骨骼库中没有它的记录，此部件不转换（让角色出场一次更新骨骼库后重新转换）\n");}}
     }
     private static Bones target(String part,List<Bones> bones,Map<String,String> map){String manual=map.get(lower(part));if(manual!=null){for(Bones b:bones)if(b.name.equalsIgnoreCase(manual))return b;throw new IllegalArgumentException("映射目标不存在："+manual);}String a=lower(part).replaceFirst("[a-z]$","");Bones best=null;int score=0;boolean tie=false;for(Bones b:bones){String n=lower(b.name).replaceFirst("_lod[0-9]+$","");int k=lower(part).endsWith(n)||a.endsWith(n)?n.length():0;if(k>score){score=k;best=b;tie=false;}else if(k>0&&k==score)tie=true;}check(!tie,"渲染器映射有歧义："+part);if(best!=null)return best;if(bones.size()==1)return bones.get(0);throw new IllegalArgumentException("请手工映射部件："+part);}
-    static final class IntList {int[] data;int size;IntList(){this(1024);}IntList(int capacity){data=new int[capacity];}int size(){return size;}void add(int n){check(size<15000000,"索引数超限");if(size==data.length)data=Arrays.copyOf(data,Math.min(15000000,Math.max(size+1,size+size/2)));data[size++]=n;}}
+    static final class IntList {
+        int[] data;int size;
+        IntList(){this(1024);}
+        IntList(int capacity){data=new int[capacity];}
+        int size(){return size;}
+        void reserve(int count){
+            check(count>=0&&count<=15000000-size,"索引数超限");
+            if(size+count>data.length)data=Arrays.copyOf(data,Math.min(15000000,Math.max(size+count,size+size/2)));
+        }
+        void add(int n){reserve(1);data[size++]=n;}
+    }
     /** Per import, including all members of a bundle. A lossy result stays outside the live model
      * until confirmed. Do not hold the shared library lock while the user is deciding. */
     public static final class BoneReview implements AutoCloseable {
@@ -817,23 +880,15 @@ public final class ModelConverter {
         return ordinarySkinCommands(ini,src)?count:0;
     }
     private static void finishConversion(Options o,File tmp,File dest,StringBuilder log)throws Exception{
+        ConversionProgress.at("正在保存转换结果",91);
         if(o.review!=null&&!o.sharedIni)o.review.finish(tmp,dest,o.replace);
         else commit(tmp,dest,o.replace);
         log.append(o.review!=null&&o.review.needsConfirmation()?"等待确认骨骼兼容：":"完成：").append(dest).append('\n');
     }
-    static final class Vertex {byte[] pos,norm,uv,tangent,color,weights;List<byte[]> extra=new ArrayList<>();boolean unweighted;int trimmedWeights;}
     /** Packed records keep retained vertex data out of thousands of Java objects and tiny arrays. */
     static final class PackedVertices {
-        static final int STRIDE=112,CHUNK=4096;final List<byte[]> chunks=new ArrayList<>();int count,trimmed,requiredBones=1,extras=3;
+        static final int STRIDE=112,CHUNK=4096;final List<byte[]> chunks=new ArrayList<>();int count,trimmed,requiredBones=1,extras=0;
         int size(){return count;}byte[] chunk(int i){return chunks.get(i/CHUNK);}int offset(int i){return i%CHUNK*STRIDE;}
-        void add(Vertex v){check(count<500000,"顶点数超限");if(count%CHUNK==0)chunks.add(new byte[CHUNK*STRIDE]);byte[] out=chunk(count);int p=offset(count);
-            System.arraycopy(v.pos,0,out,p,12);System.arraycopy(v.norm,0,out,p+12,12);System.arraycopy(v.uv,0,out,p+24,8);System.arraycopy(v.weights,0,out,p+32,32);System.arraycopy(v.color,0,out,p+64,4);System.arraycopy(v.tangent,0,out,p+68,16);
-            extras=Math.min(extras,v.extra.size());for(int k=0;k<v.extra.size();k++)System.arraycopy(v.extra.get(k),0,out,p+84+8*k,8);
-            out[p+108]=(byte)(v.unweighted?1:0);if(v.trimmedWeights>0)trimmed++;ByteBuffer skin=buf(v.weights);for(int k=0;k<4;k++)if(skin.getFloat(4*k)>0){
-                int joint=skin.getInt(16+4*k);
-                requiredBones=Math.max(requiredBones,(int)Math.min(513L,Integer.toUnsignedLong(joint)+1));
-            }
-            count++;}
         boolean unweighted(int i){return chunk(i)[offset(i)+108]!=0;}
         float position(int i,int axis){return buf(chunk(i)).getFloat(offset(i)+axis*4);}
         void copyWeights(int to,int from){System.arraycopy(chunk(from),offset(from)+32,chunk(to),offset(to)+32,32);chunk(to)[offset(to)+108]=0;}
@@ -851,10 +906,19 @@ public final class ModelConverter {
             for(int i=0;i<count;i++)System.arraycopy(old.chunk(i),old.offset(i),sorted.chunk(order[i]),sorted.offset(order[i]),PackedVertices.STRIDE);
             for(int i=0;i<group.indices.size();i++)group.indices.data[i]=order[group.indices.data[i]];group.vertices=sorted;return true;}
     }
-    static final class BufferCache extends LinkedHashMap<File,byte[]> {
-        long bytes;BufferCache(){super(16,.75f,true);}
-        @Override public byte[] put(File file,byte[] data){byte[] old=super.put(file,data);bytes+=data.length-(old==null?0:old.length);Iterator<Map.Entry<File,byte[]>> it=entrySet().iterator();while(bytes>16L*1024*1024&&it.hasNext()){bytes-=it.next().getValue().length;it.remove();}return old;}
-        @Override public void clear(){super.clear();bytes=0;}
+    // Immutable file-backed views are borrowed by Rust for one range. Never
+    // copy full vertex/index buffers onto the Java heap.
+    static final class BufferCache extends LinkedHashMap<File,ByteBuffer> {
+        BufferCache(){super(16,.75f,true);}
+        @Override protected boolean removeEldestEntry(Map.Entry<File,ByteBuffer> e){return size()>16;}
+        ByteBuffer stream(File file)throws IOException{
+            ByteBuffer hit=get(file);if(hit!=null)return hit;
+            try(java.nio.channels.FileChannel input=java.nio.channels.FileChannel.open(file.toPath(),StandardOpenOption.READ)){
+                long bytes=input.size();check(bytes>0&&bytes<=256L<<20,"缓冲文件大小无效："+file);
+                ByteBuffer view=input.map(java.nio.channels.FileChannel.MapMode.READ_ONLY,0,bytes).order(ByteOrder.LITTLE_ENDIAN);
+                put(file,view);return view;
+            }
+        }
     }
     /** Submeshes and material rows of one renderer part in one variant combination. */
     static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
@@ -886,40 +950,10 @@ public final class ModelConverter {
         }
         check(Float.isFinite(sum),"蒙皮权重总和溢出");
     }
-    private static float half(short bits){int h=bits&65535,sign=(h&32768)<<16,exp=(h>>>10)&31,m=h&1023;
-        if(exp==0)return Math.scalb((float)((h&32768)==0?m:-m),-24);
-        return Float.intBitsToFloat(sign|((exp==31?255:exp+112)<<23)|(m<<13));}
-    private static Vertex packed28(byte[] data,int index){
-        check(data.length%28==0&&index>=0&&(long)(index+1)*28<=data.length,"Packed28 顶点缓冲长度或索引无效");
-        ByteBuffer in=buf(data);int at=index*28;check(half(in.getShort(at+6))==1f,"不支持的 Packed28 位置格式");
-        Vertex v=new Vertex();v.pos=new byte[12];v.norm=new byte[12];v.tangent=new byte[16];v.color=Arrays.copyOfRange(data,at+12,at+16);v.weights=new byte[32];buf(v.weights).putFloat(1f);
-        float norm=0;for(int k=0;k<3;k++){float x=half(in.getShort(at+k*2));check(Float.isFinite(x),"非法几何数值");buf(v.pos).putFloat(k*4,x);float n=Math.max(-1f,data[at+8+k]/127f);buf(v.norm).putFloat(k*4,n);norm+=n*n;}
-        check(norm>=0.85f&&norm<=1.15f,"不支持的 Packed28 法线格式");
-        for(int k=0;k<4;k++)buf(v.tangent).putFloat(k*4,Math.max(-1f,data[at+24+k]/127f));
-        for(int channel=0;channel<2;channel++){float u=half(in.getShort(at+16+channel*4)),w=half(in.getShort(at+18+channel*4));byte[] uv=uv(u,w,true);if(channel==0)v.uv=uv;else v.extra.add(uv);}
-        return v;
-    }
-    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,boolean flipV,boolean exactWeights,BoneReview review,int limit){
-        if(position.stride==28)return packed28(p,i);
-        check(position.stride>=40&&blend.stride==32&&texcoordStride(tex.stride),"顶点流 stride 不兼容");check(i>=0&&(long)(i+1)*position.stride<=p.length&&(long)(i+1)*32<=b.length&&(long)(i+1)*tex.stride<=t.length,"顶点索引越界");int po=i*position.stride,bo=i*32,to=i*tex.stride;Vertex v=new Vertex();v.pos=Arrays.copyOfRange(p,po,po+12);v.norm=Arrays.copyOfRange(p,po+12,po+24);v.tangent=Arrays.copyOfRange(p,po+24,po+40);
-        int colorSize=tex.stride==8?0:4;v.color=colorSize==0?new byte[]{-1,-1,-1,-1}:Arrays.copyOfRange(t,to,to+4);
-        ByteBuffer uvData=buf(t);v.uv=uv(uvData.getFloat(to+colorSize),uvData.getFloat(to+colorSize+4),flipV);
-        for(int k=12;k+8<=tex.stride;k+=8)v.extra.add(uv(uvData.getFloat(to+k),uvData.getFloat(to+k+4),flipV));
-        v.weights=new byte[32];ByteBuffer bi=buf(b),wo=buf(v.weights);float[] w=new float[4];int[] ids=new int[4];for(int k=0;k<4;k++){w[k]=bi.getFloat(bo+4*k);ids[k]=bi.getInt(bo+16+4*k);}
-        try{
-            if(limit>0)review.repair(w,ids,limit,blend.file.getName(),i);
-            else if(exactWeights)validateIndexedWeights(w);
-            if(!exactWeights)v.trimmedWeights=cleanWeights(w,ids,boneCount);
-        }catch(IllegalArgumentException ex){float[] originalWeights=new float[4];int[] originalIndices=new int[4];for(int k=0;k<4;k++){originalWeights[k]=bi.getFloat(bo+4*k);originalIndices[k]=bi.getInt(bo+16+4*k);}
-            String whole=ex.getMessage()!=null&&ex.getMessage().startsWith("骨骼索引越界")?"；"+outOfRange(b,boneCount):"";
-            throw new IllegalArgumentException(ex.getMessage()+" ["+blend.file.getName()+" vertex="+i+" rawWeights="+Arrays.toString(originalWeights)+" rawIndices="+Arrays.toString(originalIndices)+"]"+whole,ex);}
-        boolean weighted=false;for(float x:w)weighted|=x>0;if(exactWeights){for(float weight:w)wo.putFloat(weight);for(int index:ids)wo.putInt(index);}
-        else if(weighted)tidy(w,ids,wo);else v.unweighted=true;for(byte[] channel:Arrays.asList(v.pos,v.norm,v.tangent)){ByteBuffer c=buf(channel);for(int k=0;k<channel.length;k+=4)check(Float.isFinite(c.getFloat(k)),"非法几何数值");}return v;
-    }
     /** For a strict refusal: every vertex of the Blend buffer whose effective weights reach past the skeleton, the
      *  indices, and how many still sum to 1 without those links (links added on top of a complete set, as weights 1 and
      *  1; if they have no effect on PC, leaving them out is what PC shows), and how many have nothing left. */
-    static String outOfRange(byte[] b,int boneCount){ByteBuffer bi=buf(b);int n=b.length/32,bad=0,whole=0,none=0,min=Integer.MAX_VALUE,max=-1;
+    static String outOfRange(ByteBuffer bi,int boneCount){int n=bi.capacity()/32,bad=0,whole=0,none=0,min=Integer.MAX_VALUE,max=-1;
         for(int i=0;i<n;i++){float total=0,kept=0;boolean out=false;
             for(int k=0;k<4;k++){float x=bi.getFloat(i*32+4*k);if(Float.isFinite(x)&&x>0)total+=x;}
             if(!(total>0)||!Float.isFinite(total))continue;
@@ -934,11 +968,16 @@ public final class ModelConverter {
         Integer[] order=new Integer[n];for(int k=0;k<n;k++)order[k]=k;final float[] fw=tw;final int[] fi=ti;Arrays.sort(order,(x,y)->fw[x]!=fw[y]?Float.compare(fw[y],fw[x]):Integer.compare(fi[x],fi[y]));
         float sum=0;for(int k=0;k<n;k++)sum+=tw[k];
         for(int k=0;k<4;k++){out.putFloat(4*k,k<n?tw[order[k]]/sum:0f);out.putInt(16+4*k,k<n?ti[order[k]]:0);}}
-    private static byte[] uv(float u,float v,boolean flipV){check(Float.isFinite(u)&&Float.isFinite(v),"非法 UV");return buf(new byte[8]).putFloat(u).putFloat(flipV?1-v:v).array();}
     /** RGBA8, most-detailed level first, with each level in the same row order as the mesh UVs. */
     private static Map<String,Object> texture(Resource resource,boolean flipRows,boolean linear,int use,TextureDecoder decoder,BlobWriter blob,Map<String,Map<String,Object>> done)throws Exception {
         File f=resource.file;String key=textureIdentity(resource)+"|"+flipRows+"|"+linear+"|"+use;
         Map<String,Object> known=done.get(key);if(known!=null)return known;
+        if(decoder.cacheRoot()!=null){
+            ConversionTextures.Entry entry=blob.batch==null?
+                new ConversionTextures.Plan(f,ConversionTextures.MODEL,linear,resource.colorSpace,use,flipRows,false,0,null)
+                    .prepare(decoder,ConversionProgress.current.get(),85):blob.batch.get(key);
+            Map<String,Object> packed=entry.model(blob);done.put(key,packed);return packed;
+        }
         String ext=lower(f.getName());check(ext.endsWith(".dds")||ext.endsWith(".png"),"当前转换器支持 DDS / PNG 纹理："+f);
         byte[] source=read(f),raw=decoder.decodeModel(source,linear,resource.colorSpace);check(raw.length>=8,"纹理解码返回值无效");
         ByteBuffer h=buf(raw);int w=h.getInt(),y=h.getInt(),levels=1,color=resource.colorSpace,offset=8;
@@ -1234,29 +1273,47 @@ public final class ModelConverter {
     private static int[] packRange(Group g,Build b,Draw d,Resource pos,Resource blend,Resource tex,
                                    Resource indices,int boneLimit,boolean flipV,BoneReview review,int limit)throws Exception {
         boolean rigid=rigid(g.bones);
-        byte[] p=b.cache.get(pos.file),bl=rigid?null:b.cache.get(blend.file),t=b.cache.get(tex.file),ix=b.cache.get(indices.file);if(p==null){p=read(pos.file);b.cache.put(pos.file,p);}if(rigid){check(pos.stride>=40||pos.stride==28,"静态武器 Position 顶点布局尚不支持：stride="+pos.stride);bl=new byte[p.length/pos.stride*32];ByteBuffer weights=buf(bl);for(int v=0;v<bl.length;v+=32)weights.putFloat(v,1f);}else if(bl==null){bl=read(blend.file);b.cache.put(blend.file,bl);}if(t==null){t=read(tex.file);b.cache.put(tex.file,t);}if(ix==null){ix=read(indices.file);b.cache.put(indices.file,ix);}
-        int stride=indexStride(indices),count=indexCount(d,ix.length,stride);
+        ConversionProgress.at("正在转换顶点和蒙皮权重",36);
+        int stride=indexStride(indices),count=indexCount(d,indices.file.length(),stride);
         String streamId=vertexStreams(pos,blend,tex,rigid,flipV);
         String rangeKey=indexRange(d,streamId,indices,stride,count);
         int[] range=g.ranges.get(rangeKey);
-        if(range==null){
-            int[] remap=g.compact.get(streamId);
-            if(remap==null){remap=new int[Math.min(p.length/pos.stride,Math.min(bl.length/32,t.length/tex.stride))];g.compact.put(streamId,remap);}
-            int start=g.indices.size();ByteBuffer ib=buf(ix);
-            for(int j=0;j<count;j++){
-                long index=stride==2?(ib.getShort((d.start+j)*2)&65535):Integer.toUnsignedLong(ib.getInt((d.start+j)*4));
-                long sourceIndex=index+d.base;
-                check(sourceIndex>=0&&sourceIndex<remap.length,"顶点索引与 baseVertex 超出顶点流范围");
-                int old=(int)sourceIndex;
-                int compact=remap[old]-1;
-                if(compact<0){
-                    compact=g.vertices.size();check(compact<500000,"顶点数超限");remap[old]=compact+1;
-                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,flipV,b.resourceOnly,review,limit));
-                }
-                g.indices.add(compact);
+        if(range!=null)return range;
+        check((rigid&&pos.stride==28)||(pos.stride>=40&&(rigid||blend.stride==32)&&texcoordStride(tex.stride)),"顶点流 stride 不兼容");
+        ByteBuffer p=b.cache.stream(pos.file),bl=rigid?null:b.cache.stream(blend.file);
+        ByteBuffer t=pos.stride==28?null:b.cache.stream(tex.file),ix=b.cache.stream(indices.file);
+        int available=p.capacity()/pos.stride;
+        if(bl!=null)available=Math.min(available,bl.capacity()/32);
+        if(t!=null)available=Math.min(available,t.capacity()/tex.stride);
+        int[] remap=g.compact.get(streamId);
+        if(remap==null){remap=new int[available];g.compact.put(streamId,remap);}
+        PackedVertices vertices=g.vertices;
+        int start=g.indices.size();g.indices.reserve(count);
+        int[] args={pos.stride,tex.stride,boneLimit,limit,flipV?1:0,b.resourceOnly?1:0,stride,d.start,count,d.base,vertices.count,0,0,0,0};
+        // At most one partial chunk is shared with the preceding range.
+        byte[][] chunks=vertices.chunks.toArray(new byte[(500000+PackedVertices.CHUNK-1)/PackedVertices.CHUNK][]);
+        int err=ConversionIO.pack(new ByteBuffer[]{p,bl,t,ix},args,remap,chunks,g.indices.data,start);
+        if(err!=0){
+            String[] reasons={"","顶点索引与 baseVertex 超出顶点流范围","非法几何数值","非法 UV","非法权重或权重总和溢出",
+                "骨骼索引越界","骨骼索引越界，没有可保留的有效权重，无法忽略","不支持的 Packed28 位置格式","不支持的 Packed28 法线格式",
+                "顶点流 stride 不兼容","顶点数超限","写入顶点失败"};
+            String detail="";
+            if(err>=4&&err<=6&&bl!=null){
+                float[] weights=new float[4];int[] ids=new int[4];
+                for(int k=0;k<4;k++){weights[k]=bl.getFloat(args[14]*32+k*4);ids[k]=bl.getInt(args[14]*32+16+k*4);}
+                detail=" ["+blend.file.getName()+" vertex="+args[14]+" rawWeights="+Arrays.toString(weights)+" rawIndices="+Arrays.toString(ids)+"]";
+                if(err==5)detail+="；"+outOfRange(bl,boneLimit);
             }
-            range=new int[]{start,count};g.ranges.put(rangeKey,range);
+            throw new IllegalArgumentException(reasons[err]+detail);
         }
+        while(vertices.chunks.size()*PackedVertices.CHUNK<args[10])vertices.chunks.add(chunks[vertices.chunks.size()]);
+        // Rust zero-initializes missing channels per vertex. Keep the union of
+        // all streams, including wider streams selected by later INI draws.
+        if(args[10]>vertices.count)vertices.extras=Math.max(vertices.extras,pos.stride==28?1:tex.stride/8-1);
+        vertices.count=args[10];vertices.requiredBones=Math.max(vertices.requiredBones,args[11]);vertices.trimmed+=args[12];
+        if(limit>0)review.links+=args[13];
+        g.indices.size+=count;
+        range=new int[]{start,count};g.ranges.put(rangeKey,range);
         return range;
     }
     private static int indexStride(Resource indices){
@@ -1299,21 +1356,52 @@ public final class ModelConverter {
     /** model.bin: written front to back with its CRC-32; put() returns the [offset, length] view of what it wrote. */
     static final class BlobWriter implements Closeable {
         static final long MAX=768L<<20;
-        final File dir;final OutputStream out;final java.util.zip.CRC32 crc=new java.util.zip.CRC32();long size;
-        BlobWriter(File f)throws IOException{dir=f.getParentFile();out=new BufferedOutputStream(new FileOutputStream(f),1<<16);}
-        private void raw(byte[] b)throws IOException{out.write(b);crc.update(b,0,b.length);size+=b.length;check(size<=MAX,"模型数据超过 768 MB");}
-        List<Object> put(byte[] b)throws IOException{int pad=(int)((16-size%16)%16);if(pad>0)raw(new byte[pad]);long at=size;raw(b);return Arrays.<Object>asList(at,(long)b.length);}
-        @Override public void close()throws IOException{out.close();}
+        final File dir;private long handle;long size;
+        final Map<String,Map<String,Object>> textures=new HashMap<>();
+        ConversionTextures.Batch batch;
+        BlobWriter(File f)throws IOException{
+            dir=f.getParentFile();handle=ConversionIO.open(ConversionIO.path(f));
+            if(handle==0)throw new IOException("无法创建模型数据："+f);
+        }
+        private void written(boolean ok)throws IOException{if(!ok)throw new IOException("模型数据写入失败，检查存储空间");}
+        private List<Object> reserve(long length)throws IOException{
+            int pad=(int)((16-size%16)%16);
+            check(length>=0&&size+pad+length<=MAX,"模型数据超过 768 MB");
+            if(pad!=0)written(ConversionIO.write(handle,new byte[pad],pad,0,0));
+            size+=pad+length;return Arrays.<Object>asList(size-length,length);
+        }
+        List<Object> put(byte[] b)throws IOException{
+            List<Object> at=reserve(b.length);written(ConversionIO.write(handle,b,b.length,0,0));return at;
+        }
+        List<Object> put(File file,long length)throws IOException{
+            List<Object> at=reserve(length);written(ConversionIO.copy(ConversionIO.path(file),null,handle,0,length));return at;
+        }
+        List<Object> column(PackedVertices vertices,int width,int offset)throws IOException{
+            List<Object> at=reserve((long)vertices.size()*width);
+            int left=vertices.size();
+            for(byte[] data:vertices.chunks){
+                int n=Math.min(PackedVertices.CHUNK,left);
+                written(ConversionIO.write(handle,data,n*PackedVertices.STRIDE,width,offset));left-=n;
+            }
+            check(left==0,"顶点数据不完整");return at;
+        }
+        List<Object> indices(IntList data)throws IOException{
+            List<Object> at=reserve(data.size()*4L);written(ConversionIO.indices(handle,data.data,data.size()));return at;
+        }
+        long checksum()throws IOException{long value=ConversionIO.finish(handle,false);written(value>=0);return value;}
+        @Override public void close()throws IOException{
+            if(handle!=0){long h=handle;handle=0;written(ConversionIO.finish(h,true)>=0);}
+        }
     }
     private static Map<String,Object> emitGeometry(Group g,BlobWriter blob)throws Exception {
         int n=g.vertices.size(),ni=g.indices.size();
         check(n>0&&n<=500000&&ni>=3&&ni<=15000000&&ni%3==0,"部件尺寸越界");
         Map<String,Object> data=new LinkedHashMap<>();
-        data.put("positions",blob.put(g.vertices.column(12,0)));data.put("normals",blob.put(g.vertices.column(12,12)));data.put("uv",blob.put(g.vertices.column(8,24)));
-        ByteBuffer ix=buf(new byte[4*ni]);for(int i=0;i<ni;i++)ix.putInt(g.indices.data[i]);data.put("indices",blob.put(ix.array()));
-        data.put("weights",blob.put(g.vertices.column(32,32)));
-        data.put("colors",blob.put(g.vertices.column(4,64)));data.put("tangents",blob.put(g.vertices.column(16,68)));
-        for(int e=0;e<g.vertices.extras;e++)data.put("uv"+(e+2),blob.put(g.vertices.column(8,84+8*e)));
+        data.put("positions",blob.column(g.vertices,12,0));data.put("normals",blob.column(g.vertices,12,12));data.put("uv",blob.column(g.vertices,8,24));
+        data.put("indices",blob.indices(g.indices));
+        data.put("weights",blob.column(g.vertices,32,32));
+        data.put("colors",blob.column(g.vertices,4,64));data.put("tangents",blob.column(g.vertices,16,68));
+        for(int e=0;e<g.vertices.extras;e++)data.put("uv"+(e+2),blob.column(g.vertices,8,84+8*e));
         return Json.of("vertices",n,"indices",ni,"data",data);
     }
     private static List<Object> emitParts(Build b,BlobWriter blob)throws Exception {
@@ -1348,7 +1436,44 @@ public final class ModelConverter {
             }
         return parts;
     }
-    private static List<Object> emitMaterials(Build b,TextureDecoder decode,BlobWriter blob)throws Exception {
+    private static void schedule(ConversionTextures.Batch batch,Resource resource,boolean flip,boolean linear,int use){
+        if(resource==null)return;
+        String id=textureIdentity(resource)+"|"+flip+"|"+linear+"|"+use;
+        batch.add(id,new ConversionTextures.Plan(resource.file,ConversionTextures.MODEL,linear,resource.colorSpace,use,flip,false,0,null));
+    }
+    private static final class TextureTables {
+        List<Object> materials;
+        Map<String,Object> shader,present;
+    }
+    private static TextureTables emitTextures(Build b,TextureDecoder decode,BlobWriter blob,Map<String,Resource> shaders,
+                                               Map<String,Resource> present,StringBuilder log)throws Exception {
+        try(ConversionTextures.Batch batch=decode.cacheRoot()==null?null:new ConversionTextures.Batch(decode)){
+            blob.batch=batch;
+            if(batch!=null){
+                boolean flipped=false,unflipped=false;
+                for(MaterialDef m:b.materials.values()){
+                    flipped|=m.flipRows;unflipped|=!m.flipRows;
+                    schedule(batch,m.diffuse,m.flipRows,false,GpuTextures.COLOR);
+                    schedule(batch,m.light,m.flipRows,true,GpuTextures.EXACT);
+                    schedule(batch,m.normal,m.flipRows,true,GpuTextures.NORMAL);
+                }
+                for(Map.Entry<String,Resource> asset:shaders.entrySet()){
+                    boolean mask=asset.getKey().startsWith("69:");
+                    int use=mask?GpuTextures.EXACT:GpuTextures.COLOR;
+                    if(unflipped)schedule(batch,asset.getValue(),false,mask,use);
+                    if(flipped)schedule(batch,asset.getValue(),true,mask,use);
+                }
+                for(Resource texture:present.values())schedule(batch,texture,false,false,GpuTextures.EXACT);
+            }
+            TextureTables tables=new TextureTables();
+            tables.materials=serializeMaterials(b,decode,blob);
+            tables.shader=emitShaderTextures(b,shaders,decode,blob,log);
+            tables.present=emitPresentTextures(present,decode,blob,log);
+            if(batch!=null&&batch.done>0)log.append("贴图缓存复用 ").append(batch.hits).append('/').append(batch.done).append('\n');
+            return tables;
+        }finally{blob.batch=null;}
+    }
+    private static List<Object> serializeMaterials(Build b,TextureDecoder decode,BlobWriter blob)throws Exception {
         List<Object> materials=new ArrayList<>();Map<String,Map<String,Object>> textures=new HashMap<>();
         for(MaterialDef m:b.materials.values()){
             Map<String,Object> e=Json.of("name",m.name);boolean flipRows=m.flipRows;
@@ -1365,12 +1490,12 @@ public final class ModelConverter {
                                             Map<String,Resource> shaderAssets,Map<String,Resource> presentAssets,StringBuilder log)throws Exception {
         b.cache.clear();for(Group g:b.groups.values()){g.compact.clear();g.ranges.clear();if(g.transparency!=null){g.transparency.compact.clear();g.transparency.ranges.clear();}}
         try(BlobWriter blob=new BlobWriter(new File(out,"model.bin"))){
+            ConversionProgress.at("正在打包顶点和索引",45);
             List<Object> parts=emitParts(b,blob);b.groups.clear();
-            List<Object> materials=emitMaterials(b,decode,blob);
-            Map<String,Object> shaderTextures=emitShaderTextures(b,shaderAssets,decode,blob,log);
-            Map<String,Object> presentTextures=emitPresentTextures(presentAssets,decode,blob,log);
-            blob.out.flush();
-            Map<String,Object> data=Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()),"parts",parts,"materials",materials,
+            TextureTables tables=emitTextures(b,decode,blob,shaderAssets,presentAssets,log);
+            List<Object> materials=tables.materials;
+            Map<String,Object> shaderTextures=tables.shader,presentTextures=tables.present;
+            Map<String,Object> data=Json.of("blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.checksum()),"parts",parts,"materials",materials,
                            "gpuTextureVersion",GpuTextures.MODEL_VERSION);
             if(!shaderTextures.isEmpty())data.put("shaderTextures",shaderTextures);
             if(!presentTextures.isEmpty())data.put("presentTextures",presentTextures);
@@ -1699,9 +1824,39 @@ public final class ModelConverter {
      *  the model's variant variables and its signatures, under "variants". */
     @SuppressWarnings("unchecked")
     static Map<String,Object> logicVariants(Ini ini,File src,List<Map<String,Integer>> kept,Collection<String> variables,Map<String,String> mapping,File out,StringBuilder log,Build build)throws Exception{
-        if(kept.size()>256){log.append("逻辑核心数据：").append(kept.size()).append(" 种绘制结果，超过 256，不写入\n");return null;}
-        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式",build);if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
-        for(int i=0;i<sigs.size();i++){Map<String,Object> values=new LinkedHashMap<>();for(String v:variables)values.put(v,kept.get(i).get(v));variants.add(Json.of("assignment",values,"draws",sigs.get(i)));}
+        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式",build);
+        if(data==null)return null;
+        List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
+        // Keep old small manifests unchanged. Large tables repeat the very same draw strings in
+        // different orders. Intern their exact bytes, including separators, without parsing the INI again.
+        Map<String,Integer> blocks=new LinkedHashMap<>();
+        long expanded=0;
+        for(int i=0;i<sigs.size();i++){
+            Map<String,Object> values=new LinkedHashMap<>();
+            for(String v:variables)values.put(v,kept.get(i).get(v));
+            Map<String,Object> draws=Json.obj(sigs.get(i),"draws");
+            if(sigs.size()>256)for(Map.Entry<String,Object> entry:draws.entrySet()){
+                String signature=(String)entry.getValue();
+                int bytes=text(signature).length;
+                check(bytes>0&&bytes<=65536,"单个部件的实时绘制记录超过 64 KiB");
+                expanded+=bytes;
+                check(expanded<=32L<<20,"实时款式绘制记录展开后超过 32 MiB");
+                List<Integer> refs=new ArrayList<>();
+                for(int start=0;start<signature.length();){
+                    int end=signature.indexOf('|',start);
+                    end=end<0?signature.length():end+1;
+                    String block=signature.substring(start,end);
+                    refs.add(blocks.computeIfAbsent(block,k->blocks.size()));
+                    start=end;
+                }
+                entry.setValue(refs);
+            }
+            variants.add(Json.of("assignment",values,"draws",draws));
+        }
+        if(!blocks.isEmpty()){
+            data.put("drawBlocks",new ArrayList<>(blocks.keySet()));
+            log.append("实时款式共用 ").append(blocks.size()).append(" 个绘制片段，保留 ").append(sigs.size()).append(" 种结果\n");
+        }
         data.put("variants",variants);if(variables.isEmpty())data.put("static",true);return data;}
     /** What frames and outfits share: files, resources, the draws replayed, fields; per assignment the signatures
      *  ("choices", taken out by the callers). unit names the choices in the log. */
@@ -1812,7 +1967,7 @@ public final class ModelConverter {
             if(unbound(name))continue;
             Resource resource=layout.probeResources.get(lower(name));
             if(resource==null)continue;
-            int kind=streamKind(resource);
+            int kind=streamKind(resource,slot);
             if(kind<0||kind>=found.length)continue;
             check(found[kind]==null,part+" 的 "+streamName(kind)+" 顶点流有多个运行时绑定");
             found[kind]=slot;
@@ -1962,7 +2117,6 @@ public final class ModelConverter {
             if(referenced)break;
         }
         if(!referenced)return null;
-        if(kept.size()>256){log.append("TexFx 独立透明资源缺少可用的实时款式记录：绘制结果超过 256 种\n");return null;}
         LayerReplay replay=new LayerReplay();
         Set<String> diagnostics=new LinkedHashSet<>();
         try{
@@ -2163,7 +2317,6 @@ public final class ModelConverter {
         List<LogicSection> sections=logicSections(ini,why);if(sections==null)return null;
         for(LogicSection x:sections)L.byName.put(x.name,x);
         Map<String,Integer> vars0=assignments.get(0);Map<String,Resource> rs0=resources(ini,src,vars0);
-        for(Resource resource:rs0.values())if(streamKind(resource)==3){why.append("合并静态顶点流使用内置转换器");return null;}
         // The vertex-buffer sections that serve every part (no draw, no IB): their hash and the slot they bind.
         String[] hash=L.providerHashes,slot=L.providerSlots;
         List<Evaluated> providers=new ArrayList<>();
@@ -2179,9 +2332,26 @@ public final class ModelConverter {
         // Every assignment's draws; the parts are the sections that draw in any of them.
         // The draws converted: the 3DMigoto backend's once it ran (the logic data then records what the core in the game
         // will select), else the converter's own.
-        for(Map<String,Integer> vars:assignments){List<Draw> ds=new ArrayList<>();List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping))if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part)))){ds.add(d);L.firstDraw.putIfAbsent(d.part,d);}L.drawn.add(ds);}
-        for(Draw draw:ini.runtimeDraws)L.firstDraw.putIfAbsent(draw.part,draw);
-        ini.transparencyPasses.forEach(L.firstDraw::putIfAbsent);
+        boolean packed=false;
+        for(Map<String,Integer> vars:assignments){
+            List<Draw> ds=new ArrayList<>();
+            List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);
+            for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping)){
+                if("skip".equalsIgnoreCase(mapping.get(lower(d.part))))continue;
+                packed|=d.bindings.containsKey(streamKey(3));
+                ds.add(d);L.firstDraw.putIfAbsent(d.part,d);
+            }
+            L.drawn.add(ds);
+        }
+        for(Draw draw:ini.runtimeDraws){
+            packed|=draw.bindings.containsKey(streamKey(3));
+            L.firstDraw.putIfAbsent(draw.part,draw);
+        }
+        for(Map.Entry<String,Draw> pass:ini.transparencyPasses.entrySet()){
+            packed|=pass.getValue().bindings.containsKey(streamKey(3));
+            L.firstDraw.putIfAbsent(pass.getKey(),pass.getValue());
+        }
+        if(packed){why.append("合并静态顶点流使用内置转换器");return null;}
         Set<String> keys=new HashSet<>();
         // A model can contain independent skinned meshes. Resolve the provider
         // for each actual draw by its selected resource, never by INI order.
@@ -2457,12 +2627,12 @@ public final class ModelConverter {
                 log.append("动画权重固定排列：").append(animation.stableWeights?"所有帧一致；动态模式不改写权重":"存在实际权重变化；请使用缓存帧网格模式").append('\n');
                 Resource face=faceTexture(ini,src,frameVars,log);List<Object> swaps=face==null?null:faceSwap(face,registry);
                 weights.clear();
-                List<Object> materials=emitMaterials(registry,decoder,blob);
-                Map<String,Object> shaderTextures=liveEffects?emitShaderTextures(registry,shaderAssets(ini,src,log,true),decoder,blob,log):Collections.emptyMap();
-                Map<String,Object> presentTextures=emitPresentTextures(presentAssets(ini,src),decoder,blob,log);
-                blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
+                TextureTables tables=emitTextures(registry,decoder,blob,liveEffects?shaderAssets(ini,src,log,true):Collections.emptyMap(),presentAssets(ini,src),log);
+                List<Object> materials=tables.materials;
+                Map<String,Object> shaderTextures=tables.shader,presentTextures=tables.present;
+                String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
                 Map<String,Object> animationInfo=animation.json(frames);
-                Map<String,Object> manifest=Json.of("format","gibox-model","version",liveEffects?6:4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
+                Map<String,Object> manifest=Json.of("format","gibox-model","version",liveEffects?6:4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.checksum()));
                 manifest.put("gpuTextureVersion",GpuTextures.MODEL_VERSION);
                 if(swaps!=null)manifest.put("textures",swaps);
                 if(!shaderTextures.isEmpty())manifest.put("shaderTextures",shaderTextures);
@@ -2661,7 +2831,7 @@ public final class ModelConverter {
                     if(command.startsWith("vb")){
                         if(unbound(pair[1]))return null;
                         if(assets==null)assets=resources(ini,src,ini.vars);
-                        int kind=streamKind(resource(assets,pair[1]));
+                        int kind=streamKind(resource(assets,pair[1]),command);
                         if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
                         vertexKinds.put(command,kind);
                     }
@@ -2704,6 +2874,7 @@ public final class ModelConverter {
     }
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
+        ConversionProgress.at("正在解析 INI",15);
         synchronized(insideCache){insideCache.clear();}
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
@@ -2719,6 +2890,7 @@ public final class ModelConverter {
         if(o.variants)for(Map.Entry<String,TreeSet<Integer>> e:ini.excludedChoices.entrySet())
             log.append("款式 ").append(e.getKey()).append(" 按按键列出的值和初始值取 ").append(ini.choices.get(e.getKey())).append("；仅在条件中出现的值不作为可选款式：").append(e.getValue()).append('\n');
         check(o.names.size()<=16,"角色名过多");for(String n:o.names)check(n.matches("[a-z0-9]{3,40}"),"角色名格式："+n);
+        ConversionProgress.at("正在匹配骨骼和资源哈希",22);
         o.reusedSkeleton=false;List<Bones> saved=null;if(boneDir==null&&o.replace&&!o.gpuScene&&!o.resourceOnly)try{saved=previousBones(dest,id,o.outfit);}catch(Exception ex){log.append("未复用已有骨骼记录：").append(ex.getMessage()).append('\n');}
         if(o.resourceOnly){bones=Collections.emptyList();}
         else if(saved!=null){bones=saved;o.reusedSkeleton=true;log.append("骨骼复用：独立骨骼库不可用，保留本 MOD 已有转换中的完整骨骼和目标网格记录\n");}
@@ -2751,17 +2923,33 @@ public final class ModelConverter {
         // Variants: every assignment of the variables that an if of a drawing section reads (not the ones only key or
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
         // the variables it depends on.
+        ConversionProgress.at("正在分析款式条件",28);
         List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
         List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
         Map<Map<String,Integer>,String> sigCache=new HashMap<>();final Map<String,String> fmap=map;final List<Bones> fbones=bones;
-        Sig sigOf0=a->{String x=sigCache.get(a);if(x==null){x=signature(ini,src,fbones,fmap,a,o.fallback);sigCache.put(new LinkedHashMap<>(a),x);}return x;};
+        Map<String,Map<Integer,Integer>> aliases=equivalentChoices(ini,condVars);
+        Sig sigOf0=a->{
+            Map<String,Integer> key=a;
+            for(Map.Entry<String,Map<Integer,Integer>> rule:aliases.entrySet()){
+                Integer other=rule.getValue().get(a.get(rule.getKey()));
+                if(other==null)continue;
+                if(key==a)key=new LinkedHashMap<>(a);
+                key.put(rule.getKey(),other);
+            }
+            String x=sigCache.get(key);
+            if(x==null){
+                x=signature(ini,src,fbones,fmap,a,o.fallback);
+                sigCache.put(key==a?new LinkedHashMap<>(a):key,x);
+            }
+            return x;
+        };
         Variation var;String[] sig;Random rnd=new Random(1);
         // Groups that turn out to affect each other (two of them changed together draw something else than each changed
         // alone predicts) are merged and checked again; a group too large to enumerate keeps its initial values.
         while(true){
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
-            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr)t*=ini.choices.get(v).size();
-                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
+            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr){t*=ini.choices.get(v).size();if(t>MAX_ASSIGNMENTS)break;}
+                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（至少 ").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(groups.size()<2)break;
@@ -2866,7 +3054,9 @@ public final class ModelConverter {
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
             write(tmp,"conversion.log",text(log.toString()));
             // Written last: the runtime reloads a folder when model.json changes.
-            write(tmp,"model.json",text(Json.write(manifest)));
+            byte[] manifestBytes=text(Json.write(manifest));
+            check(manifestBytes.length<=4L<<20,"model.json 超过运行时可读取的 4 MiB，未覆盖旧模型");
+            write(tmp,"model.json",manifestBytes);
             finishConversion(o,tmp,dest,log);return dest;
         }finally{if(tmp.exists())remove(tmp);}
     }

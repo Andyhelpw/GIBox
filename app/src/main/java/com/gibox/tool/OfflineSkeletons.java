@@ -98,10 +98,37 @@ final class OfflineSkeletons {
     }
 
     /** A mesh record, read from its line in the file. */
-    Map<String, Object> mesh(int index) throws Exception {
+    private Map<String,List<Integer>> meshIndex;
+    private final Map<Integer,Map<String,Object>> recent=new LinkedHashMap<Integer,Map<String,Object>>(16,.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<Integer,Map<String,Object>> e){return size()>12;}
+    };
+    synchronized List<Integer> matchingMeshes(Set<String> shapes)throws Exception{
+        if(meshIndex==null){
+            Map<String,List<Integer>> index=new HashMap<>();
+            try(RandomAccessFile in=new RandomAccessFile(file,"r")){
+                for(int i=0;i<meshCount;i++){
+                    Map<String,Object> row=readMesh(i,in);
+                    index.computeIfAbsent(row.get("mesh")+"|"+row.get("vertices"),k->new ArrayList<>()).add(i);
+                }
+            }
+            meshIndex=index;
+        }
+        List<Integer> result=new ArrayList<>();
+        for(String key:shapes)if(meshIndex.containsKey(key))result.addAll(meshIndex.get(key));
+        return result;
+    }
+    synchronized Map<String,Object> mesh(int index)throws Exception{
+        Map<String,Object> row=recent.get(index);
+        if(row==null){
+            try(RandomAccessFile r=new RandomAccessFile(file,"r")){row=readMesh(index,r);}
+            recent.put(index,row);
+        }
+        return row;
+    }
+    private Map<String, Object> readMesh(int index,RandomAccessFile r) throws Exception {
         Json.check(index >= 0 && index < meshCount, "离线骨骼表的网格序号无效：" + index);
         byte[] b = new byte[meshLength[index]];
-        try (RandomAccessFile r = new RandomAccessFile(file, "r")) { r.seek(meshAt[index]); r.readFully(b); }
+        r.seek(meshAt[index]);r.readFully(b);
         String line = new String(b, StandardCharsets.UTF_8).trim();
         if (line.endsWith(",")) line = line.substring(0, line.length() - 1);
         return Json.obj(Json.parse(line), "mesh");

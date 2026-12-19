@@ -153,14 +153,28 @@ struct Draw {
  uint32_t first=0,relativeFirst=0,count=0,instances=0,firstInstance=0;
  int32_t baseVertex=0;uint32_t indexBits=0,hash=0;
 };
+// Diagnostic evidence for the original indexed call, independent of replacement rules.
+// Ranges are only candidate filters. They never identify a character or drive replacement.
+using LodRange=std::tuple<uint32_t,uint32_t,uint32_t>; // total indices, relative first, count
+struct LodDraw {
+ Draw draw;
+ uint64_t generation;
+ uint32_t total,raw;
+ std::optional<uint32_t> ruleHash;
+};
 struct DrawStats {uint32_t hash=0;uint64_t uploads=0;size_t draws=0;};
 struct SkinHit {
  unsigned profile=~0u,slot=0;uint32_t first=0,count=0;
  std::optional<uint32_t> iniHash{};
+ bool skipRemainder=false;
  explicit operator bool()const{return profile!=~0u;}
 };
 struct SkinRoute {uint32_t hash=0,total=0;unsigned profile=0;std::vector<std::pair<uint32_t,uint32_t>> ranges;bool pcRule=false;};
-struct IniSkinRule {unsigned profile=0,slot=0;int64_t first=-1,count=-1;};
+struct IniSkinRule {
+ unsigned profile=0,slot=0;int64_t first=-1,count=-1;
+ // A verified hash-wide skip owns only ranges without an authored segment.
+ std::shared_ptr<const std::set<uint32_t>> excludedFirst{};
+};
 enum class ResourceKind : uint8_t {Index,Vertex,Texture,Shader,Constant,Storage,Total};
 struct ResourceSlot {
  ResourceKind kind;uint32_t set=0,binding=0,element=0;
@@ -367,13 +381,15 @@ struct ShaderDrawSample {
  std::shared_ptr<const std::vector<uint32_t>> compute{};
  std::optional<EvidenceCall> evidence{};
 };
-enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,Total};
+enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
+enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Query,Total};
+enum class SkinSync : unsigned {Idle,Event,Query,Fence,HostWait,Semaphore,UnknownRange,Total};
 enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Coverage,Total};
 enum class SkinBranch : unsigned {IniParams,ImageCopy,BufferCopy,Clear,Output,Compute,TexFx,Total};
 inline constexpr const char* skinBranchNames[]={"customshader_iniparams","image_copy","buffer_copy","clear","attachment_binding","customshader_compute","texfx_layers"};
 static_assert(std::size(skinBranchNames)==unsigned(SkinBranch::Total));
 constexpr unsigned skinBranchBit(SkinBranch effect){return 1u<<unsigned(effect);}
-enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
+enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Recorded,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
 using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
 struct SkinChoiceSnapshot {
@@ -685,15 +701,43 @@ private:
  std::unordered_map<uint64_t,MemoryBindings> bindingsByMemory;
  // Keep a conservative envelope until free, including mappings that have
  // since been removed. Unrelated suballocations outside it cannot alias a host write.
- struct HostSpan {uint64_t first=UINT64_MAX,end=0;};
- std::unordered_map<uint64_t,HostSpan> mappedMemory;
+ struct HostSpan {uint64_t first=UINT64_MAX,end=0,changed=0;};
+ // A staging ring and a pose can occupy disjoint slices of one allocation.
+ // Keep recent handoffs by byte range. On overflow merge conservatively, never
+ // forget an older exposure that may still invalidate a submitted producer.
+ struct HostHistory {
+  std::vector<HostSpan> spans;
+  void record(uint64_t first,uint64_t bytes,uint64_t stamp){
+   const auto end=bytes>UINT64_MAX-first?UINT64_MAX:first+bytes;
+   for(auto& span:spans){
+    if(span.first==first&&span.end==end){span.changed=stamp;return;}
+   }
+   if(spans.size()>=32){
+    for(const auto& span:spans){
+     spans.front().first=std::min(spans.front().first,span.first);
+     spans.front().end=std::max(spans.front().end,span.end);
+     spans.front().changed=std::max(spans.front().changed,span.changed);
+    }
+    spans.resize(1);
+   }
+   spans.push_back({first,end,stamp});
+  }
+  uint64_t last(uint64_t first,uint64_t bytes)const{
+   uint64_t stamp=0;
+   for(const auto& span:spans){
+    if(first<span.end&&span.first<first+bytes)stamp=std::max(stamp,span.changed);
+   }
+   return stamp;
+  }
+ };
+ std::unordered_map<uint64_t,HostHistory> mappedMemory;
  bool hostExposed(const Buffer& buffer,const ResourceBinding& range)const{
   if(!buffer.bound||buffer.generation!=range.generation||!range.size||range.offset>=buffer.size||
      range.size>buffer.size-range.offset||buffer.size>UINT64_MAX-buffer.memoryOffset)return true;
   const auto at=mappedMemory.find(buffer.memory);
   if(at==mappedMemory.end())return false;
   const auto first=buffer.memoryOffset+range.offset;
-  return first<at->second.end&&at->second.first<first+range.size;
+  return at->second.last(first,range.size)!=0;
  }
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
@@ -707,9 +751,33 @@ private:
  std::unordered_map<uintptr_t,size_t> opaqueSkinWrites;
  uint64_t skinWriteEpoch=0;
  std::unordered_map<uint64_t,std::pair<uint64_t,uint64_t>> dedicatedBuffers;
- std::unordered_set<uint64_t> coherentAllocations;
+ std::unordered_set<uint64_t> coherentAllocations,explicitFlushAllocations;
  std::deque<std::pair<std::string,std::string>> textureEvents;
  std::unordered_set<uintptr_t> pendingOverflow;
+ bool lodWatching=false;
+ std::set<LodRange> lodRanges;
+ std::unordered_map<uintptr_t,std::vector<LodDraw>> lodRecorded;
+ std::vector<LodDraw> lodSubmitted;
+ static void addLodDraw(std::vector<LodDraw>& rows,const LodDraw& sample){
+  if(rows.size()>=128)return;
+  const auto& d=sample.draw;
+  for(const auto& prior:rows){
+   const auto& p=prior.draw;
+   if(p.upload==d.upload&&p.bindOffset==d.bindOffset&&p.indexBits==d.indexBits&&p.first==d.first&&
+      p.count==d.count&&p.baseVertex==d.baseVertex&&p.instances==d.instances&&p.firstInstance==d.firstInstance)return;
+  }
+  rows.push_back(sample);
+ }
+ void submitLodDraws(uintptr_t command){
+  auto it=lodRecorded.find(command);if(it==lodRecorded.end()||pendingOverflow.count(command))return;
+  for(const auto& sample:it->second){
+   auto b=buffers.find(sample.draw.buffer);
+   if(b==buffers.end()||b->second.generation!=sample.generation||!b->second.bound)continue;
+   for(const auto& u:b->second.matches)if(u.seq==sample.draw.upload&&u.observable&&u.dataHash==sample.raw){
+    addLodDraw(lodSubmitted,sample);break;
+   }
+  }
+ }
  std::vector<ResourceSample> resourceSamples;
  std::array<uint64_t,2> resourcePasses{};
  std::array<std::set<std::tuple<bool,ResourceSlot,uint32_t>>,size_t(ResourceKind::Total)> sampled;
@@ -2042,10 +2110,25 @@ public:
   if(!last)return {};
   return SkinInputIdentity{range.generation,last->serial,range.size,{},range.offset};
  }
- bool skinHostMapped(const ResourceBinding& range){
+ struct SkinMapping {bool exposed=true,live=true;uint64_t changed=0;bool explicitFlush=false;};
+ SkinMapping skinMapping(const ResourceBinding& range){
   std::lock_guard<std::mutex> lock(m);
   const auto at=buffers.find(range.handle);
-  return at==buffers.end()||hostExposed(at->second,range);
+  if(at==buffers.end())return {};
+  const auto& b=at->second;
+  if(!b.bound||b.generation!=range.generation||!range.size||range.offset>=b.size||
+     range.size>b.size-range.offset||b.size>UINT64_MAX-b.memoryOffset)return {};
+  const auto history=mappedMemory.find(b.memory);
+  if(history==mappedMemory.end())return {false,false,0};
+  const auto active=maps.find(b.memory);
+  const auto first=b.memoryOffset+range.offset;
+  const bool live=active!=maps.end()&&active->second.offset<first+range.size&&
+     (first<=active->second.offset||first-active->second.offset<active->second.size);
+  const auto stamp=history->second.last(first,range.size);
+  return {stamp!=0,live,stamp,explicitFlushAllocations.count(b.memory)!=0};
+ }
+ bool skinHostMapped(const ResourceBinding& range){
+  return skinMapping(range).exposed;
  }
  uint64_t skinCommittedWrite(const ResourceBinding& range,uint64_t recordedWriter,bool allowMapped=false){
   std::lock_guard<std::mutex> lock(m);
@@ -2152,6 +2235,17 @@ public:
  std::atomic<uint64_t> skinMatches{0},sharedDraws{0},sharedMisses{0},originalSkinJobs{0};
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
+ struct PartMisses {
+  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0};
+ };
+ std::deque<PartMisses> partMisses;
+ void notePartMiss(unsigned profile,SkinMiss reason){
+  if(profile>=partMisses.size())return;
+  auto& part=partMisses[profile];
+  if(reason==SkinMiss::Resources)part.resources.fetch_add(1,std::memory_order_relaxed);
+  if(reason==SkinMiss::Pose)part.pose.fetch_add(1,std::memory_order_relaxed);
+  if(reason==SkinMiss::OutputBudget)part.budget.fetch_add(1,std::memory_order_relaxed);
+ }
  std::deque<std::array<std::atomic<uint64_t>,unsigned(SkinPhase::Total)>> skinTimes;
  void noteSkinTime(unsigned profile,SkinPhase phase){
   if(profile>=skinTimes.size())return;
@@ -2167,6 +2261,8 @@ public:
  std::atomic<int> textureUpload{0}; // 0 waiting, 1 queued on the only graphics queue, -1 failed
  std::atomic<bool> indexedDrawSeen{false};
  std::atomic<uint64_t> deviceCreates{0},queueSubmits{0};
+ std::atomic<uint64_t> gpuBudgetBytes{0};
+ std::atomic<bool> gpuBudgetFromDriver{false};
  std::atomic<uint64_t> gpuTextureBytes{0},gpuGeometryBytes{0},gpuEvictions{0},gpuDescriptorSets{0};
  std::atomic<uint64_t> temporaryAllocations{0},temporaryPeakBytes{0},temporaryBudgetFallbacks{0};
  std::atomic<uint64_t> computeDispatches{0},skinKernelDispatches{0},skinOutputCaptures{0};
@@ -2174,7 +2270,15 @@ public:
  std::array<std::atomic<uint64_t>,2> tintDraws{},tintMisses{};
  std::atomic<uint64_t> skinDispatches{0};
  std::atomic<uint64_t> skinCrossDraws{0};
- std::atomic<uint64_t> skinHostEpoch{1};
+ // Host completion and mapping lifetimes are independent. Mapping an unrelated
+ // staging allocation does not let the CPU modify a live skin output.
+ std::atomic<uint64_t> skinHostEpoch{1},skinMapEpoch{1};
+ std::array<std::atomic<uint64_t>,unsigned(SkinSync::Total)> skinSyncCalls{};
+ uint64_t skinHostSync(SkinSync source){
+  skinSyncCalls[unsigned(source)].fetch_add(1,std::memory_order_relaxed);
+  return 1+skinHostEpoch.fetch_add(1,std::memory_order_acq_rel);
+ }
+ std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
@@ -2232,7 +2336,7 @@ public:
  void publishRegistration(Registration next,const std::vector<uint32_t>& hashes){
   std::lock_guard<std::mutex> l(m);
   static_cast<Registration&>(*this)=std::move(next);
-  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
+  renderDraws.clear();renderedUi.clear();renderedOriginalIni.clear();profileDraws.clear();partMisses.clear();skinTimes.clear();skinBoneErrors.clear();skinLayoutMisses.clear();
   resizeProfileStats();
   replaceDrawHashes(hashes);
  }
@@ -2241,7 +2345,7 @@ public:
    renderDraws.emplace_back(0);renderedUi.emplace_back(0);renderedOriginalIni.emplace_back(false);
   }
   while(profileDraws.size()<skinMods.size()){
-   profileDraws.emplace_back(0);skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
+   profileDraws.emplace_back(0);partMisses.emplace_back();skinBoneErrors.emplace_back(0);skinTimes.emplace_back();
    for(auto& time:skinTimes.back()){time.store(0,std::memory_order_relaxed);}
   }
  }
@@ -2351,6 +2455,9 @@ public:
    dedicatedBuffers.insert_or_assign(memory,std::make_pair(handle,buffer->second.generation));
   }
  }
+ void allocatedExplicitFlush(uint64_t memory){
+  std::lock_guard<std::mutex> lock(m);explicitFlushAllocations.insert(memory);
+ }
  void allocatedCoherent(uint64_t memory){
   std::lock_guard<std::mutex> lock(m);coherentAllocations.insert(memory);
  }
@@ -2358,7 +2465,7 @@ public:
   std::lock_guard<std::mutex> lock(m);
   maps.erase(memory);
   mappedMemory.erase(memory);
-  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);
+  dedicatedBuffers.erase(memory);coherentAllocations.erase(memory);explicitFlushAllocations.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
     (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;buffer.matches.clear();buffer.captured=false;
@@ -2381,13 +2488,22 @@ public:
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
  void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
-  skinHostEpoch.fetch_add(1,std::memory_order_release);
-  auto& span=mappedMemory[memory];
-  span.first=std::min(span.first,offset);
-  span.end=std::max(span.end,size>UINT64_MAX-offset?UINT64_MAX:offset+size);
+  mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
- void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);skinHostEpoch.fetch_add(1,std::memory_order_release);}
+ void unmapped(uint64_t memory){
+  std::lock_guard<std::mutex> l(m);
+  const auto at=maps.find(memory);
+  if(at==maps.end())return;
+  mappedMemory[memory].record(at->second.offset,at->second.size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
+  maps.erase(at);
+ }
+ void skinHostRange(uint64_t memory,uint64_t offset,uint64_t size){
+  std::lock_guard<std::mutex> l(m);
+  const auto at=maps.find(memory);
+  if(at==maps.end()||!size){skinHostSync(SkinSync::UnknownRange);return;}
+  mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
+ }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);
@@ -2516,7 +2632,18 @@ public:
   }
   return false;
  }
+ // Swap the observation window atomically with its filters. A command recorded
+ // for an earlier character must not inherit the next character's mesh labels.
+ std::vector<LodDraw> lodWindow(bool reset,bool enabled=false,std::set<LodRange> ranges={}){
+  std::lock_guard<std::mutex> lock(m);
+  if(reset){
+   lodWatching=enabled&&inspectResources&&allForms;
+   lodRanges=std::move(ranges);lodRecorded.clear();
+  }
+  std::vector<LodDraw> result;result.swap(lodSubmitted);return result;
+ }
  void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
+  if(lodWatching)lodRecorded.erase(command);
   if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
   drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
@@ -2532,6 +2659,12 @@ public:
    if(auto at=commands.find(primary);at!=commands.end()){invalidate(at->second,RenderPerf::DrawOverflow);}
   }
   if(primary==secondary)return;
+  if(lodWatching&&lodRecorded.size()<512){
+   if(auto found=lodRecorded.find(secondary);found!=lodRecorded.end()){
+    const auto& rows=found->second;auto& dst=lodRecorded[primary];
+    for(const auto& row:rows)addLodDraw(dst,row);
+   }
+  }
   if(auto cmd=commands.find(primary);cmd!=commands.end()){cmd->second.compute={};}
   if(const auto opaque=opaqueSkinWrites.find(secondary);opaque!=opaqueSkinWrites.end()){
    opaqueSkinWrites[primary]=pendingWriteCount(primary)+opaque->second;
@@ -2582,6 +2715,7 @@ public:
   if(journal.checks.size()<maxResourceWrites)journal.checks.emplace_back(journal.ordered.size(),std::move(check));
  }
  void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
+  if(lodWatching&&queue)submitLodDraws(command);
   if(publicAudit.enabled){
    const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
@@ -2913,7 +3047,7 @@ public:
   begin+=state.offset;
   int part=-1;
   bool conflict=false,compatConflict=false,iniChecked=false;
-  SkinHit compatibility;
+  SkinHit compatibility,remainder;bool remainderConflict=false;
   std::shared_ptr<const SkinFrameSelection> pinned;
   bool frameRead=false;
   auto accept=[&](SkinHit& hit,unsigned profile,unsigned slot,uint32_t relative,bool& ambiguous,std::optional<uint32_t> hash={}){
@@ -2939,6 +3073,7 @@ public:
   }
   for(const auto& upload:buffer->second.matches){
    if(begin<upload.offset||begin+bytes>upload.offset+upload.bytes||(begin-upload.offset)%state.width)continue;
+   std::optional<uint32_t> lodRule;
    for(size_t i=0;i<upload.count;i++){
     if(!(upload.hashes[i].widths&(state.width==2?1:2)))continue;
     const auto hash=upload.hashes[i].value;auto probe=probes.find(hash);if(probe==probes.end())continue;
@@ -2949,9 +3084,12 @@ public:
      const auto relative=uint32_t((begin-upload.offset)/state.width);
      const auto rules=iniSkinRules.find(hash);
      if(rules!=iniSkinRules.end()){
-      iniChecked=true;
+      iniChecked=true;if(lodWatching)lodRule=hash;
       for(const auto& rule:rules->second){
        if(baseVertex||count%3||upload.bytes%state.width)continue;
+       if(rule.excludedFirst&&instances==1&&!firstInstance&&!rule.excludedFirst->count(relative)&&skinActive(rule.profile)){
+        accept(remainder,rule.profile,rule.slot,relative,remainderConflict,hash);
+       }
        if(rule.first>=0?relative!=rule.first:(relative||uint64_t(count)*state.width!=upload.bytes))continue;
        if(rule.count>=0&&count!=rule.count)continue;
        accept(*skin,rule.profile,rule.slot,relative,conflict,hash);
@@ -2970,12 +3108,21 @@ public:
     if(draws.size()==maxDrawsPerHash||std::any_of(draws.begin(),draws.end(),[&](const Draw& d){return d.upload==upload.seq&&d.bindOffset==state.offset&&d.indexBits==8*state.width&&d.first==first&&d.count==count&&d.instances==instances&&d.baseVertex==baseVertex&&d.firstInstance==firstInstance;}))continue;
     draws.push_back({upload.seq,state.buffer,upload.offset,state.offset,first,uint32_t((begin-upload.offset)/state.width),count,instances,firstInstance,baseVertex,8*state.width,hash});
    }
+   if(lodWatching&&upload.observable&&upload.bytes%state.width==0&&lodRecorded.size()<512){
+    const uint32_t relative=uint32_t((begin-upload.offset)/state.width),total=uint32_t(upload.bytes/state.width);
+    if(iniChecked||lodRanges.count({total,relative,count})){
+     addLodDraw(lodRecorded[command],{{upload.seq,state.buffer,upload.offset,state.offset,first,relative,count,instances,
+        firstInstance,baseVertex,8*state.width,0},state.generation,total,upload.dataHash,lodRule});
+    }
+   }
    break;
   }
   if(skin){
    if(conflict){*skin={};noteSkinMiss(SkinMiss::Ambiguous);}
    else if(!*skin){
-    if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
+    if(remainderConflict)noteSkinMiss(SkinMiss::Ambiguous);
+    else if(remainder&&!compatibility&&!compatConflict){*skin=remainder;skin->skipRemainder=true;}
+    else if(iniChecked)noteSkinMiss(SkinMiss::DrawRange);
     else if(compatConflict)noteSkinMiss(SkinMiss::Ambiguous);
     else *skin=compatibility;
    }

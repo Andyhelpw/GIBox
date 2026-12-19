@@ -562,6 +562,7 @@ struct Runtime::Impl {
  std::mutex sm;std::optional<ControlState> pendingControl;std::string controlError;std::vector<ModelInfo> scanned;bool scannedFresh=false;
  struct BoneResult {unsigned id;bool library;long long request;std::string error;long long refresh=0;std::string outfit;bool preview=false;};std::deque<BoneResult> boneResults;
  // ---- worker only
+ bool fadeReported=false;
  std::string controlRaw,controlBad;uint64_t controlAt=0,scanAt=0;std::map<std::string,ModelInfo> scanCache;
  // ---- game thread only
  struct Owned {std::vector<uint32_t> handles;};
@@ -627,8 +628,15 @@ struct Runtime::Impl {
      // A file caught while the App replaces it reads cut short ("JSON EOF", 0.7.52 log): read again next time, and
      // report only the same text failing twice.
      try{auto c=parseControl(raw);
-      controlBad.clear();logLevel.store(c.logLevel);uid::on.store(c.hideUid);cameraFade::mode.store(c.cameraFadeMode);std::lock_guard<std::mutex> l(sm);pendingControl=c;controlError.clear();}
+      controlBad.clear();logLevel.store(c.logLevel);uid::on.store(c.hideUid);
+      if(cameraFade::mode.load()!=c.cameraFadeMode){
+       fadeReported=false;cameraFade::intercepted.store(false);cameraFade::mode.store(c.cameraFadeMode);
+      }
+      std::lock_guard<std::mutex> l(sm);pendingControl=c;controlError.clear();}
      catch(const std::exception& ex){if(raw!=controlBad){controlBad=raw;controlRaw.clear();}else{std::lock_guard<std::mutex> l(sm);controlError=ex.what();}}}}}catch(const std::exception&){}}
+  if(!fadeReported&&cameraFade::mode.load()==cameraFade::Mode::Disabled&&cameraFade::intercepted.load()){
+   fadeReported=true;log("camera-fade-applied","已拦截角色渐隐请求，透明度保持为 1");
+  }
   if(now>=scanAt){scanAt=now+1000;try{auto list=scanModels(modelRoot,scanCache);std::lock_guard<std::mutex> l(sm);scanned=std::move(list);scannedFresh=true;}catch(const std::exception&){}}
   if(now>=texDiagScanAt){texDiagScanAt=now+2000;textureDiagScan();
    try{auto file=shared+"/skeleton-policy.json";auto st=exists(file)?stampOf(file):std::string();if(st!=bonePolicyStamp){
@@ -860,7 +868,9 @@ struct Runtime::Impl {
     log("vulkan-cache","贴图 "+std::to_string(capture.gpuTextureBytes.load(std::memory_order_relaxed)>>10)+" KiB，模型 "+
         std::to_string(capture.gpuGeometryBytes.load(std::memory_order_relaxed)>>10)+" KiB，描述符 "+
         std::to_string(capture.gpuDescriptorSets.load(std::memory_order_relaxed))+" 个，已回收贴图 "+
-        std::to_string(capture.gpuEvictions.load(std::memory_order_relaxed))+" 个");
+        std::to_string(capture.gpuEvictions.load(std::memory_order_relaxed))+" 个，动态总预算 "+
+        std::to_string(capture.gpuBudgetBytes.load(std::memory_order_relaxed)>>20)+" MiB（"+
+        (capture.gpuBudgetFromDriver.load(std::memory_order_relaxed)?"驱动与系统":"内存堆与系统")+"）");
     log("vulkan-temporary-images","allocations="+std::to_string(capture.temporaryAllocations.load(std::memory_order_relaxed))+
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
@@ -874,12 +884,22 @@ struct Runtime::Impl {
     for(const auto& miss:capture.takeSkinLayouts())if(miss.profile<capture.skinMods.size())
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){
-     draws[capture.skinMods[i]]+=capture.profileDraws[i].load(std::memory_order_relaxed);
+     const auto total=capture.profileDraws[i].load(std::memory_order_relaxed);
+     draws[capture.skinMods[i]]+=total;
+     if(i<capture.partMisses.size()){
+      auto& part=capture.partMisses[i];
+      const auto resources=part.resources.exchange(0),pose=part.pose.exchange(0),budget=part.budget.exchange(0);
+      const auto current=part.current.exchange(0),previous=part.previous.exchange(0),host=part.host.exchange(0);
+      if(resources||pose||budget||current||previous)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
+       " draws_total="+std::to_string(total)+" resources="+std::to_string(resources)+" pose="+std::to_string(pose)+
+       " output_budget="+std::to_string(budget)+" gate_current="+std::to_string(current)+
+       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host));
+     }
      if(const auto bones=capture.skinBoneErrors[i].exchange(0,std::memory_order_relaxed))
       log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，未确认 PC 矩阵读取范围或额外矩阵来源，保留原版绘制");
     }
     std::string models;for(const auto& entry:draws)models+=(models.empty()?"；":"，")+entry.first+" "+std::to_string(entry.second);
-    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证","实时矩阵范围与已验证的 PC 视图不符"};
+    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证","实时矩阵范围与已验证的 PC 视图不符","蒙皮输出等待显存","蒙皮输出分配失败","蒙皮描述符分配失败"};
     static_assert(std::size(reasons)==unsigned(vkcap::SkinMiss::Total));
     for(size_t i=0;i<std::size(reasons);i++){
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);
@@ -893,6 +913,22 @@ struct Runtime::Impl {
      if(n){order+=" "+std::string(orderReasons[i])+"="+std::to_string(n);}
     }
     if(!order.empty()){log("vulkan-skin-order",order.substr(1));}
+    static constexpr const char* hostReasons[]={"untracked","wait","mapping","sync","fence","query"};
+    static_assert(std::size(hostReasons)==unsigned(vkcap::SkinHostReject::Total));
+    std::string hostDetail;
+    for(size_t i=0;i<std::size(hostReasons);++i){
+     const auto n=capture.skinHostFailures[i].load(std::memory_order_relaxed);
+     if(n)hostDetail+=" "+std::string(hostReasons[i])+"="+std::to_string(n);
+    }
+    if(!hostDetail.empty()){
+     static constexpr const char* sources[]={"idle","event","query","fence","host_wait","semaphore","unknown_range"};
+     static_assert(std::size(sources)==unsigned(vkcap::SkinSync::Total));
+     for(size_t i=0;i<std::size(sources);++i){
+      const auto n=capture.skinSyncCalls[i].load(std::memory_order_relaxed);
+      if(n)hostDetail+=" sync_calls_"+std::string(sources[i])+"="+std::to_string(n);
+     }
+     log("vulkan-skin-host",hostDetail.substr(1));
+    }
     std::string branch;
     for(size_t i=0;i<std::size(vkcap::skinBranchNames);++i){
      const auto n=capture.skinBranchFailures[i].load(std::memory_order_relaxed);
@@ -1354,7 +1390,8 @@ struct Runtime::Impl {
    };
    log("vulkan-skin-first",gpu.skinMods[i]+"，部件 "+std::to_string(i)+"，首次索引命中 0 µs；贴图就绪 "+
        elapsed(Phase::Textures)+"；蒙皮关联 "+elapsed(Phase::Association)+"；蒙皮输出可用于绘制 "+
-       elapsed(Phase::Pose)+"；首次换绑 "+elapsed(Phase::FirstDraw));
+       elapsed(Phase::Pose)+"；首次换绑 "+elapsed(Phase::FirstDraw)+"；跨 CB 首次录制 "+elapsed(Phase::Recorded)+
+       "；首次换绑前提交回退 "+std::to_string(gpu.partMisses[i].beforeFirst.load(std::memory_order_relaxed)));
    vulkanFirstSkinSaid[i]=first!=0;
   }
  }
@@ -1398,7 +1435,11 @@ struct Runtime::Impl {
   }catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return root;}
  // The avatar of the character controlled in the world, from its renderers ("" while it has none).
  std::string controlledAvatar(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=avatarIdentity(r);if(!a.empty())return a;}}catch(const std::exception&){}return {};}
- std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);if(!root)return {};auto n=meshName(name(root));if(n.compare(0,7,"avatar_")!=0)return {};return n.substr(0,n.find("_manekin"));}
+ std::string avatarPrefab(Ptr component){
+  auto key=meshName(name(component));
+  return key.compare(0,7,"avatar_")==0?key.substr(0,key.find("_manekin")):std::string{};
+ }
+ std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);return root?avatarPrefab(root):std::string{};}
  std::string rendererName(Ptr r){auto key=std::make_pair(r,load<Ptr>(r+0x10));if(auto* hit=rendererNames.find(key))return *hit;return rendererNames.put(key,name(r));}
  // Models imported without a bone library: the first renderer whose skeleton chain carries the model's
  // character name and whose renderer name is the part's group defines the part's target (world character first).
@@ -1436,7 +1477,6 @@ struct Runtime::Impl {
  std::string avatarOf(Ptr r){auto key=std::make_pair(r,load<Ptr>(r+0x10));if(auto* hit=avatarIds.find(key))return *hit;std::string a;try{a=avatarIdentity(r);}catch(const std::exception&){return "";}return avatarIds.put(key,a);}
  // The outfit the controlled character shows in the world ("" before its renderers are there).
  std::string worldOutfit(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=avatarOf(r);if(!a.empty())return a;}}catch(const std::exception&){}return "";}
- bool outfitMatchesWorld(const ModelInfo& m){auto want=modelOutfit(m),have=worldOutfit();return want.empty()||have.empty()||want==have;}
  // ---------------------------------------------------------------- bone library
  // A phone may keep the world model at LOD1 indefinitely. Look for an ACTIVE full-model instance of that same
  // avatar (e.g. its detail/party preview), rather than exporting the LOD palette or waiting on the world forever.
@@ -1568,17 +1608,33 @@ struct Runtime::Impl {
    try{captureBones(now,kv.second,true,a,&previewCaptures[a],ids[kv.first]);}catch(const std::exception& ex){log("bone-library-preview-error",a+"："+ex.what());}}}
 
  // ---------------------------------------------------------------- LOD pin (0.7.103)
- // The game's LOD (MiHoYoLodLoader, a native engine component) puts a lower-detail mesh with another bone list into the
- // same renderer away from the camera (Alyosha's Body_LOD1: 149 bones, Body: 148). The loaders of a character GIBox
- // replaces are held at level 0, the full mesh, so our model stays on the bone list it was built for; they are resumed
- // when the character is no longer replaced. A loader the game holds
- // at a level itself (0.7.105: Alyosha's in the world, held at LOD1, so nothing was built until the detail page showed
- // the full Body) is taken over too and put back at that level afterwards; one switching freely is resumed.
- // Found by GameObject.GetComponent("MiHoYoLodLoader"), the engine's own name lookup (no Type needed): on the renderer's
- // GameObject, then the avatar root's and its parent's. Calls: Pause/ResumeLodLoader, IsLodLoaderSelfPaused (component
- // byte +0x93 != 0xff in both builds) and get_currentLodLevel, each a one-instruction B into the native code in both
- // builds (gibox_check_lod); checked again here before the first call.
- struct LodPin {uint32_t handle=0;Ptr native=0;int held=-1;std::string where;std::map<Ptr,Ptr> renderers;};std::map<Ptr,LodPin> lodPins;std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;std::set<Ptr> lodNoneSaid;  // renderer -> (native, search again at)
+ // A level is an index into a per-renderer mesh group. Avatar Awake can
+ // shift that group before the loader is paused, making slot zero a lower LOD.
+ // Keep the game's own meshes, never build a substitute from an unrelated renderer.
+ struct LodSource {
+  Ptr group=0,groupNative=0,full=0,fullNative=0,low=0,lowNative=0;
+  int count=0;
+  Owned roots;
+ };
+ std::map<Ptr,LodSource> lodSources;
+ struct LodRepair {
+  Ptr group=0,groupNative=0,rendererNative=0,fullNative=0,backup=0;
+  int previousLevel=0;
+  std::vector<Ptr> originals;
+  Owned roots;
+ };
+ struct LodPin {
+  uint32_t handle=0;Ptr native=0;int held=-1;std::string where;
+  unsigned earlyId=0;std::string earlyPrefab;
+  std::map<Ptr,Ptr> renderers;
+  std::map<Ptr,LodRepair> repairs;
+  std::map<Ptr,Ptr> verified;
+  uint64_t retry=0;
+  unsigned attempts=0;
+ };
+ std::map<Ptr,LodPin> lodPins;
+ std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;
+ std::set<Ptr> lodNoneSaid;
  int lodApi=-1;uint64_t lodPinAt=0;
  bool lodApiReady(){if(lodApi>=0)return lodApi==1;
   // A wrapper that is a single B (0x14000000 | imm26) into the engine; the fake engine of the host tests has no code.
@@ -1592,39 +1648,488 @@ struct Runtime::Impl {
   catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return out;}
  int lodHeldLevel(Ptr loader){if(!(e.call<uint32_t>(abi::lodSelfPaused,loader,Ptr(0))&1))return -1;
   // The native component stores the requested level separately from the level currently displayed.
-  unsigned held=e.resolver?e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff:load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
+  unsigned held=load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
   return held<=7?int(held):-2;}
+ bool lodGroupApi(){
+  if(e.resolver)return true;
+  for(auto key:{abi::lodAt,abi::lodSet,abi::lodApply,abi::lodImmediate}){
+   auto rva=abi::at(key);
+   if(!abi::found(rva)||(load<uint32_t>(e.base+rva)&0xfc000000u)!=0x14000000u)return false;
+  }
+  return true;
+ }
+ static bool lodSame(Ptr object,Ptr native){return native&&object&&load<Ptr>(object+0x10)==native;}
+ Ptr lodAt(Ptr group,int i){return e.call<Ptr>(abi::lodAt,group,int32_t(i),Ptr(0));}
+ int lodCount(Ptr group){return e.call<int32_t>(abi::lodCount,group,Ptr(0));}
+ void pruneLodSources(bool all=false){
+  for(auto it=lodSources.begin();it!=lodSources.end();){
+   auto& src=it->second;
+   if(all||!lodSame(src.group,src.groupNative)||!lodSame(src.full,src.fullNative)||!lodSame(src.low,src.lowNative)){
+    freeOwned(src.roots);it=lodSources.erase(it);
+   }else ++it;
+  }
+ }
+ // The helper runs before the world entity is published. Resolve its own
+ // prefab through the same outfit policy as previews, never the previous player.
+ std::string lodAvatarName(Ptr component,Ptr& root){
+  auto own=avatarPrefab(component);
+  if(outfitName(own)&&previewId(own)){root=component;return own;}
+  auto t=e.get(abi::uiComponentTransform,component);
+  for(unsigned i=0;i<12&&alive(t);i++,t=e.get(abi::getParent,t)){
+   auto key=avatarPrefab(t);if(outfitName(key)&&previewId(key)){root=t;return key;}
+  }
+  return {};
+ }
+ bool lodTarget(unsigned id,const std::string* prefab=nullptr){
+  auto& capture=vkcap::tracker();
+  if(!ctl.enabled||!id||!capture.allSkins||!capture.enabled||!capture.routesReady.load(std::memory_order_acquire))return false;
+  std::string world;
+  auto matches=[&](const std::string& want,bool allowUnknown=false){
+   if(want.empty())return true;
+   if(!prefab){world=worldOutfit();prefab=&world;}
+   return *prefab==want||(allowUnknown&&prefab->empty());
+  };
+  const bool inWorld=!prefab;
+  for(const auto& m:models){
+   if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end())continue;
+   bool match=false;
+   if(m.id==id){
+    // Only the normal world tick may consult legacy skeleton files.
+    match=matches(inWorld?modelOutfit(m):m.outfit,inWorld);
+   }
+   for(const auto& target:m.lodTargets){
+    if(target.first==id&&matches(target.second)){match=true;break;}
+   }
+   if(match&&capture.hasSkin(m.name)&&modelSwitchOn(m))return true;
+  }
+  return false;
+ }
+ // Awake can precede publication of the controlled entity. Own the loader
+ // independently of the current world renderer list until the MOD is disabled.
+ bool holdLod(Ptr loader,const std::string& where,Ptr renderer=0,unsigned id=0){
+  if(!alive(loader))return false;
+  auto it=lodPins.find(loader);
+  if(it!=lodPins.end()&&!lodSame(loader,it->second.native))return false;
+  if(it!=lodPins.end()&&id){
+   const int held=lodHeldLevel(loader);
+   if(held==-2)return false;
+   if(held!=0){
+    it->second.held=held;
+    e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));
+   }
+  }
+  if(it==lodPins.end()){
+   if(id&&lodPins.size()>=32)return false;
+   const int held=lodHeldLevel(loader);
+   if(held==-2)return false;
+   LodPin pin;pin.held=held;pin.native=load<Ptr>(loader+0x10);pin.where=where;
+   pin.handle=e.call<uint32_t>(abi::pin,loader,2,Ptr(0));require(pin.handle!=0,"无法固定加载器引用");
+   const auto handle=pin.handle;
+   try{it=lodPins.emplace(loader,std::move(pin)).first;}
+   catch(...){e.call<void>(abi::unpin,handle);throw;}
+   try{if(held!=0)e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));}
+   catch(...){lodPins.erase(it);e.call<void>(abi::unpin,handle);throw;}
+   log(id?"lod-early":"lod-pin",where+"：请求 LOD0，原固定等级 "+std::to_string(held));
+  }
+  auto& pin=it->second;
+  if(renderer)pin.renderers.insert_or_assign(renderer,load<Ptr>(renderer+0x10));
+  if(id){
+   pin.earlyId=id;pin.earlyPrefab=where;pin.retry=0;pin.attempts=0;
+   pin.verified.clear();
+   lodPinAt=0;
+  }
+  return true;
+ }
+ void earlyLod(Ptr root,unsigned id,const std::string& avatar){
+  if(!alive(root))return;
+  auto go=e.get(abi::gameObject,root);if(!alive(go))return;
+  Owned tmp;
+  try{
+   auto type=managedName("MiHoYoLodLoader");pin(tmp,type);
+   auto loader=e.call<Ptr>(abi::componentByName,go,type,Ptr(0));
+   if(!holdLod(loader,avatar,0,id)){
+    log("lod-early-wait",avatar+"：加载器尚未就绪，等待世界渲染器");
+   }else if(lodGroupApi()&&lodHeldLevel(loader)==0){
+    // A pooled preview loader may still display its previous level while
+    // already requesting level zero. Do not wait for the next world tick.
+    const auto current=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0));
+    if(current>0&&current<=7)e.call<bool>(abi::lodImmediate,loader,false,Ptr(0));
+   }
+  }catch(...){freeOwned(tmp);throw;}
+  freeOwned(tmp);
+ }
+ struct DeferredLodGroup {
+  Ptr group=0,native=0;
+  std::vector<Ptr> levels;
+ };
+ struct DeferredLod {
+  unsigned id=0;
+  int shift=0;
+  std::string avatar;
+  std::vector<DeferredLodGroup> groups;
+  Owned roots;
+ };
+ std::map<Ptr,DeferredLod> deferredLods;
+ bool lodTableUnchanged(const DeferredLodGroup& g){
+  if(!lodSame(g.group,g.native)||lodCount(g.group)!=int(g.levels.size()))return false;
+  for(size_t i=0;i<g.levels.size();i++){
+   auto mesh=lodAt(g.group,int(i));
+   if((alive(mesh)?load<Ptr>(mesh+0x10):0)!=g.levels[i])return false;
+  }
+  return true;
+ }
+ bool deferAvatarLod(Ptr helper,int shift,Ptr array,unsigned count){
+  if(!ctl.enabled||!bonePolicy||!lodApiReady()||(!e.resolver&&!abi::found(abi::at(abi::lodShiftGroup))))return false;
+  Ptr root=0;auto avatar=lodAvatarName(helper,root);
+  if(avatar.empty()){
+   for(unsigned i=0;i<count;i++){
+    auto group=load<Ptr>(array+0x20+i*sizeof(Ptr));if(!alive(group))continue;
+    auto key=lodAvatarName(group,root);if(key.empty())continue;
+    if(!avatar.empty()&&key!=avatar)return false;
+    avatar=key;
+   }
+  }
+  const unsigned id=avatar.empty()?0:previewId(avatar);
+  if(!lodTarget(id,&avatar)){
+   log("lod-allow",name(helper)+" prefab="+avatar+" id="+std::to_string(id)+"：未确认启用中的模型，保留游戏降级");return false;
+  }
+  try{earlyLod(root,id,avatar);}
+  catch(const std::exception& ex){log("lod-early-wait",avatar+"："+ex.what());}
+  if(!shift||!count)return false;
+  // Awake has one return value for the entire list. Defer only if the whole
+  // operation can be replayed on the exact groups, including unrenamed parts.
+  // The helper can be destroyed immediately after Awake. Key by the pinned first group.
+  const auto first=load<Ptr>(array+0x20);
+  if(auto old=deferredLods.find(first);old!=deferredLods.end()){
+   auto& d=old->second;
+   if(d.id!=id||d.avatar!=avatar||d.shift!=shift||d.groups.size()!=count)return false;
+   for(unsigned i=0;i<count;i++)
+    if(load<Ptr>(array+0x20+i*sizeof(Ptr))!=d.groups[i].group||!lodTableUnchanged(d.groups[i]))return false;
+   return true;
+  }
+  if(deferredLods.size()>=32){log("lod-allow",avatar+"：待恢复的角色数量已达上限");return false;}
+  DeferredLod pending;pending.id=id;pending.avatar=avatar;pending.shift=shift;
+  std::set<Ptr> seen;
+  for(unsigned i=0;i<count;i++){
+   Ptr group=load<Ptr>(array+0x20+i*sizeof(Ptr));if(!alive(group))return false;
+   DeferredLodGroup g;g.group=group;g.native=load<Ptr>(group+0x10);
+   if(!seen.insert(g.native).second)return false;
+   const int n=lodCount(group);if(n<0||n>32)return false;
+   for(int k=0;k<n;k++){
+    auto mesh=lodAt(group,k);
+    g.levels.push_back(alive(mesh)?load<Ptr>(mesh+0x10):0);
+   }
+   pending.groups.push_back(std::move(g));
+  }
+  try{
+   for(auto& g:pending.groups)pin(pending.roots,g.group);
+   deferredLods.emplace(first,std::move(pending));
+  }catch(...){freeOwned(pending.roots);throw;}
+  log("lod-prevent",avatar+" id="+std::to_string(id)+"：已拦截加载时降级，偏移 "+std::to_string(shift)+" → 0，网格组 "+std::to_string(count));
+  return true;
+ }
+ void resumeLodGroup(const DeferredLodGroup& g,int shift){
+  // The game's per-group routine also handles absent levels and the last
+  // usable mesh. Do not reimplement the shift or replay the whole Awake.
+  require(e.call<bool>(abi::lodShiftGroup,g.group,int32_t(shift),Ptr(0)),"游戏未应用降级");
+  if(g.levels.empty()||!g.levels.front())return;
+  const auto top=lodAt(g.group,0);if(!alive(top)||lodSame(top,g.levels.front()))return;
+  const auto go=e.get(abi::gameObject,g.group);
+  if(!alive(go))return;
+  for(auto& [loader,owner]:lodPins){
+   if(!lodSame(loader,owner.native)||e.call<int32_t>(abi::lodCurrent,loader,Ptr(0))!=0)continue;
+   for(const auto& [r,native]:owner.renderers){
+    if(!lodSame(r,native)||e.get(abi::gameObject,r)!=go||!lodSame(meshGet(r),g.levels.front()))continue;
+    require(lodApply(loader,g.group,r,load<Ptr>(top+0x10)),"降级后等待渲染器刷新");
+    return;
+   }
+  }
+ }
+ void releaseDeferredLods(bool all=false){
+  for(auto it=deferredLods.begin();it!=deferredLods.end();){
+   auto& d=it->second;
+   bool live=std::any_of(d.groups.begin(),d.groups.end(),[](const auto& g){return lodSame(g.group,g.native);});
+   if(live&&!all&&(!vkcap::tracker().routesReady.load(std::memory_order_acquire)||lodTarget(d.id,&d.avatar))){++it;continue;}
+   unsigned restored=0;
+   for(const auto& g:d.groups){
+    try{
+     if(!lodTableUnchanged(g))continue;
+     resumeLodGroup(g,d.shift);restored++;
+    }catch(const std::exception& ex){log("lod-restore-wait",d.avatar+"："+ex.what());}
+   }
+   log("lod-resume",d.avatar+"：已交还游戏降级 "+std::to_string(restored)+"/"+std::to_string(d.groups.size())+" 组");
+   freeOwned(d.roots);it=deferredLods.erase(it);
+  }
+ }
+ // Preserve the original mesh evidence for late activation and older profiles.
+ bool beforeAvatarLodShift(Ptr helper,int shift){
+  if(!alive(helper)||shift<0||shift>=32||!lodGroupApi())return false;
+  if(!shift)return deferAvatarLod(helper,0,0,0);
+  Ptr list=e.get(abi::lodGroups,helper);
+  if(!list)return false;
+  auto count=load<uint32_t>(list+0x18);auto array=load<Ptr>(list+0x10);
+  if(!count||count>128||!array||length(array,512)<count)return false;
+  pruneLodSources();
+  unsigned saved=0;
+  for(unsigned i=0;i<count&&lodSources.size()<128;i++){
+   Ptr group=load<Ptr>(array+0x20+i*sizeof(Ptr));
+   if(!alive(group))continue;
+   int n=lodCount(group);if(n<=shift||n>32)continue;
+   LodSource src;src.count=n;src.group=group;src.groupNative=load<Ptr>(group+0x10);
+   src.full=lodAt(group,0);src.low=lodAt(group,shift);
+   if(!alive(src.full)||!alive(src.low)||src.full==src.low)continue;
+   auto high=name(src.full),low=name(src.low);
+   if(lowerLod(high)||!lowerLod(low)||meshName(high)!=meshName(low))continue;
+   src.fullNative=load<Ptr>(src.full+0x10);src.lowNative=load<Ptr>(src.low+0x10);
+   try{
+    pin(src.roots,group);pin(src.roots,src.full);pin(src.roots,src.low);
+    auto& dest=lodSources[src.groupNative];freeOwned(dest.roots);dest=std::move(src);saved++;
+   }catch(...){freeOwned(src.roots);throw;}
+  }
+  if(saved){
+   for(auto& entry:lodPins)entry.second.retry=0;
+   log("lod-source","角色降级前记录 "+std::to_string(saved)+" 个网格组，偏移 "+std::to_string(shift));
+  }
+  return deferAvatarLod(helper,shift,array,count);
+ }
+ Ptr lodMeshArray(Owned& roots,Ptr type,const std::vector<Ptr>& meshes){
+  auto a=e.call<Ptr>(abi::arrayCreate,type,int32_t(meshes.size()),Ptr(0));pin(roots,a);
+  require(length(a,32)==meshes.size(),"LOD 数组长度不符");
+  for(size_t i=0;i<meshes.size();i++)if(meshes[i])
+   e.call<void>(abi::arraySet,a,meshes[i],int32_t(i),Ptr(0));
+  require(pointers(a,32)==meshes,"LOD 数组内容不符");
+  return a;
+ }
+ bool lodApply(Ptr loader,Ptr group,Ptr r,Ptr expected,int level=0){
+  // ApplyLodMeshToSkinnedMeshRenderer updates the game's own bone binding too.
+  e.call<bool>(abi::lodApply,loader,group,r,int32_t(level),Ptr(0));
+  return lodSame(meshGet(r),expected);
+ }
+ void restoreLodGroup(Ptr loader,LodPin& owner,Ptr r,LodRepair& repair){
+  try{
+   // If an outfit/scene change has replaced any slot, the table belongs to the game again.
+   if(lodSame(repair.group,repair.groupNative)&&lodCount(repair.group)==int(repair.originals.size())&&
+      lodSame(lodAt(repair.group,0),repair.fullNative)){
+    bool ours=true;
+    for(size_t i=1;i<repair.originals.size();i++){
+     auto slot=lodAt(repair.group,int(i));
+     if(slot?!lodSame(slot,repair.originals[i]):repair.originals[i]!=0){ours=false;break;}
+    }
+    if(repair.backup&&!lodSame(load<Ptr>(repair.backup+0x20),repair.originals.front()))ours=false;
+    if(ours){
+     if(repair.backup)e.call<void>(abi::lodSet,repair.group,repair.backup,Ptr(0),Ptr(0));
+     const Ptr previous=repair.originals[repair.previousLevel];
+     if(lodSame(loader,owner.native)&&lodSame(r,repair.rendererNative)&&lodSame(meshGet(r),repair.fullNative)&&
+        lodSame(lodAt(repair.group,repair.previousLevel),previous)){
+      bool ok=lodApply(loader,repair.group,r,previous,repair.previousLevel);
+      log("lod-restore",owner.where+(ok?"：已恢复游戏网格":"：已恢复原始网格组，等待游戏刷新"));
+     }
+    }
+   }
+  }catch(const std::exception& ex){log("lod-pin-error",owner.where+"：恢复网格组失败："+ex.what());}
+  freeOwned(repair.roots);
+ }
+ void repairLodRenderer(Ptr loader,LodPin& owner,Ptr r,Ptr mesh,const std::string& low){
+  Owned tmp;
+  try{
+   const auto go=e.get(abi::gameObject,r),label=managedName("MiHoYoLodMeshGroup");pin(tmp,label);
+   const auto group=alive(go)?e.call<Ptr>(abi::componentByName,go,label,Ptr(0)):0;
+   require(alive(group),"渲染器上没有对应网格组");
+   const int n=lodCount(group);require(n>0&&n<=32,"网格组长度不可用");
+   auto top=lodAt(group,0);require(alive(top),"网格组首项未加载");
+   const auto native=load<Ptr>(group+0x10);
+   const auto high=name(top);
+   auto existing=owner.repairs.find(r);
+   if(existing!=owner.repairs.end()){
+    const auto& saved=existing->second;
+    require(saved.groupNative==native&&lodSame(top,saved.fullNative)&&lodSame(mesh,saved.originals[saved.previousLevel]),
+            "游戏已经更换网格或网格组");
+    require(lodApply(loader,group,r,saved.fullNative),"重新应用未切换网格");
+    freeOwned(tmp);return;
+   }
+   LodRepair repair;repair.group=group;repair.groupNative=native;repair.rendererNative=load<Ptr>(r+0x10);
+   std::vector<Ptr> levels;
+   for(int i=0;i<n;i++){
+    Ptr level=lodAt(group,i);
+    require(!level||(alive(level)&&load<Ptr>(level)==load<Ptr>(top)),"原始层级资源不可用");
+    levels.push_back(level);repair.originals.push_back(level?load<Ptr>(level+0x10):0);
+   }
+   pin(tmp,group);pin(tmp,r);
+   Ptr replacement=0;
+   if(!lowerLod(high)){
+    require(meshName(high)==meshName(low),"网格组与当前网格不一致");
+    for(int i=1;i<n;i++)if(lodSame(mesh,repair.originals[i])){repair.previousLevel=i;break;}
+    require(repair.previousLevel!=0,"当前网格不属于该组");
+    repair.fullNative=load<Ptr>(top+0x10);
+    pin(tmp,top);pin(tmp,mesh);
+   }else{
+    const auto at=lodSources.find(native);
+    require(at!=lodSources.end(),"首项为 "+high+"，未记录该组降级前的原始网格");
+    const auto& src=at->second;
+    require(group==src.group&&src.count==n&&lodSame(top,src.lowNative)&&lodSame(mesh,src.lowNative)&&
+            lodSame(src.full,src.fullNative)&&load<Ptr>(src.full)==load<Ptr>(top),"网格组或渲染器已改变");
+    repair.fullNative=src.fullNative;
+    auto type=e.get(abi::objectGetType,src.full);require(type!=0,"Mesh 类型不可用");
+    repair.backup=lodMeshArray(tmp,type,levels);
+    levels[0]=src.full;
+    replacement=lodMeshArray(tmp,type,levels);
+   }
+   auto& saved=owner.repairs[r];saved=std::move(repair);saved.roots=std::move(tmp);
+   try{
+    // Same API as the game's level-down helper. Only slot zero changes.
+    if(replacement)e.call<void>(abi::lodSet,group,replacement,Ptr(0),Ptr(0));
+    require(lodSame(lodAt(group,0),saved.fullNative)&&lodApply(loader,group,r,saved.fullNative),"应用后网格未切换");
+   }catch(...){restoreLodGroup(loader,owner,r,saved);owner.repairs.erase(r);throw;}
+   log("lod-repair",owner.where+"："+low+" → "+name(meshGet(r))+"，已核对挂载网格");
+  }catch(...){freeOwned(tmp);throw;}
+  freeOwned(tmp);
+ }
+ void verifyLodMeshes(uint64_t now,Ptr loader,LodPin& owner){
+  if(now<owner.retry||!lodGroupApi()||lodHeldLevel(loader)!=0)return;
+  const auto current=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0));
+  if(current<0||current>7)return;
+  bool pending=false;
+  if(current!=0){
+   e.call<bool>(abi::lodImmediate,loader,false,Ptr(0));
+   pending=e.call<int32_t>(abi::lodCurrent,loader,Ptr(0))!=0;
+  }
+  if(!pending)for(const auto& [r,native]:owner.renderers){
+   if(!lodSame(r,native))continue;
+   const auto mesh=meshGet(r);if(!alive(mesh))continue;
+   const auto meshNative=load<Ptr>(mesh+0x10);
+   if(owner.verified[r]==meshNative)continue;
+   const auto low=name(mesh);if(!lowerLod(low)){owner.verified[r]=meshNative;continue;}
+   try{repairLodRenderer(loader,owner,r,mesh,low);}
+   catch(const std::exception& ex){
+    if(!owner.attempts)log("lod-repair-wait",owner.where+" / "+low+"："+ex.what());
+    pending=true;
+   }
+  }
+  if(pending){owner.attempts++;owner.retry=now+(owner.attempts<3?2000:30000);}
+  else{owner.attempts=0;owner.retry=0;}
+ }
  void lodUnpin(Ptr l,const char* why){auto it=lodPins.find(l);if(it==lodPins.end())return;
-  try{if(alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
+  for(auto& [r,repair]:it->second.repairs)restoreLodGroup(l,it->second,r,repair);
+  try{if(it->second.held!=0&&alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
     if(held>0){e.call<void>(abi::lodPause,l,int32_t(held),Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏原来固定的 LOD"+std::to_string(held)+"（"+why+"）");}
     else{e.call<void>(abi::lodResume,l,Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏的 LOD 切换（"+why+"）");}}}
   catch(const std::exception& ex){log("lod-pin-error",it->second.where+"：恢复失败："+ex.what());}
   e.call<void>(abi::unpin,it->second.handle);lodPins.erase(it);}
  void lodUnpinAll(const char* why){std::vector<Ptr> all;for(auto& kv:lodPins)all.push_back(kv.first);for(Ptr l:all)lodUnpin(l,why);lodSearched.clear();lodNoneSaid.clear();}
+ // Full diagnosis only. Sample the controlled renderers even while the pin
+ // lookup is on cooldown. Never use the diagnostic range matches for replacement.
+ struct LodTrace {
+  std::string context;
+  std::map<vkcap::LodRange,std::string> candidates;
+  std::map<Ptr,std::pair<int,unsigned>> levels;
+  std::vector<std::string> meshes;
+  std::set<std::string> draws;
+  uint64_t heartbeat=0;
+ } lodTrace;
+ void stopLodTrace(){
+  if(lodTrace.context.empty())return;
+  vkcap::tracker().lodWindow(true,false);lodTrace={};
+ }
+ void lodTraceTick(uint64_t now,const std::set<Ptr>& renderers){
+  LodTrace next;
+  next.context="worldId="+std::to_string(ch.config)+" runtime="+std::to_string(ch.runtime);
+  std::set<vkcap::LodRange> ranges;
+  const bool readable=lodApiReady();
+  for(auto r:renderers){
+   try{
+    const auto renderer=rendererName(r);
+    std::string line="renderer="+renderer+" native="+hex(load<Ptr>(r+0x10));
+    if(readable)for(const auto& entry:lodLoadersOf(r)){
+     const auto loader=entry.first,native=load<Ptr>(loader+0x10);
+     line+=" loader="+hex(native);
+     if(!next.levels.count(native)){
+      const int requested=lodHeldLevel(loader);
+      const unsigned current=e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff;
+      next.levels[native]={requested,current};
+     }
+    }
+    const auto mesh=meshGet(r);
+    if(!alive(mesh)){next.meshes.push_back(line+" mesh=unavailable");continue;}
+    const auto meshName=name(mesh);
+    texdiag::MeshLayout layout;texDiagMesh(mesh,layout);
+    line+=" mesh="+meshName+" meshNative="+hex(load<Ptr>(mesh+0x10))+" vertices="+layout.vertexCount;
+    if(layout.status!="read"){next.meshes.push_back(line+" ranges=unknown "+layout.status);continue;}
+    uint64_t total=0,indices=0;std::string parts;
+    for(const auto& sub:layout.subs){
+     indices+=sub.count;
+     total=std::max(total,uint64_t(sub.start)+sub.count);
+     if(!parts.empty())parts+=",";
+     parts+=std::to_string(sub.start)+"+"+std::to_string(sub.count);
+    }
+    next.meshes.push_back(line+" indices="+std::to_string(indices)+" indexEnd="+std::to_string(total)+" ranges=["+parts+"]");
+    if(total>UINT32_MAX)continue;
+    for(const auto& sub:layout.subs)if(sub.count){
+     const vkcap::LodRange range{uint32_t(total),sub.start,sub.count};
+     ranges.insert(range);
+     auto& label=next.candidates[range];if(!label.empty())label+=",";
+     label+=renderer+"/"+meshName;
+    }
+   }catch(const std::exception& ex){next.meshes.push_back("renderer="+hex(r)+" unavailable="+ex.what());}
+  }
+  auto& prior=lodTrace;
+  const bool changed=prior.context!=next.context||prior.meshes!=next.meshes;
+  const bool refresh=changed||prior.levels!=next.levels||now>=prior.heartbeat;
+  auto samples=vkcap::tracker().lodWindow(changed,true,std::move(ranges));
+  // Drain using the OLD labels: the avatar can change between recording and this tick.
+  for(const auto& sample:samples){
+   const auto& d=sample.draw;
+   const auto at=prior.candidates.find({sample.total,d.relativeFirst,d.count});
+   vkcap::D3D11BufferDesc desc;desc.byteWidth=sample.total*(d.indexBits/8);desc.bindFlags=0x8a;
+   const auto ib=vkcap::crc32c(sample.raw,&desc,sizeof desc);
+   auto row="IB="+hex8(ib)+" raw="+hex8(sample.raw)+" rule="+(sample.ruleHash?hex8(*sample.ruleHash):"-")+
+    " upload="+std::to_string(d.upload)+" buffer="+hex(d.buffer)+" generation="+std::to_string(sample.generation)+
+    " indexBits="+std::to_string(d.indexBits)+" total="+std::to_string(sample.total)+" uploadOffset="+std::to_string(d.uploadOffset)+
+    " bindOffset="+std::to_string(d.bindOffset)+
+    " firstIndex="+std::to_string(d.first)+" relativeFirst="+std::to_string(d.relativeFirst)+" indexCount="+std::to_string(d.count)+
+    " baseVertex="+std::to_string(d.baseVertex)+" instances="+std::to_string(d.instances)+" firstInstance="+std::to_string(d.firstInstance)+
+    " rangeCandidate="+(at==prior.candidates.end()?"-":at->second);
+   if(prior.draws.size()<128&&prior.draws.insert(row).second)log("lod-draw",prior.context+" submitted "+row);
+  }
+  if(!refresh)return;
+  if(!prior.context.empty()&&prior.draws.empty())log("lod-draw",prior.context+" no submitted range or INI sample");
+  next.heartbeat=now+10000;
+  if(next.levels.empty()){
+   log("lod-requested",next.context+" loader=unavailable");log("lod-current",next.context+" loader=unavailable");
+  }
+  for(const auto& [loader,levels]:next.levels){
+   const auto tag=next.context+" loader="+hex(loader);
+   log("lod-requested",tag+" level="+(levels.first==-1?"auto":levels.first<0?"unknown":std::to_string(levels.first)));
+   log("lod-current",tag+" level="+(levels.second<=7?std::to_string(levels.second):"unknown("+std::to_string(levels.second)+")"));
+  }
+  if(next.meshes.empty())log("lod-mesh",next.context+" renderers=unavailable");
+  for(const auto& line:next.meshes)log("lod-mesh",next.context+" "+line);
+  prior=std::move(next);
+ }
  void lodPinTick(uint64_t now){
   if(now<lodPinAt){return;}
-  lodPinAt=now+1000;
+  lodPinAt=now+1000;pruneLodSources();
   std::set<Ptr> renderers;
-  bool mine=false;
+  releaseDeferredLods();
   auto& capture=vkcap::tracker();
-  if(ch.entity&&capture.allSkins&&capture.enabled&&capture.routesReady.load(std::memory_order_acquire)){
-   for(const auto& m:models){
-    if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end()||!capture.hasSkin(m.name))continue;
-    bool targetsWorld=m.id==ch.config&&outfitMatchesWorld(m);
-    if(!targetsWorld)for(const auto& [id,outfit]:m.lodTargets){
-     if(id==ch.config&&(outfit.empty()||outfit==worldOutfit())){targetsWorld=true;break;}
-    }
-    if(targetsWorld&&modelSwitchOn(m)){
-     mine=true;
-     break;
-    }
-   }
-  }
-  if(mine)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  const bool mine=ch.entity&&!ctl.selected.empty()&&lodTarget(ch.config);
+  const bool trace=ch.entity&&ctl.tex.hash==vkcap::Mode::Full&&capture.enabled&&capture.inspectResources&&capture.allForms;
+  if(mine||trace)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  if(trace){
+   try{lodTraceTick(now,renderers);}catch(const std::exception& ex){stopLodTrace();log("lod-trace-error",ex.what());}
+  }else stopLodTrace();
+  if(!mine)renderers.clear();
   std::vector<Ptr> drop;
   for(auto& [loader,pin]:lodPins){
-   for(auto it=pin.renderers.begin();it!=pin.renderers.end();){if(!renderers.count(it->first)||load<Ptr>(it->first+0x10)!=it->second)it=pin.renderers.erase(it);else ++it;}
-   if(pin.renderers.empty()){drop.push_back(loader);continue;}
+   for(auto it=pin.renderers.begin();it!=pin.renderers.end();){
+    Ptr r=it->first;
+    if(renderers.count(r)&&lodSame(r,it->second)){++it;continue;}
+    if(auto saved=pin.repairs.find(r);saved!=pin.repairs.end()){
+     restoreLodGroup(loader,pin,r,saved->second);pin.repairs.erase(saved);
+    }
+    lodSearched.erase(r);pin.verified.erase(r);it=pin.renderers.erase(it);
+   }
+   const bool owned=pin.earlyId&&(!capture.routesReady.load(std::memory_order_acquire)||lodTarget(pin.earlyId,&pin.earlyPrefab));
+   if(pin.renderers.empty()&&!owned){drop.push_back(loader);continue;}
    if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native){for(auto& [renderer,native]:pin.renderers){(void)native;lodSearched.erase(renderer);}drop.push_back(loader);continue;}
    try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}}
    catch(const std::exception& ex){log("lod-pin-error",pin.where+"："+ex.what());}
@@ -1634,15 +2139,16 @@ struct Runtime::Impl {
    // Found: not searched again for this renderer; none yet (the loader may come with the model later): again in 30 s.
    lodSearched[r]={native,~0ull};
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
-    for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
-     const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已固定在完整模型（LOD0），不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
-     LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
-     p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
-     try{e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
-     lodPins.emplace(l,std::move(p));
-     log("lod-pin",where+"：固定在完整模型（LOD0，"+(held>=0?"游戏原固定在 LOD"+std::to_string(held)+"，结束后恢复":"原为自动切换")+(before<=7?"，当前显示 LOD"+std::to_string(before):"")+"），"+rendererName(r)+" 不再切换到低精度网格");}}
+    for(auto& [l,where]:loaders){
+     if(holdLod(l,where,r))continue;
+     if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+"：无法确认游戏原来固定的 LOD");
+     lodSearched[r].second=now+30000;
+    }}
    catch(const std::exception& ex){lodSearched[r].second=now+30000;log("lod-pin-error",rendererName(r)+"："+ex.what());}}
+  for(auto& [loader,owner]:lodPins){
+   try{verifyLodMeshes(now,loader,owner);}
+   catch(const std::exception& ex){owner.retry=now+30000;log("lod-pin-error",owner.where+"："+ex.what());}
+  }
   for(auto it=lodSearched.begin();it!=lodSearched.end();)if(!renderers.count(it->first)){lodNoneSaid.erase(it->first);it=lodSearched.erase(it);}else ++it;}
 
  // ---------------------------------------------------------------- status
@@ -1718,7 +2224,10 @@ struct Runtime::Impl {
     if(perfReportAt){log("vulkan-perf",perf.report());}
     perfReportAt=now+5000;
    }
-   tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();ch=current();tickPhase="骨骼库与预览";
+   tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();
+   const auto previous=ch;ch=current();
+   if(previous.entity!=ch.entity||previous.config!=ch.config)lodPinAt=0;
+   tickPhase="骨骼库与预览";
    if(ch.config!=shownCharacter){shownCharacter=ch.config;log("character",ch.entity?std::to_string(ch.config):std::string("无"));}
    if(!externalVulkan)routeVulkanKeys(ctl,keySeen);
    try{textureDiagTick(now);}catch(const std::exception& ex){log("texture-diag-unsupported",std::string("本轮诊断中止：")+ex.what());}
@@ -1735,7 +2244,7 @@ struct Runtime::Impl {
     try{if(!exportBones(now,true)){libraryRetry[ch.config]=now+500;auto& last=libraryWait[ch.config];if(last.first!=exportWait||now>=last.second+30000){last={exportWait,now};log("bone-library-wait",std::to_string(ch.config)+(exportWait.empty()?"":"："+exportWait));}}}
     catch(const std::exception& ex){libraryRetry[ch.config]=now+500;auto& last=libraryError[ch.config];if(last!=ex.what()){last=ex.what();log("bone-library-error",std::to_string(ch.config)+"："+ex.what()+"；自动重试");}}}
    if(ctl.enabled||bonePolicy||boneRefreshPending())previewTick(now);
-   if(!ctl.enabled){if(!lodPins.empty())lodUnpinAll("模型替换已关闭");status("disabled","",{},{});inTick=false;return;}
+   if(!ctl.enabled){stopLodTrace();releaseDeferredLods(true);if(!lodPins.empty())lodUnpinAll("模型替换已关闭");status("disabled","",{},{});inTick=false;return;}
    tickPhase="LOD 固定";lodPinTick(now);
    std::vector<std::string> active;
    const auto waiting=vulkanModelStatus(active,now);
@@ -1753,10 +2262,18 @@ struct Runtime::Impl {
 Runtime::Runtime(Engine e,std::string pkg,std::string priv,std::string media,bool threaded,Texture icon,bool externalVulkan):p(std::make_unique<Impl>(std::move(e),std::move(pkg),std::move(priv),std::move(media),threaded,std::move(icon),externalVulkan)){}
 Runtime::~Runtime()=default; // Engine cleanup requires shutdown() on the game thread; the worker is joined here.
 void Runtime::tick(uint64_t now){p->tick(now);}
+int32_t Runtime::beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept{
+ try{if(shift>=0&&p->tickTid.load()==threadId()&&!p->inTick&&p->beforeAvatarLodShift(helper,shift))return 0;}
+ catch(const std::exception& ex){p->log("lod-source-error",ex.what());}
+ return shift;
+}
 void Runtime::shutdown(){
  if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
  p->synthesis.setEnabled(false);
+ p->stopLodTrace();
+ p->releaseDeferredLods(true);
  try{p->lodUnpinAll("运行时关闭");}catch(const std::exception&){}
+ p->pruneLodSources(true);
  p->sceneClear(p->sceneListRoots);p->sceneList.clear();
 }
 }

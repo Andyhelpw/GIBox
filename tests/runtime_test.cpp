@@ -1,5 +1,6 @@
 // Fake managed objects exercise runtime state transitions without a game process.
 #include "runtime.hpp"
+#include "camera_fade.hpp"
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
 #include "texture_diag.hpp"
@@ -102,7 +103,7 @@ Ptr classFromType(Ptr t,int init){assert(init==1&&load<uint8_t>(t+0xa)!=0);f->ty
 Ptr typeObject(Ptr t){if(t==f->kindClass("mesh")+0x98){if(!f->meshTypeObj){f->meshTypeObj=f->alloc(0x20);store<Ptr>(f->meshTypeObj+0x10,t);}return f->meshTypeObj;}
  if(t!=f->klass+0x98){for(const auto& k:f->kinds)if(t==k.second+0x98){auto& type=f->extraTypes[t];if(!type){type=f->alloc(0x20);store<Ptr>(type+0x10,t);}return type;}assert(false);}
  if(!f->typeObj){f->typeObj=f->alloc(0x20);store<Ptr>(f->typeObj+0x10,t);}return f->typeObj;}
-Ptr goOf(Ptr r,Ptr){assert(f->obj.at(r).kind=="renderer"||f->obj.at(r).kind=="transform"||f->obj.at(r).kind=="filter"||f->obj.at(r).kind=="rigidrenderer");auto it=f->goOfRenderer.find(r);if(it!=f->goOfRenderer.end())return it->second;Ptr g=f->object("gameobject","GO");f->goOfRenderer[r]=g;return g;}
+Ptr goOf(Ptr r,Ptr){assert(f->obj.at(r).kind=="group"||f->obj.at(r).kind=="renderer"||f->obj.at(r).kind=="transform"||f->obj.at(r).kind=="filter"||f->obj.at(r).kind=="rigidrenderer");auto it=f->goOfRenderer.find(r);if(it!=f->goOfRenderer.end())return it->second;Ptr g=f->object("gameobject","GO");f->goOfRenderer[r]=g;return g;}
 Ptr children(Ptr go,Ptr type,uint32_t inactive,Ptr){assert(f->obj.at(go).kind=="gameobject"&&type&&inactive==1);if(type!=f->typeObj){assert(type==f->extraTypes.at(f->kindClass("transform")+0x98));return f->array(8,f->rigidTransforms.size(),f->rigidTransforms.data());}f->childCalls++;auto& v=f->goChildren[go];return f->array(8,v.size(),v.data());}
 // Scripting::ScriptingWrapperFor: the managed object of a native one.
 Ptr wrapperFor(Ptr native){for(auto& kv:f->obj)if(kv.second.native==native)return kv.first;return 0;}
@@ -127,17 +128,57 @@ int32_t texSide(Ptr t,Ptr){assert(t&&load<Ptr>(t+0x10));return 4;}int32_t texFor
 // The game's LOD loaders (MiHoYoLodLoader): found by GameObject.GetComponent("MiHoYoLodLoader"); level byte 0xff while
 // the loader switches by itself, else the level it is held at (IsLodLoaderSelfPaused: != 0xff).
 std::map<Ptr,Ptr> lodOnGo;std::map<Ptr,unsigned> lodHeld,lodNow;unsigned lodLookups=0;
+std::map<Ptr,Ptr> groupOnGo,groupsOf;
+std::map<Ptr,std::vector<Ptr>> lodLevels;
+unsigned lodWrites=0,lodApplies=0,lodImmediateCalls=0;
+bool lodReject=false;
+unsigned shiftedGroups=0;
+Ptr componentTransform(Ptr component,Ptr){return f->transformByGo[component];}
+bool shiftGroup(Ptr group,int32_t offset,Ptr){
+ assert(offset>0);auto& levels=lodLevels.at(group);auto original=levels;
+ for(size_t i=0;i<levels.size();i++)levels[i]=original.at(std::min(i+offset,levels.size()-1));
+ ++shiftedGroups;return true;
+}
+Ptr lodGroups(Ptr helper,Ptr){return groupsOf.at(helper);}
+int lodCount(Ptr group,Ptr){return int(lodLevels.at(group).size());}
+Ptr lodAt(Ptr group,int i,Ptr){return lodLevels.at(group).at(i);}
+bool lodImmediate(Ptr l,bool gc,Ptr){assert(!gc&&lodHeld.at(l)==0);lodImmediateCalls++;return false;}
+bool lodApply(Ptr l,Ptr group,Ptr r,int level,Ptr){
+ assert(groupOnGo.at(goOf(r,0))==group&&lodOnGo.at(goOf(r,0))==l&&level>=0);
+ lodApplies++;
+ // Even an affirmative API result must be checked against the renderer.
+ if(!lodReject)f->obj.at(r).mesh=lodLevels.at(group).at(level);
+ return true;
+}
+void lodSet(Ptr group,Ptr array,Ptr loader,Ptr){
+ assert(!loader);auto& levels=lodLevels.at(group);assert(load<uint64_t>(array+0x18)==levels.size());
+ std::memcpy(levels.data(),reinterpret_cast<void*>(array+0x20),levels.size()*sizeof(Ptr));lodWrites++;
+}
+Ptr lodType(Ptr mesh,Ptr){assert(f->obj.at(mesh).kind=="mesh");return f->kindClass("mesh");}
+Ptr lodArray(Ptr type,int count,Ptr){assert(type==f->kindClass("mesh"));return f->array(8,count);}
+void lodSetValue(Ptr array,Ptr mesh,int i,Ptr){assert(uint64_t(i)<load<uint64_t>(array+0x18));store<Ptr>(array+0x20+8*i,mesh);}
 std::map<Ptr,std::vector<Ptr>> transformChildren;
 unsigned childCounts=0;
 int childCount(Ptr t,Ptr){childCounts++;return int(transformChildren[t].size());}
 Ptr childAt(Ptr t,int i,Ptr){return transformChildren.at(t).at(size_t(i));}
-Ptr byName(Ptr go,Ptr name,Ptr){assert(f->obj.at(go).kind=="gameobject");auto label=f->strings.at(name);if(label=="Transform")return f->transformByGo[go];if(label=="MeshFilter")return f->filterByGo[go];if(label=="MeshRenderer"||label=="SkinnedMeshRenderer")return f->rendererByGo[go];assert(label=="MiHoYoLodLoader");lodLookups++;auto it=lodOnGo.find(go);return it==lodOnGo.end()?0:it->second;}
+Ptr byName(Ptr go,Ptr name,Ptr){assert(f->obj.at(go).kind=="gameobject");auto label=f->strings.at(name);if(label=="Transform")return f->transformByGo[go];if(label=="MeshFilter")return f->filterByGo[go];if(label=="MeshRenderer"||label=="SkinnedMeshRenderer")return f->rendererByGo[go];if(label=="MiHoYoLodMeshGroup")return groupOnGo[go];assert(label=="MiHoYoLodLoader");lodLookups++;auto it=lodOnGo.find(go);return it==lodOnGo.end()?0:it->second;}
 uint32_t gameObjectActive(Ptr go,Ptr){assert(f->obj.at(go).kind=="gameobject");return f->inactiveGos.count(go)?0:1;}
-uint32_t lodSelf(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");return lodHeld[l]!=0xff;}
+uint32_t lodSelf(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");store<uint8_t>(f->obj.at(l).native+0x93,uint8_t(lodHeld[l]));return lodHeld[l]!=0xff;}
 void lodPauseAt(Ptr l,int32_t level,Ptr){assert(f->obj.at(l).kind=="lodloader"&&level>=0&&level<=7);lodHeld[l]=unsigned(level);lodNow[l]=unsigned(level);}
 void lodResumeFn(Ptr l,Ptr){assert(f->obj.at(l).kind=="lodloader");lodHeld[l]=0xff;}
 uint32_t lodLevelNow(Ptr l,Ptr){return lodNow[l];}
 Ptr resolve(abi::Offset o){switch(o){
+ case abi::lodShiftGroup:return reinterpret_cast<Ptr>(&shiftGroup);
+ case abi::uiComponentTransform:return reinterpret_cast<Ptr>(&componentTransform);
+ case abi::lodGroups:return reinterpret_cast<Ptr>(&lodGroups);
+ case abi::lodCount:return reinterpret_cast<Ptr>(&lodCount);
+ case abi::lodAt:return reinterpret_cast<Ptr>(&lodAt);
+ case abi::lodImmediate:return reinterpret_cast<Ptr>(&lodImmediate);
+ case abi::lodApply:return reinterpret_cast<Ptr>(&lodApply);
+ case abi::lodSet:return reinterpret_cast<Ptr>(&lodSet);
+ case abi::objectGetType:return reinterpret_cast<Ptr>(&lodType);
+ case abi::arrayCreate:return reinterpret_cast<Ptr>(&lodArray);
+ case abi::arraySet:return reinterpret_cast<Ptr>(&lodSetValue);
  case abi::componentByName:return reinterpret_cast<Ptr>(&byName);case abi::lodSelfPaused:return reinterpret_cast<Ptr>(&lodSelf);case abi::lodPause:return reinterpret_cast<Ptr>(&lodPauseAt);
  case abi::lodResume:return reinterpret_cast<Ptr>(&lodResumeFn);case abi::lodCurrent:return reinterpret_cast<Ptr>(&lodLevelNow);
 #define FN(x,y) case abi::x:return reinterpret_cast<Ptr>(&y)
@@ -152,7 +193,7 @@ int main(){
  std::string temp=(std::filesystem::temp_directory_path()/"gibox-observe-XXXXXX").string();
  assert(mkdtemp(temp.data()));
  const std::string root=temp,pkg="com.miHoYo.Yuanshen";
- // One possible ID assignment per 7.4 client. Exercise calibration, the renderer
+ // One possible ID assignment per 7.3 client. Exercise calibration, the renderer
  // chain and a real skeleton export with the former Mesh data slot left empty.
  for(bool global:{false,true}){
   const char* id=global?"fb64838841d8e283d2746dda269ef9269838a17f":"4747e8f0e2caf1134bc77e435e18a0580ca09b51";
@@ -166,12 +207,22 @@ int main(){
   f->world(f->renderer(mesh));
   Engine engine(f->base);
   engine.resolver=[](abi::Offset o){assert(abi::found(abi::at(o)));return resolve(o);};
-  std::string media=root+(global?"/global74":"/cn74"),package=global?"com.miHoYo.GenshinImpact":pkg;
+  std::string media=root+(global?"/global73":"/cn73"),package=global?"com.miHoYo.GenshinImpact":pkg;
   auto shared=media+"/"+package+"/GIBox";
   std::filesystem::create_directories(shared);
-  write(shared+"/control.json",R"({"enabled":false,"selected":[]})");
+  write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"disabled"})");
   Runtime runtime(engine,package,media+"/private",media,false);
-  runtime.tick(1000);runtime.tick(1600);runtime.tick(2200);
+  runtime.tick(1000);
+  assert(cameraFade::adjust(0,1.f)==1.f&&!cameraFade::intercepted.load());
+  assert(cameraFade::adjust(0,.35f)==1.f&&cameraFade::intercepted.load());
+  runtime.tick(1600);
+  assert(cameraFade::adjust(0,0.f)==1.f);
+  runtime.tick(2200);
+  write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"original"})");
+  runtime.tick(2800);
+  assert(cameraFade::adjust(0,.35f)==.35f&&!cameraFade::intercepted.load());
+  auto events=text(shared+"/GIBox Log.txt");
+  assert(events.find("camera-fade-applied")!=std::string::npos&&events.find("camera-fade-applied")==events.rfind("camera-fade-applied"));
   auto skeleton=text(shared+"/skeletons/10000107/skeleton.json");
   assert(skeleton.find(id)!=std::string::npos&&skeleton.find("\"vertices\":123")!=std::string::npos);
   runtime.shutdown();assert(f->handles.empty());
@@ -518,5 +569,150 @@ int main(){
   lodOnGo.erase(goOf(renderer,0));
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();}
  std::filesystem::remove_all(root);
+ { // Explicitly held at zero while Unity still reports LOD1 and a lower-resolution mesh.
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.inspectResources=true;
+  capture.allForms=true;capture.hotReload=true;capture.allSkins=true;capture.skinMods={"Trace"};
+  const auto dir=root+"/lod-diagnostics",sharedGpu=dir+"/"+pkg+"/GIBox";
+  writeModel(sharedGpu+"/models/Trace",Spec().withTarget(fixture::target("Body")));
+  ms::write(sharedGpu+"/control.json",R"J({"enabled":true,"selected":["Trace"],"textureMods":{"hashMode":"full"}})J");
+  Ptr low=f->mesh("Body_LOD1"),renderer=f->renderer(low);f->world(renderer);f->scene={renderer};
+  Ptr loader=f->object("lodloader","MiHoYoLodLoader");lodHeld[loader]=0;lodNow[loader]=1;
+  lodOnGo[goOf(renderer,0)]=loader;
+  Runtime gpu(e,pkg,root+"/lod-private",dir,false);
+  uint64_t now=30000000;for(unsigned i=0;i<20;i++,now+=100)gpu.tick(now);
+  uint16_t ib[]={0,1,2};capture.created(700,sizeof ib,0x40);capture.bound(700,701,0);capture.mapped(701,0,sizeof ib,ib);
+  capture.indexBound(700,0,702,0);capture.drawIndexed(702,3,1,0,0,0);capture.submitted(702,703);
+  gpu.tick(now+1000);gpu.tick(now+1100);
+  const auto file=sharedGpu+"/GIBox Log.txt";auto trace=text(file);
+  auto requested=trace.find("lod-requested "),current=trace.find("lod-current ");
+  assert(requested!=std::string::npos&&current!=std::string::npos);
+  assert(trace.find("level=0",requested)<trace.find('\n',requested)&&trace.find("level=1",current)<trace.find('\n',current));
+  assert(trace.find("mesh=Body_LOD1 ")!=std::string::npos&&trace.find("rangeCandidate=Body/Body_LOD1")!=std::string::npos);
+  assert(trace.find(" indices=3 indexEnd=3 ranges=[0+3]")!=std::string::npos);
+  assert(trace.find("lod-draw ")!=std::string::npos&&trace.find(" indexCount=3 ")!=std::string::npos);
+  assert(lodHeld[loader]==0&&lodNow[loader]==1&&meshOf(renderer)==low&&lodImmediateCalls>0);
+  lodNow[loader]=0;f->obj[renderer].mesh=f->mesh("Body");
+  gpu.tick(now+2100);gpu.tick(now+2200);
+  trace=text(file);assert(trace.find("mesh=Body ")!=std::string::npos&&trace.find("lod-current ",current+1)!=std::string::npos);
+  gpu.shutdown();capture.submitted(702,703);assert(capture.lodWindow(false).empty());
+  capture.destroyed(700);capture.unmapped(701);capture.inspectResources=false;capture.hotReload=false;
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();lodOnGo.erase(goOf(renderer,0));
+ }
+ { // Avatar Awake shifts the entire group and leaves requested/current at zero.
+  const auto handles=f->handles;
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.allSkins=true;capture.skinMods={"Shift"};
+  const auto dir=root+"/lod-shift",shared=dir+"/"+pkg+"/GIBox";
+  writeModel(shared+"/models/Shift",Spec().withTarget(fixture::target("Body")));
+  auto enable=[&](bool on){ms::write(shared+"/control.json",on?R"({"enabled":true,"selected":["Shift"]})":R"({"enabled":true,"selected":[]})");};
+  enable(true);
+  Ptr high=f->mesh("Body",24),low=f->mesh("Body_LOD1",12),tail=f->mesh("Body_LOD2",6);
+  Ptr r=f->renderer(low),go=goOf(r,0),group=f->object("group","Body"),loader=f->object("lodloader","Test");
+  Ptr other=f->object("group","Body"),helper=f->object("helper","Avatar"),list=f->alloc(0x28);
+  const Ptr all[]={other,group};groupsOf[helper]=list;
+  store<Ptr>(list+0x10,f->array(8,2,all));store<int32_t>(list+0x18,2);
+  lodOnGo[go]=loader;groupOnGo[go]=group;lodHeld[loader]=0;lodNow[loader]=0;
+  f->world(r);f->scene={r};Runtime gpu(e,pkg,root+"/lod-shift-private",dir,false);
+  uint64_t now=40000000;auto tick=[&]{gpu.tick(now);now+=1100;};
+  lodLevels[group]={low,tail,tail};lodLevels[other]={f->mesh("Body",35),low,tail};
+  for(int i=0;i<4;i++)tick();
+  assert(meshOf(r)==low&&lodWrites==0); // no evidence yet
+  lodLevels[group]={high,low,tail};
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
+  const std::vector<Ptr> shifted{low,tail,tail};
+  lodLevels[group]=shifted;lodLevels[other]=shifted;
+  tick();
+  assert(meshOf(r)==high&&lodLevels[group]==std::vector<Ptr>({high,tail,tail})&&lodLevels[other]==shifted);
+  assert(lodHeld[loader]==0&&lodWrites==1&&lodApplies==1);
+  for(int i=0;i<10;i++)tick();
+  assert(lodWrites==1&&lodApplies==1);
+  enable(false);tick();
+  assert(lodHeld[loader]==0&&meshOf(r)==low&&lodLevels[group]==shifted&&lodWrites==2);
+  lodReject=true;enable(true);tick();
+  assert(lodWrites==4&&meshOf(r)==low&&lodLevels[group]==shifted);
+  tick();assert(lodWrites==4); // no tight loop on failed apply
+  lodReject=false;tick();assert(meshOf(r)==high);
+  f->world(0);tick();assert(lodLevels[group]==shifted&&meshOf(r)==low&&lodHeld[loader]==0);
+  f->world(r);tick();assert(meshOf(r)==high);
+  Ptr fresh=f->mesh("Body",26);lodLevels[group]={fresh,low,tail};f->obj[r].mesh=fresh;
+  enable(false);tick();assert(meshOf(r)==fresh&&lodLevels[group][0]==fresh); // external change wins
+  f->obj[r].mesh=low;enable(true);tick();
+  assert(meshOf(r)==fresh); // group still has its original high slot
+  ms::write(shared+"/control.json",R"({"enabled":false,"selected":["Shift"]})");tick();
+  assert(meshOf(r)==low&&lodHeld[loader]==0&&lodLevels[group][0]==fresh);
+  enable(true);tick();assert(meshOf(r)==fresh);
+  gpu.shutdown();assert(meshOf(r)==low&&lodHeld[loader]==0&&f->handles==handles);
+  lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
+ }
+ { // Intercept the avatar's decision before any group is shifted. World identity may not exist yet.
+  const auto handles=f->handles;
+  auto& capture=ms::vkcap::tracker();capture.installed(true,"");capture.allSkins=true;capture.skinMods={"Pre"};
+  const auto dir=root+"/lod-pre",shared=dir+"/"+pkg+"/GIBox";
+  Spec model;model.character(0);model.noSkeleton();model.edit=[](std::string& json){
+   json.insert(json.find(R"("names")"),R"("resourceOnly":true,"lodTargets":[{"id":10000107,"outfit":""}],)");
+   json.insert(json.find(R"("renderer")"),R"("sourceDraws":[{"ib":"abcd1234","slot":0}],)");
+  };
+  writeModel(shared+"/models/Pre",model);
+  assert(ms::readSummary(shared+"/models/Pre").lodTargets.size()==1);
+  ms::write(shared+"/skeleton-policy.json",R"({"models":{"sample":10000107,"other":10000108},"outfits":{},"builtin":[]})");
+  auto enable=[&](bool on){ms::write(shared+"/control.json",on?R"({"enabled":true,"selected":["Pre"]})":R"({"enabled":false,"selected":["Pre"]})");};
+  enable(true);
+  Ptr high=f->mesh("Body",24),low=f->mesh("Body_LOD1",12),tiny=f->mesh("Body_LOD2",6);
+  Ptr r=f->renderer(high),go=goOf(r,0),group=f->object("group","Body"),loader=f->object("lodloader","Test");
+  Ptr helper=f->object("helper","Visual"),list=f->alloc(0x28);
+  groupsOf[helper]=list;store<Ptr>(list+0x10,f->array(8,1,&group));store<int32_t>(list+0x18,1);
+  f->goOfRenderer[group]=go;lodOnGo[go]=loader;groupOnGo[go]=group;lodHeld[loader]=0;lodNow[loader]=0;
+  const std::vector<Ptr> original{high,low,tiny};
+  lodLevels[group]=original;
+  f->world(0);f->scene.clear();Runtime gpu(e,pkg,root+"/lod-pre-private",dir,false);
+  uint64_t now=50000000;auto tick=[&]{gpu.tick(now);now+=1100;};
+  for(int i=0;i<4;i++)tick();
+  assert(gpu.beforeAvatarLodShift(helper,1)==1); // no identity
+  f->transformByGo[helper]=f->object("transform","Avatar_Test_Other");
+  assert(gpu.beforeAvatarLodShift(helper,1)==1); // unrelated actor
+  f->transformByGo[helper]=f->object("transform","Avatar_Test_Sample_Manekin(Clone)");
+  f->goOfRenderer[f->transformByGo[helper]]=go;
+  lodHeld[loader]=1;lodNow[loader]=1;
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&gpu.beforeAvatarLodShift(helper,-1)==-1);
+  assert(lodHeld[loader]==0&&lodNow[loader]==0); // zero-shift preview, no published player and no tick
+  tick();assert(lodHeld[loader]==0);
+  lodNow[loader]=2;
+  const auto beforeRefresh=lodImmediateCalls;
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&lodImmediateCalls==beforeRefresh+1);
+  lodHeld[loader]=1;lodNow[loader]=1; // game reuses this loader on re-entry
+  assert(gpu.beforeAvatarLodShift(helper,0)==0&&lodHeld[loader]==0);
+  assert(gpu.beforeAvatarLodShift(helper,1)==0&&gpu.beforeAvatarLodShift(helper,1)==0);
+  assert(shiftedGroups==0&&lodLevels[group]==original);
+  f->world(r);f->scene={r};tick();tick();
+  assert(meshOf(r)==high&&shiftedGroups==0);
+  f->world(0);tick();tick();assert(lodHeld[loader]==0); // party temporarily hides the player
+  f->world(r);tick();assert(lodHeld[loader]==0&&meshOf(r)==high);
+  enable(false);tick();tick();
+  assert(lodHeld[loader]==1);
+  assert(shiftedGroups==1&&meshOf(r)==low&&lodLevels[group]==std::vector<Ptr>({low,tiny,tiny}));
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
+  enable(true);tick();assert(meshOf(r)==high); // late activation uses captured source
+  enable(false);tick();assert(meshOf(r)==low&&shiftedGroups==1);
+  f->world(0);enable(true);tick();lodLevels[group]=original;
+  assert(gpu.beforeAvatarLodShift(helper,1)==0);
+  Ptr swapped=f->mesh("Body",32);lodLevels[group][0]=swapped;
+  enable(false);tick();assert(lodLevels[group][0]==swapped&&shiftedGroups==1);
+  enable(true);tick();lodLevels[group]=original;
+  Ptr second=f->object("group","Mask");
+  Ptr groups[]={group,second};lodLevels[second]={high,low};
+  store<Ptr>(list+0x10,f->array(8,2,groups));store<int32_t>(list+0x18,2);
+  assert(gpu.beforeAvatarLodShift(helper,1)==0);
+  capture.routesReady=false;tick();assert(shiftedGroups==1);
+  capture.routesReady=true;
+  ms::write(shared+"/control.json",R"({"enabled":true,"selected":[]})");tick();
+  assert(shiftedGroups==3&&lodLevels[group][0]==low&&lodLevels[second][0]==low);
+  assert(gpu.beforeAvatarLodShift(helper,1)==1);
+  store<int32_t>(list+0x18,1);
+  enable(true);tick();lodLevels[group]=original;
+  assert(gpu.beforeAvatarLodShift(helper,2)==0);
+  gpu.shutdown();assert(shiftedGroups==4&&lodLevels[group][0]==tiny&&f->handles==handles);
+  lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
+  capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
+ }
  std::cout<<"Native runtime: PASS (read-only capture, bone export and refresh, entity calibration, Vulkan-only selection, LOD lifecycle)\n";
 }

@@ -21,3 +21,4 @@
 -keepclasseswithmembers class com.gibox.tool.NativeBridge {
     native <methods>;
 }
+-keepclasseswithmembers class com.gibox.tool.ConversionIO { native <methods>; }

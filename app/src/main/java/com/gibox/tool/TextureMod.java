@@ -142,7 +142,9 @@ final class TextureMod {
                     uses.merge(resource,use,(a,c)->a.equals(c)?a:GpuTextures.EXACT);
                 }
             }
+            int position=0,total=((List<?>)doc.get("resources")).size();
             for (Object raw : (List<?>) doc.get("resources")) {
+                position++;
                 if(textures.size()==256){log.append("转换包已达到 256 张贴图，其余贴图未导入\n");break;}
                 @SuppressWarnings("unchecked") Map<String, Object> r = (Map<String, Object>) raw; String name = (String) r.get("name");
                 if((ini!=null&&ini.bufferResource(name))||
@@ -158,7 +160,8 @@ final class TextureMod {
                     boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
                     int explicitColor=effectMasks.contains(name)?1:0;
                     int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
-                    String identity=TextureIni.digest(f)+":"+dds+":"+linear+":"+explicitColor+":"+use;
+                    String digest=TextureIni.digest(f);
+                    String identity=digest+":"+dds+":"+linear+":"+explicitColor+":"+use;
                     Map<String,Object> previous=encoded.get(identity);
                     if(previous!=null){
                         Map<String,Object> alias=new LinkedHashMap<>(previous);
@@ -166,6 +169,16 @@ final class TextureMod {
                         Map<String,Object> metadata=new LinkedHashMap<>(Json.obj(previous.get("source"),"source"));
                         metadata.put("file",r.get("file"));alias.put("source",metadata);
                         textures.add(alias);decoded.add(name);continue;
+                    }
+                    if(decoder.cacheRoot()!=null){
+                        ConversionTextures.Entry entry=new ConversionTextures.Plan(f,ConversionTextures.TEXTURE,linear,explicitColor,use,false,false,0,digest)
+                            .prepare(decoder,ConversionProgress.current.get(),25+60*(position-1)/total);
+                        String stem="textures/"+(n++);
+                        Map<String,Object> row=entry.standalone(tmp,stem,name,r);
+                        bytes+=(long)entry.m[7]+entry.m[13];
+                        encoded.put(identity,row);textures.add(row);decoded.add(name);
+                        log.append("贴图 ").append(name).append(entry.hit?" 缓存命中 ":" 已转换 ").append(entry.m[2]).append('x').append(entry.m[3]).append('\n');
+                        continue;
                     }
                     byte[] source=Files.readAllBytes(f.toPath());
                     byte[] out=dds?decoder.decodeModel(source,linear,explicitColor):decoder.decode(source);
@@ -241,6 +254,7 @@ final class TextureMod {
             Files.write(new File(tmp, "conversion.log").toPath(), log.toString().getBytes(StandardCharsets.UTF_8));
             Files.write(new File(tmp, FILE).toPath(), Json.write(manifest).getBytes(StandardCharsets.UTF_8));   // last: the game reloads on it
             if(component)check(o.sourceSignature.equals(ModLibrary.signature(base)),"公共组件源文件在转换期间发生变化");
+            ConversionProgress.at("正在保存贴图和规则",91);
             ModelConverter.commit(tmp, dest, o.replace); log.append("完成：").append(dest).append('\n'); return dest;
         } finally { if (tmp.exists()) ModelConverter.remove(tmp); }
     }

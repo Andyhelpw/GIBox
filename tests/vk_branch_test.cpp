@@ -9,6 +9,7 @@ int main(){
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  #define UP(F) load(up##F,"vk" #F)
+ UP(GetPhysicalDeviceMemoryProperties2);UP(EnumerateDeviceExtensionProperties);
  UP(CreateDevice);UP(GetDeviceQueue);UP(GetPhysicalDeviceMemoryProperties);UP(GetPhysicalDeviceQueueFamilyProperties);
  UP(GetPhysicalDeviceFormatProperties);UP(CreateImage);UP(GetImageMemoryRequirements);UP(BindImageMemory);
  UP(AllocateMemory);UP(FreeMemory);UP(CreateBuffer);UP(DestroyBuffer);UP(GetBufferMemoryRequirements);
@@ -39,6 +40,119 @@ int main(){
  VkQueue queue{};upGetDeviceQueue.load()(device,family,0,&queue);
  TintDevice dev;dev.skinVersion=T().skinVersion;
  upGetPhysicalDeviceMemoryProperties.load()(p,&dev.upload.memory);
+ {
+  // A resident sequence larger than the former animation cap, but only
+  // the requested profiles should allocate buffers. No borrowed ownership.
+  TintDevice player;player.upload.memory=dev.upload.memory;
+  constexpr size_t frames=24,vertices=50000;
+  sharedSkins.resize(frames);player.skin.profiles.resize(frames);
+  for(unsigned i=0;i<frames;i++){
+   auto& frame=sharedSkins[i];frame.animated=true;
+   auto& mesh=*frame.mesh;mesh.vertices=vertices;
+   mesh.rest.assign(vertices*40,uint8_t(i));mesh.weights.assign(vertices*32,1);
+   mesh.attributes.resize(vertices*20);mesh.indices.resize(6);
+   if(!i)for(size_t j=0;j<mesh.attributes.size();j++)mesh.attributes[j]=uint8_t(j);
+   if(i)assert(ms::vkhook::shareAnimationWeights(frame,sharedSkins.front(),0)==vertices*32);
+  }
+  assert(ensureSkinInputs(device,player,0));
+  const auto baseBytes=skinBytes(player);
+  assert(baseBytes>0&&!player.skin.profiles.back().ready);
+  assert(ensureSkinInputs(device,player,frames-1));
+  auto& base=player.skin.profiles.front().input;
+  auto& last=player.skin.profiles.back().input;
+  assert(!last[Weights].buffer&&base[Weights].buffer&&!player.skin.profiles[1].ready);
+  const auto total=skinBytes(player);
+  assert(total==baseBytes*2-base[Weights].allocation);
+  assert(ensureSkinInputs(device,player,frames-1)&&skinBytes(player)==total);
+  void* bytes=nullptr;
+  assert(upMapMemory.load()(device,last[Rest].memory,0,last[Rest].size,0,&bytes)==VK_SUCCESS);
+  assert(!std::memcmp(bytes,sharedSkins.back().mesh->rest.data(),last[Rest].size));
+  upUnmapMemory.load()(device,last[Rest].memory);
+  assert(skinLayouts(device,player.skin,false));
+  const VkDescriptorBufferInfo palette{base[Rest].buffer,0,48};
+  assert(writeSkinSet(device,player.skin,last,palette,base[Rest],{},&base[Weights]));
+  auto& profile=player.skin.profiles.front();
+  auto& source=*sharedSkins.front().mesh;
+  SkinAttributeLayout narrow;narrow.stride=12;
+  for(unsigned i=0;i<narrow.stride;i++)narrow.bytes[i]=uint8_t(i+1);
+  auto bindNarrow=[&]{return skinAttributes(device,player.upload,profile,source,narrow);};
+  player.upload.memory.memoryTypeCount=0;
+  assert(!bindNarrow()&&profile.attributeBuffers.empty());
+  player.upload.memory=dev.upload.memory;
+  assert(!bindNarrow()&&skinBytes(player)==total);
+  player.upload.clock+=8;
+  auto recovered=bindNarrow();
+  assert(recovered&&bindNarrow()==recovered&&profile.attributeBuffers.size()==1&&profile.attributeRetry.empty());
+  const auto& attr=profile.attributeBuffers.at(narrow);
+  assert(attr.size==vertices*12&&upMapMemory.load()(device,attr.memory,0,attr.size,0,&bytes)==VK_SUCCESS);
+  for(size_t v=0;v<vertices;v++)assert(!std::memcmp(static_cast<uint8_t*>(bytes)+12*v,source.attributes.data()+20*v,12));
+  upUnmapMemory.load()(device,attr.memory);
+  std::cout<<"Vulkan attribute repack retry and reuse PASS: vertices="<<vertices<<std::endl;
+  std::cout<<"Vulkan animation residency PASS: frames="<<frames<<" requested=2 bytes="<<total
+           <<" shared_blend_bytes="<<base[Weights].allocation<<std::endl;
+  releaseSkin(device,player.skin);sharedSkins.clear();
+ }
+ {
+  TintDevice scene;auto& upload=scene.upload;
+  scene.shaders.physical=p;upload.memory=dev.upload.memory;
+  scene.budget.heap=uploadHeap(upload.memory);
+  scene.budget.driver=supportsMemoryBudget(p,pp.apiVersion);
+  updateDeviceBudget(scene,readHostMemory(),true);
+  constexpr uint64_t mib=1ull<<20;
+  const auto limit=scene.budget.limit;
+  std::cout<<"Vulkan memory: heap="<<scene.budget.heap<<" driver="<<scene.budget.driver<<" limit_MiB="<<(limit>>20)<<std::endl;
+  if(limit>=352*mib&&pp.limits.maxImageDimension2D>=2048){
+   constexpr unsigned count=18;
+   upload.images.resize(count);
+   auto file=std::make_shared<SkinImageFile>();file->dir="synthetic";
+   auto pixels=std::make_shared<ms::Texture>(ms::Texture{2048,2048,ms::Bytes(16*mib,0)});
+   auto demand=[&](unsigned i){
+    pixels->pixels[0]=uint8_t(i);
+    upload.readingIds={i};upload.decoded={{pixels,false}};
+    serviceSkinImages(device,queue,family,scene,{},limit);
+    assert(upload.fence&&vkWaitForFences(device,1,&upload.fence,VK_TRUE,5000000000ull)==VK_SUCCESS);
+    releaseUploadStaging(device,upload);
+    assert(skinImage(upload,i));
+   };
+   for(unsigned i=0;i<count;i++){
+    SkinImage asset{};asset.file=file;asset.ref.off=16*mib*i;asset.ref.len=16*mib;asset.ref.w=asset.ref.h=2048;
+    upload.assets.push_back(asset);upload.imageKeys.push_back(imageKey(asset));upload.protectedWarm.insert(i);
+    demand(i);
+   }
+   const auto peak=upload.imageBytes;const auto before=T().gpuEvictions.load();
+   upload.imageKeys.push_back(upload.imageKeys.front());upload.images.emplace_back();
+   assert(skinImage(upload,count)==upload.images.front().view&&upload.requested.empty());
+   assert(upload.imageBytes==peak&&upload.resident.size()==count);
+   for(unsigned i=0;i<600;i++){
+    ++upload.clock;
+    if(i%60==0)evictImages(device,scene,{},0,limit,true);
+   }
+   assert(peak>256*mib&&upload.imageBytes==peak&&T().gpuEvictions.load()==before);
+   evictImages(device,scene,{},0,160*mib);
+   assert(upload.imageBytes<=160*mib&&T().gpuEvictions.load()>before);
+   // Actual draws keep the surviving materials live while another pass
+   // repeatedly asks for an image that cannot coexist with them.
+   const auto pressure=T().gpuEvictions.load();
+   const auto remaining=upload.imageBytes;
+   auto original=std::move(sharedImages);sharedImages=upload.assets;
+   for(unsigned tick=0;tick<600;++tick){
+    ++upload.clock;
+    for(unsigned i=0;i<count;++i)skinImage(upload,i);
+    serviceSkinImages(device,queue,family,scene,{},remaining);
+    assert(!upload.reading.valid()&&upload.readingIds.empty()&&!upload.fence);
+    assert(upload.imageBytes==remaining&&T().gpuEvictions.load()==pressure);
+   }
+   assert(!upload.retryImage.empty());
+   sharedImages=std::move(original);
+   for(unsigned i=0;i<count;i++)if(!upload.images[i].view)demand(i);
+   assert(skinImage(upload,count)==upload.images.front().view&&upload.requested.empty());
+   assert(upload.imageBytes==peak&&upload.resident.size()==count);
+   std::cout<<"Vulkan residency PASS: images="<<count<<" peak_bytes="<<peak<<" idle_evictions=0 pressure_reuploads=0 pressure_evictions="
+            <<T().gpuEvictions.load()-before<<" restored_bytes="<<upload.imageBytes<<std::endl;
+   releaseUpload(device,upload);
+   assert(upload.imageBytes==0&&upload.resident.empty());
+  }else std::cout<<"Large residency trial skipped: insufficient device headroom"<<std::endl;
+ }
  load(gpuCmdDispatchIndirect,"vkCmdDispatchIndirect");
  load(gpuCmdFillBuffer,"vkCmdFillBuffer");
  load(gpuCmdCopyImage,"vkCmdCopyImage");
@@ -240,6 +354,42 @@ int main(){
   vkUnmapMemory(device,result.memory);vkUnmapMemory(device,staging.memory);
   releaseSkinBuffer(device,result);releaseSkinBuffer(device,staging);
   std::cout<<"Vulkan upload burst: PASS (2560 subresource writes, 128 tracked layer CRCs vs GPU readback)"<<std::endl;
+ }
+ if(qf[family].timestampValidBits){
+  load(gpuCmdWriteTimestamp,"vkCmdWriteTimestamp");
+  load(gpuGetQueryPoolResults,"vkGetQueryPoolResults");
+  load(gpuDestroyQueryPool,"vkDestroyQueryPool");
+  VkQueryPool queries{};
+  const VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,2,0};
+  assert(vkCreateQueryPool(device,&qi,nullptr,&queries)==VK_SUCCESS);
+  const VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,0,nullptr};
+  VkCommandBuffer cb{};
+  assert(vkAllocateCommandBuffers(device,&ca,&cb)==VK_SUCCESS);
+  auto& state=tintState();auto& tracked=state.devices[device];
+  tracked.singleSkinQueue=tracked.trackedSkinHostAccess=tracked.trackSkinQueries=true;
+  state.queues[queue]={device,family};state.commands[cb]={device,TintCmd{pool}};
+  assert(vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
+  vkCmdResetQueryPool(cb,queries,0,2);
+  resourceOnCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,queries,0);
+  resourceOnCmdWriteTimestamp(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,1);
+  assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
+  const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
+  const auto epoch=T().skinHostEpoch.load();
+  for(int replay=0;replay<2;replay++){
+   const SkinSubmitStamp stamp(epoch);
+   resolveSkinSubmission(queue,{{cb}},stamp.serial);
+   assert(vkQueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+   assert(vkQueueWaitIdle(queue)==VK_SUCCESS);
+   const SkinSubmitStamp newer(epoch);
+   uint64_t ticks[2]{};
+   assert(resourceOnGetQueryPoolResults(device,queries,0,2,sizeof ticks,ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS);
+   assert(tracked.skinQueryThrough==stamp.serial&&tracked.skinQueryThrough<newer.serial&&T().skinHostEpoch.load()==epoch);
+  }
+  resourceOnDestroyQueryPool(device,queries,nullptr);
+  assert(tracked.skinQuerySubmits.empty());
+  state.commands.erase(cb);state.queues.erase(queue);state.devices.erase(device);
+  std::cout<<"Vulkan timestamp scope: PASS (GPU query pair, resubmission, newer pose preserved, pool retired)"<<std::endl;
  }
  vkDestroyCommandPool(device,pool,nullptr);
  vkDestroyDescriptorPool(device,dev.pool,nullptr);

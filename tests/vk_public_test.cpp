@@ -1205,9 +1205,16 @@ void streamControls(Trial& gpu){
   onCmdDrawIndexed(c,indices.size(),1,0,0,0);
   assert(value("$active")==0);
  };
+ const bool priorInspect=T().inspectResources,priorForms=T().allForms;
+ T().inspectResources=true;T().allForms=true;T().lodWindow(true,true,{{3,0,3}});
  draw();vkCmdEndRenderPass(c);check(tintOnEndCommandBuffer(c)); // discarded
+ assert(T().lodWindow(false).empty());
  press(-1,false,0);
  draw();assert(gpu.finish()[0].r==1);
+ const auto lod=T().lodWindow(true,false);
+ assert(lod.size()==1&&lod.front().raw==ms::vkcap::crc32c(0,indices.data(),bytes));
+ assert(lod.front().draw.buffer==gpuHandle(ib.value)&&lod.front().draw.count==3&&lod.front().draw.indexBits==16);
+ T().inspectResources=priorInspect;T().allForms=priorForms;
  assert(value("$active")==1&&value("$done")==1);
  press(1,true,1);
  const auto saved=T().savedLogic(texturePrograms.front().persistFile,"");

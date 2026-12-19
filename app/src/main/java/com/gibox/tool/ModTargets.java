@@ -111,9 +111,9 @@ public final class ModTargets {
             pcMatrixViews.values().removeIf(n->n==0);
         }
         private void device(File shared, String file, OfflineSkeletons skeletons, Map<String,Target> prefabs) throws Exception {
-            for(Object it:array(object(Json.read(new File(shared,file),64L<<20)).get("meshes"))){
-                Map<?,?> row=object(it);String ib=hash(row.get("ib"));
-                if(ib.isEmpty())continue;
+            DeviceHashes.meshRows(new File(shared,file),row->{
+                String ib=hash(row.get("ib"));
+                if(ib.isEmpty())return;
                 long bones=num(row.get("bones"),0);
                 if(bones>0&&bones<=512&&((Number)row.get("bones")).doubleValue()==bones)
                     deviceBones.merge(ib,(int)bones,(a,b)->a.equals(b)?a:0);
@@ -140,7 +140,7 @@ public final class ModTargets {
                     });
                     if(target!=null)add(ib,target,"ib",mesh,ranges);
                 }
-            }
+            });
         }
     }
     private static String kind(String owner,String mesh,OfflineSkeletons skeletons) {

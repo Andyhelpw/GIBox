@@ -39,16 +39,15 @@ final class SceneModels {
         Map<String,Map<String,Object>> found=new TreeMap<>();
         for(String filename:new String[]{"device-hashes.json","hash-map.json"}) {
             File file=new File(shared,filename);if(!file.isFile())continue;
-            Map<String,Object> map=Json.obj(Json.read(file,64L<<20),filename);
-            for(Object raw:Json.arr(map.get("meshes"),"meshes",0,262144)) {
-                Map<String,Object> m=Json.obj(raw,"mesh");String h=String.valueOf(m.get("ib")).toLowerCase(Locale.ROOT);
+            DeviceHashes.meshRows(file,m->{
+                String h=String.valueOf(m.get("ib")).toLowerCase(Locale.ROOT);
                 if(hs.contains(h)&&(!h.equals("708a8fef")||!loginDoor(found.get(h))))found.put(h,m);
-            }
+            });
         }
         Json.check(!found.isEmpty(),"规则的索引缓冲 hash 不在内置表中，请先采集目标网格或补充对应游戏版本的数据");
         Set<String> shapes=new HashSet<>();for(Map<String,Object> e:found.values())shapes.add(shape(e));
         Map<Integer,Map<String,Object>> rigs=new TreeMap<>();
-        for(int i=0;i<table.meshCount();i++){Map<String,Object> r=table.mesh(i);if(shapes.contains(shape(r)))rigs.put(i,r);}
+        for(int i:table.matchingMeshes(shapes))rigs.put(i,table.mesh(i));
         Map<Integer,Set<String>> owners=new HashMap<>();
         for(Map.Entry<String,List<Object[]>> p:table.prefabRecords().entrySet())for(Object[] ref:p.getValue()) {
             int i=(Integer)ref[1];Map<String,Object> r=rigs.get(i);if(r==null)continue;

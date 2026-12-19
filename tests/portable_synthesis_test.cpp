@@ -107,8 +107,8 @@ int main(int argc,char** argv){
  // Expected HUD fields are independent of the selected profile.
  uintptr_t hudField=0x4f0;
  if(client=="--global"){assert(abi::select(abi::globalProfile().buildId));hudField=0x238;}
- else if(client=="--cn74"){assert(abi::select("4747e8f0e2caf1134bc77e435e18a0580ca09b51"));hudField=0x368;}
- else if(client=="--global74"){assert(abi::select("fb64838841d8e283d2746dda269ef9269838a17f"));hudField=0x340;}
+ else if(client=="--cn73"){assert(abi::select("4747e8f0e2caf1134bc77e435e18a0580ca09b51"));hudField=0x368;}
+ else if(client=="--global73"){assert(abi::select("fb64838841d8e283d2746dda269ef9269838a17f"));hudField=0x340;}
  else assert(client.empty());
  auto controller=make(),top=make(),source=make(make()),eventType=make();
  textureClass=make();textureType=make();store(textureType,textureClass);

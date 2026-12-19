@@ -373,15 +373,40 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
    list.push_back({field,d.first,field});
   }
   require(d.second.object.size()==list.size(),"logic：未知字段："+d.first);}
- auto partsOf=[&](const Json& d,const std::string& what){require(d.type==Json::Object&&d.object.size()==l.parts.size(),"logic：部件列表无效："+what);std::map<std::string,std::string> sig;
-  for(auto& kv:d.object){require(l.parts.count(kv.first)&&kv.second.type==Json::String&&!kv.second.string.empty()&&kv.second.string.size()<=65536,"logic：部件 "+kv.first+" 无效："+what);sig[kv.first]=kv.second.string;}
-  return sig;};
+ // Expand shared draw fragments once when loading a large outfit package.
+ // Bound both individual signatures and their total expansion before appending.
+ const auto& blocks=j.at("drawBlocks");
+ if(blocks.type!=Json::Null){
+  require(!animation.present()&&blocks.type==Json::Array&&!blocks.array.empty(),"logic：绘制片段表无效");
+  for(const auto& block:blocks.array)require(block.type==Json::String&&!block.string.empty()&&block.string.size()<=65536,"logic：绘制片段无效");
+ }
+ size_t remaining=32u<<20;
+ auto partsOf=[&](const Json& d,const std::string& what){
+  require(d.type==Json::Object&&d.object.size()==l.parts.size(),"logic：部件列表无效："+what);
+  std::map<std::string,std::string> sig;
+  for(const auto& [part,value]:d.object){
+   require(l.parts.count(part),"logic：未知部件："+part);
+   auto& text=sig[part];
+   if(blocks.type==Json::Null){
+    require(value.type==Json::String&&!value.string.empty()&&value.string.size()<=65536,"logic：部件 "+part+" 无效："+what);
+    text=value.string;
+   }else{
+    require(value.type==Json::Array&&!value.array.empty(),"logic：缺少绘制片段引用");
+    for(const auto& ref:value.array){
+     const auto& block=blocks.array[jnum(ref,0,blocks.array.size()-1,"logic 绘制片段索引")].string;
+     require(block.size()<=65536-text.size()&&block.size()<=remaining,"logic：实时绘制记录展开超限");
+     remaining-=block.size();text+=block;
+    }
+   }
+  }
+  return sig;
+ };
  if(animation.present()){require(j.at("variants").type==Json::Null,"logic：动画模型应使用 frames 而非 variants");
   const auto& frames=jarr(j,"frames",animation.frames.size(),animation.frames.size());
   for(size_t i=0;i<frames.size();i++){require(jint(jfield(frames[i],"value"),"logic 帧值")==animation.frames[i].value,"logic：帧值与动画不符");l.choices.push_back(partsOf(jfield(frames[i],"draws"),"frame "+std::to_string(i)));}}
  else{
   require(!variants.vars.empty()||jbool(j,"static",false),"logic：仅用于动画或款式模型");
-  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:256)){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
+  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:model::maxAllow*variants.vars.size())){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
    for(auto& var:variants.vars){const auto& n=a.at(var.first);int value=jint(n,"logic："+var.first);require(std::find(var.second.begin(),var.second.end(),value)!=var.second.end(),"logic："+var.first+" = "+std::to_string(value)+" 不是已转换的取值");x[var.first]=value;}
    l.assignments.push_back(x);l.choices.push_back(partsOf(jfield(v,"draws"),"outfit "+std::to_string(l.choices.size())));}}
  l.driven=jbool(j,"driven",false);require(!l.driven||(!animation.present()&&!variants.vars.empty()),"logic：driven 仅用于款式模型");
@@ -600,15 +625,37 @@ inline std::set<std::string> materialsNeeded(const ModelFile& m,const Assignment
 // The verified Vulkan skinning shader takes the same weight and joint layout already produced by the
 // converter. The two vertex streams follow the captured Unity Vulkan layouts, not the imported DX bindings.
 struct VulkanSkinPayload {
+ // RGBA8 followed by up to four float2 UV sets. Keep the existing zero-filled UV1 for single-UV meshes.
+ static constexpr unsigned baseAttributeStride=20,maxAttributeStride=36;
+ unsigned attributeStride=baseAttributeStride;
  unsigned pcMatrixView=0;
  uint32_t vertices=0,indexBytes=2,requiredBones=0;Bytes rest,weights,attributes,indices;std::vector<Submesh> slots{Submesh{},Submesh{}};
 };
-inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
+struct VulkanAttributes {
+ const Bytes *color=nullptr,*tangent=nullptr;
+ std::array<const Bytes*,4> uv{};
+ unsigned stride=VulkanSkinPayload::baseAttributeStride;
+ explicit VulkanAttributes(const PartGeometry* part){
+  if(!part)return;
+  uv[0]=&part->geo.uvs;
+  for(const auto& c:part->channels){
+   if(c.first==".colors")color=&c.second;
+   else if(c.first==".tangents")tangent=&c.second;
+   else if(c.first==".uv2")uv[1]=&c.second;
+   else if(c.first==".uv3")uv[2]=&c.second;
+   else if(c.first==".uv4")uv[3]=&c.second;
+  }
+  for(unsigned i=0;i<uv.size();++i)if(uv[i]){
+   require(uv[i]->size()==size_t(part->geo.n)*8,"Vulkan：UV 通道长度无效");
+   stride=std::max(stride,4+8*(i+1));
+  }
+ }
+};
+inline void packVulkanVertices(const PartGeometry& part,const VulkanAttributes& attrs,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
  const auto& g=part.geo;const auto n=g.n;
- const Bytes *color=nullptr,*tangent=nullptr,*uv2=nullptr;
- for(const auto& c:part.channels){if(c.first==".colors")color=&c.second;if(c.first==".tangents")tangent=&c.second;if(c.first==".uv2")uv2=&c.second;}
- require(color&&tangent&&color->size()==size_t(n)*4&&tangent->size()==size_t(n)*16&&(!uv2||uv2->size()==size_t(n)*8)&&
-  g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&g.uvs.size()==size_t(n)*8&&part.weights.size()==size_t(n)*32,
+ const auto *color=attrs.color,*tangent=attrs.tangent;
+ require(color&&tangent&&color->size()==size_t(n)*4&&tangent->size()==size_t(n)*16&&
+  g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&part.weights.size()==size_t(n)*32,
   "Vulkan：缺少原着色器需要的顶点通道");
 
  if(part.pcMatrixView){
@@ -619,7 +666,8 @@ inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,s
  else{Skin skin{part.weights,part.used};remap(skin,mapping);out.weights=std::move(skin.data);}
  for(size_t i=0;i<n;i++){
   auto* p=out.rest.data()+40*(offset+i);std::memcpy(p,g.pos()+12*i,12);std::memcpy(p+12,g.norm()+12*i,12);std::memcpy(p+24,tangent->data()+16*i,16);
-  auto* a=out.attributes.data()+20*(offset+i);std::memcpy(a,color->data()+4*i,4);std::memcpy(a+4,g.uv()+8*i,8);if(uv2)std::memcpy(a+12,uv2->data()+8*i,8);
+  auto* a=out.attributes.data()+out.attributeStride*(offset+i);std::memcpy(a,color->data()+4*i,4);
+  for(unsigned j=0;j<attrs.uv.size();++j)if(attrs.uv[j])std::memcpy(a+4+8*j,attrs.uv[j]->data()+8*i,8);
   auto* w=out.weights.data()+32*(offset+i);
   for(size_t k=0;k<4;k++){
    const auto joint=u32(w+16+4*k);
@@ -640,9 +688,11 @@ inline VulkanSkinPayload packVulkanSkin(const PartFile& part,const Assignment& d
  require(n&&n<=model::maxVertices&&slots&&slots<=model::maxSlot,"Vulkan：网格或槽位数超限");
  require(!extra||(keepDrawRanges&&mapping.empty()),"Vulkan：独立透明几何需要实时索引与骨骼");
  VulkanSkinPayload out;out.vertices=n;out.slots.resize(slots);out.indexBytes=n>65535?4:2;
- out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*20);out.weights.reserve(size_t(n)*32);
- packVulkanVertices(part,out,0,mapping);
- if(extra&&extra->geo.n){packVulkanVertices(*extra,out,g.n,{});}
+ const VulkanAttributes base(&part),layer(extra);
+ out.attributeStride=std::max(base.stride,layer.stride);
+ out.rest.resize(size_t(n)*40);out.attributes.resize(size_t(n)*out.attributeStride);out.weights.reserve(size_t(n)*32);
+ packVulkanVertices(part,base,out,0,mapping);
+ if(extra&&extra->geo.n){packVulkanVertices(*extra,layer,out,g.n,{});}
  auto copyIndices=[&](const Geometry& mesh,uint32_t start,uint32_t count,uint32_t offset){
   require(start<=mesh.ni&&count<=mesh.ni-start,"Vulkan：绘制范围无效");
   for(uint32_t j=0;j<count;j++){
