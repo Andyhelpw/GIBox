@@ -459,6 +459,23 @@ public final class Importer {
         return built;
     }
 
+    /** Check only source folders without a payload. Also rechecked after the confirmation dialog. */
+    static boolean pendingConversion(Mod mod, File modelsRoot) {
+        File source = mod.source;
+        if (mod.converted || source == null || !source.isDirectory() || Files.isSymbolicLink(source.toPath())
+                || source.getName().startsWith(".") || source.getName().toLowerCase(Locale.ROOT).startsWith("disabled")
+                || ModelManifest.exists(new File(modelsRoot, mod.name))) return false;
+        String name = ModLibrary.modelName(ModLibrary.overrides(source).getOrDefault("name", source.getName()));
+        if (!mod.name.equals(name)) return false;
+        try {
+            if (ModConfig.activeInis(source).stream().anyMatch(ModConfig::executable) && !ModConfig.libraryOnly(source)) return true;
+            return ModLibrary.otherImageIni(source) != null || GliderMod.ini(source) != null;
+        } catch (IllegalArgumentException ignored) {
+            // A file manager may still be copying this folder. Retry on the next library refresh.
+            return false;
+        }
+    }
+
     /** Mods folder entries, plus converted models without a source (older imports and manual conversions), by name. */
     public static List<Mod> list(File modsRoot, File modelsRoot) {
         Map<String, Mod> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);

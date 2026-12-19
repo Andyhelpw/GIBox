@@ -16,6 +16,37 @@ public final class DirectImportTest {
         Files.write(f.toPath(),value.getBytes(StandardCharsets.UTF_8));
         return f;
     }
+    private static void pendingFolders(File root) throws Exception {
+        File library=new File(root,"library"),models=new File(root,"models");
+        String ini="[TextureOverrideExample]\nhash = 01234567\n";
+        write(new File(library,"Nested/inner"),"main.ini",ini);
+        write(new File(library,"Loading"),"load.ini","[ResourceLS.0]\nfilename = a.png\n");
+        write(new File(library,"Off"),"DISABLED foo.ini",ini);
+        write(new File(library,"DISABLED folder"),"main.ini",ini);
+        write(new File(library,".staging"),"main.ini",ini);
+        write(new File(library,"Notes"),"notes.ini","[Constants]\nglobal $unused = 0\n");
+        write(new File(library,"Library"),"lib.ini","namespace = Example\n[CustomShaderFoo]\ndraw = 3, 0\n");
+        write(new File(library,"Already"),"main.ini",ini);
+        write(new File(models,"Already"),"model.json","{}");
+        File source=GimiPatternsTest.mod(library,"Geometry",GimiPatternsTest.ini("global $creditinfo = 0\n","","",""));
+        Map<File,Importer.Mod> pending=new HashMap<>();
+        for(Importer.Mod mod:Importer.list(library,models))
+            if(Importer.pendingConversion(mod,models))pending.put(mod.source,mod);
+        File nested=new File(library,"Nested"),loading=new File(library,"Loading");
+        require(pending.keySet().equals(new HashSet<>(Arrays.asList(nested,loading,source))),
+                "wrong folder conversion candidates "+pending.keySet());
+        Importer.Mod stale=pending.get(nested);
+        write(new File(models,stale.name),"model.json","{}");
+        require(!Importer.pendingConversion(stale,models),"confirmation could overwrite a newer package");
+        Files.delete(new File(loading,"load.ini").toPath());
+        require(!Importer.pendingConversion(pending.get(loading),models),"removed INI was still selected");
+        Importer.Mod geometry=pending.get(source);
+        String original=ModLibrary.signature(source);
+        Importer.reconvert(geometry,models,new File(root,"skeletons"),
+                bytes->new byte[]{1,0,0,0,1,0,0,0,1,2,3,-1},new StringBuilder(),false);
+        require(!Importer.pendingConversion(geometry,models)&&original.equals(ModLibrary.signature(source)),
+                "folder conversion changed the source or left it pending");
+    }
     private static void allIb(File assets) throws Exception {
         ModTargets.Index index=ModTargets.index(assets);
         Map<String,Object> db=Json.obj(Json.read(new File(assets,"pc-hashes.json"),8L<<20),"PC");
@@ -124,6 +155,7 @@ public final class DirectImportTest {
         allIb(assets);
         File root=Files.createTempDirectory("gibox-direct-import").toFile();
         try {
+            pendingFolders(new File(root,"Pending folders"));
             mixedCategories(root);
             sceneCategories(new File(root,"Scene categories"),assets);
             File mod=new File(root,"Arbitrary label");

@@ -141,6 +141,9 @@ class AppState private constructor(private val context: Context) {
         private set
     private var selectedMods by mutableStateOf<Set<String>>(emptySet())
     private var refreshJob: Job? = null
+    private var folderScan: Job? = null
+    private var unconverted by mutableStateOf<List<Importer.Mod>>(emptyList())
+    val unconvertedCount: Int get() = unconverted.size
     private var currentControl = JSONObject()
     private class PendingVariant(val value: Int)
     private val pendingVariants = mutableStateMapOf<Triple<String, String, String>, PendingVariant>()
@@ -472,6 +475,17 @@ class AppState private constructor(private val context: Context) {
 
     private fun applyRefresh(snapshot: LibrarySnapshot, updateControl: Boolean = true) {
         mods = snapshot.mods
+        folderScan?.cancel()
+        val root = modelsRoot
+        if (!storage || mods.none { it.source != null && !it.converted }) {
+            unconverted = emptyList()
+        } else {
+            folderScan = scope.launch {
+                unconverted = withContext(Dispatchers.IO) {
+                    snapshot.mods.filter { Importer.pendingConversion(it, root) }
+                }
+            }
+        }
         labels = snapshot.labels
         status = snapshot.status
         if (updateControl) applyControl(snapshot.control)
@@ -644,6 +658,8 @@ class AppState private constructor(private val context: Context) {
     }
     private fun useGame(pkg: String) {
         libraryReady = false
+        folderScan?.cancel()
+        unconverted = emptyList()
         mods = emptyList()
         selectedMods = emptySet()
         currentControl = JSONObject()
@@ -979,40 +995,76 @@ class AppState private constructor(private val context: Context) {
             }
         }
     }
-    /** Debug: every converted mod converted again from its Mods folder, for the character it has (as 重新转换 on its
-     *  page), one after another; which mods are on is not changed. A failure is listed and the rest go on. */
+    fun confirmFolderConversion() {
+        val list = unconverted
+        if (busy != null || list.isEmpty()) return
+        val pkg = game
+        prompt = Prompt(
+            title = "一键转换",
+            text = "转换 Mods 文件夹中的 ${list.size} 个未转换模组？已转换的模组和启用状态将保持不变。\n\n" +
+                list.joinToString("\n") { label(it.name) },
+            confirm = "开始转换", dismiss = "取消",
+            onConfirm = { if (pkg == game) convertBatch(list, onlyNew = true) },
+        )
+    }
+
     fun reconvertAll() {
         val list = mods.filter { it.source != null && it.converted }
         if (list.isEmpty()) { prompt = Prompt("一键重新转换", "没有可重新转换的 MOD。"); return }
         prompt = Prompt(
             title = "一键重新转换", text = "重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
-            onConfirm = {
-                val use3dm = !experiment("skip3dmConversion")
-                AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
-                work("重新转换", "正在准备转换", { _ ->
-                    val failed = ArrayList<String>()
-                    var skipped = 0
-                    list.forEachIndexed { index, mod ->
-                        ConversionProgress.current.get()?.item(index)
-                        val name = label(mod.name)
-                        val log = StringBuilder()
-                        try {
-                            val (_, notes) = convertShared { review ->
-                                Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm, review)
-                            } ?: run { skipped++; return@forEachIndexed }
-                            AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
-                            for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
-                        } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
-                    }
-                    failed to skipped
-                }, conversions = list.size) { (failed, skipped) ->
-                    refresh()
-                    val summary = "成功 ${list.size - failed.size - skipped} 个" + if (skipped > 0) "，已跳过 $skipped 个" else ""
-                    AppLog.info(game, LOGGER, "reconvert-done $summary，失败 ${failed.size}")
-                    prompt = Prompt("重新转换完成", summary + if (failed.isEmpty()) "。" else "，失败 ${failed.size} 个：\n" + failed.joinToString("\n"))
-                }
-            },
+            onConfirm = { convertBatch(list, onlyNew = false) },
         )
+    }
+
+    private fun convertBatch(list: List<Importer.Mod>, onlyNew: Boolean) {
+        if (!hasStorage()) { needStorage(); return }
+        val title = if (onlyNew) "一键转换" else "重新转换"
+        val use3dm = !experiment("skip3dmConversion")
+        val root = modelsRoot
+        val bones = boneRoot
+        AppLog.info(game, LOGGER, "convert-batch $title ${list.size} 个 MOD")
+        work(title, "正在准备转换", { _ ->
+            val failed = ArrayList<String>()
+            val warnings = ArrayList<String>()
+            var skipped = 0
+            list.forEachIndexed { index, mod ->
+                ConversionProgress.current.get()?.item(index)
+                val name = label(mod.name)
+                val log = StringBuilder()
+                try {
+                    if (onlyNew && !Importer.pendingConversion(mod, root)) {
+                        skipped++
+                        return@forEachIndexed
+                    }
+                    val (result, notes) = convertShared { review ->
+                        Importer.reconvert(mod, root, bones, decoder, log, use3dm, review)
+                    } ?: run { skipped++; return@forEachIndexed }
+                    val errors = notes.filter { it.contains("失败") }
+                    if (errors.isNotEmpty()) failed.add("$name（${errors.joinToString("；")}）")
+                    if (result.summary.contains("缺少公共库")) warnings.add("$name：${result.summary}")
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    AppLog.warning(game, LOGGER, "convert-batch-error ${mod.name}：$e")
+                    failed.add("$name：${e.message ?: e}")
+                } finally {
+                    if (log.isNotEmpty()) AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
+                }
+            }
+            val summary = buildString {
+                append("成功 ${list.size - failed.size - skipped} 个")
+                if (skipped > 0) append("，已跳过 $skipped 个")
+                if (failed.isNotEmpty()) append("，失败 ${failed.size} 个\n" + failed.joinToString("\n"))
+                if (warnings.isNotEmpty()) append("\n\n" + warnings.joinToString("\n"))
+            }
+            AppLog.info(game, LOGGER, "convert-batch-done $summary")
+            summary
+        }, conversions = list.size) { summary ->
+            folderScan?.cancel()
+            unconverted = emptyList()
+            refreshInBackground()
+            prompt = Prompt("${title}完成", summary)
+        }
     }
     fun outfits(id: Int): List<Outfits.Outfit> = Outfits.current().of(id)
     fun suggestedOutfit(pick: Screen.Pick, id: Int): String {

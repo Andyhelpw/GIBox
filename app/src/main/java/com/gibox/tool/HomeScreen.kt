@@ -123,6 +123,14 @@ internal fun ModManagementScreen(
                         ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
                     }
                 }
+                val count = state.unconvertedCount
+                if (state.libraryReady && count > 0) item(key = "folder-conversion") {
+                    Group {
+                        ActionRow("检测到 ${count} 个模组未转换", showNext = true, enabled = state.busy == null, trailing = {
+                            Text(text = "点击一键转换", kind = CouiTextKind.ItemValue, color = CouiTheme.colorScheme.accentOnSurface)
+                        }, click = state::confirmFolderConversion)
+                    }
+                }
                 item {
                     if (Build.VERSION.SDK_INT >= 34) {
                         SegmentedControl(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -136,9 +144,9 @@ internal fun ModManagementScreen(
             if (state.libraryReady && results.isEmpty() && (!searching || query.isNotBlank())) item {
                 Footer(text = when {
                     searching && query.isNotBlank() -> "没有找到“${query.trim()}”"
-                    category == 2 -> "还没有加载图片、头像、名片或其他 MOD。"
-                    category == 1 -> "还没有 NPC、怪物、武器或风之翼 MOD。"
-                    else -> "还没有角色 MOD。点右下角的加号，选择 MOD 的 .zip 压缩包。"
+                    category == 2 -> "还没有其他 MOD。"
+                    category == 1 -> "还没有场景 MOD"
+                    else -> "还没有角色 MOD"
                 })
             }
             if (!searching && category != 0) {
