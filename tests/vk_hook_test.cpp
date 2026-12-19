@@ -6138,11 +6138,38 @@ static void islandWindowTrial(){
   assert(failure.find("complete=0")!=failure.npos);
  }
 }
+static void earlyPageTrial(uint32_t* code){
+ InstallTrace t;t.debug=true;std::string note;
+ PageReservation unsupported;
+ unsupported.reserve(code+128,code+64,true);
+ assert(!unsupported.page&&std::string(unsupported.outcome)=="unsupported");
+ assert(!unsupported.take(code+128,code+64,note,t));
+ assert(t.describe().find("reservation=unsupported")!=std::string::npos);
+ PageReservation changed;
+ changed.reserve(code,code+64,true);
+ assert(changed.page&&patches==0);
+ const uint32_t saved=code[64];
+ ++code[64]; // still valid shape, different target
+ assert(!changed.take(code,code+64,note,t)&&!changed.page);
+ assert(std::string(t.reservation)=="changed"&&patches==0);
+ code[64]=saved;
+ PageReservation early;
+ early.reserve(code,code+64,true);
+ auto* reserved=early.page;
+ assert(reserved&&patches==0&&reserved[0]==0);
+ assert(early.take(code,code+64,note,t)==reserved&&!early.page);
+ assert(t.describe().find("reservation=reused")!=std::string::npos);
+ assert(t.pageSize==sysconf(_SC_PAGESIZE)&&t.scan.attempts>0&&t.probe.attempts==0);
+ assert(!early.take(code,code+64,note,t));
+ assert(munmap(reserved,size_t(t.pageSize))==0);
+ std::cout<<"Vulkan early reservation: PASS (no writes, unsupported layout, changed target, single ownership)\n";
+}
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
  // bti c; b +0x1000 (the loader's internal function, reached only by this direct branch); a plain "b" stub next to it.
  code[0]=0xD503245Fu;code[1]=0x14000000u|(0x1000/4);uintptr_t stub=reinterpret_cast<uintptr_t>(code),internal=stub+4+0x1000;
  code[64]=0x14000000u|8;uintptr_t plain=reinterpret_cast<uintptr_t>(code+64);
+ earlyPageTrial(code);
  islandWindowTrial();InstallTrace trace;trace.debug=true;std::string why;uint32_t* island=islandNear(stub,plain,why,trace);assert(island);int hook=0,hook2=0;Redirect a,b;
  assert(trace.pageSize==long(page)&&trace.windowPages>0&&trace.scan.attempts+trace.probe.attempts>0);
  assert(prepare(stub,&hook,island,a,why)&&prepare(plain,&hook2,island+8,b,why)&&patches==0&&code[1]==(0x14000000u|(0x1000/4)));   // nothing in the stubs yet

@@ -79,7 +79,8 @@ public final class NativeBridge {
         return new String(drawsUtf8(request.getBytes(java.nio.charset.StandardCharsets.UTF_8)), java.nio.charset.StandardCharsets.UTF_8);
     }
     private static native byte[] drawsUtf8(byte[] request);
-    public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
+    static native void reserveVulkanPage(String packageName);
+    public static native void start(String packageName,String privateDir,byte[] synthesisIcon,boolean duringCreation);
     static boolean inputReady() { return loaded; }
     static native void inputKey(int code, boolean down);
     static native void inputWindow(int width, int height, int dpi, int left, int top, int right, int bottom);

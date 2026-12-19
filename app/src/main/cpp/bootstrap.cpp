@@ -124,8 +124,18 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLib
   return env->NewStringUTF(result.c_str());
  }catch(const std::exception& error){if(!env->ExceptionCheck()){exception(env,error);}return nullptr;}
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData){try{
- auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;
+static bool gamePackage(const std::string& pkg){
+ return pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact";
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_reserveVulkanPage(JNIEnv* env,jclass,jstring jp){
+ try{
+  auto pkg=jstringValue(env,jp);
+  if(!env->ExceptionCheck()&&gamePackage(pkg)&&!started.load())
+   ms::vkhook::reservePage(ms::logThresholdOf(sharedDir(pkg))==int(ms::Level::Debug));
+ }catch(const std::exception&){} // Optional reservation, normal installation can still allocate.
+}
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData,jboolean duringCreation){try{
+ auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(gamePackage(pkg),"不支持的包名");if(started.exchange(true))return;
  bool vulkanInstalled=false;
  {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
   std::string loadingFit;std::vector<std::string> compatibility;
@@ -134,6 +144,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    std::string diagnostic;
    try{installed=ms::vkhook::install(detail,debugInstall?&diagnostic:nullptr);}catch(const std::exception& e){detail=e.what();}
    if(!diagnostic.empty())try{
+    diagnostic+=duringCreation?" during_creation=1":" during_creation=0";
 #if defined(__ANDROID__)
     auto property=[](const char* name){
      char value[PROP_VALUE_MAX]={};

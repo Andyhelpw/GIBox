@@ -7,6 +7,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -23,6 +24,15 @@ final class Loader {
 
     /** Where install() reports to: XposedBridge (Entry) or the modern API's log (ModernEntry). */
     interface Log { void log(String message, Throwable error); }
+
+    // Only the loader thread waits. Application creation must never wait for disk I/O or Vulkan.
+    static final class Creation {
+        private final CountDownLatch done = new CountDownLatch(1);
+        private boolean ready;
+        void finish(boolean success) { ready = success; done.countDown(); }
+        boolean await() throws InterruptedException { done.await(); return ready; }
+        boolean pending() { return done.getCount() != 0; }
+    }
 
     private static void extract(ZipFile zip, String entry, File out) throws Exception {
         ZipEntry e = zip.getEntry(entry); if (e == null) throw new IllegalStateException("APK entry missing: " + entry);
@@ -49,6 +59,10 @@ final class Loader {
 
     /** In a game process, once: the mark for the app, then libgibox.so out of the module APK, loaded and started. */
     static void install(final Context context, final String apk, final Log log) {
+        install(context, apk, log, null);
+    }
+
+    static void install(final Context context, final String apk, final Log log, final Creation creation) {
         if (!loading.compareAndSet(false, true)) return;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -65,17 +79,23 @@ final class Loader {
                     if (!runtime.isDirectory() && !runtime.mkdirs()) throw new IllegalStateException("Cannot create runtime directory");
                     File library = new File(runtime, "libgibox.so");
                     byte[] icon = null;
+                    boolean duringCreation;
                     try (ZipFile zip = new ZipFile(apk)) {
                         extract(zip, "lib/arm64-v8a/libgibox.so", library);
+                        library.setReadable(true, true); library.setExecutable(true, true);
+                        NativeBridge.loadModule(library.getAbsolutePath());
+                        NativeBridge.reserveVulkanPage(context.getPackageName());
+                        duringCreation = creation != null && creation.pending();
                         try { icon = synthesisIcon(zip); }
                         catch (Exception e) { log.log("GIBox synthesis-icon 合成台图标加载失败", e); }
                     }
-                    library.setReadable(true, true); library.setExecutable(true, true);
-                    log.log("GIBox library-extracted libgibox.so，" + library.length() + " 字节，开始加载", null);
-                    NativeBridge.loadModule(library.getAbsolutePath());
+                    if (creation != null && !creation.await()) {
+                        loading.set(false);
+                        return;
+                    }
                     log.log("GIBox library-loaded libgibox.so 已加载，启动运行时", null);
                     // Mods are imported and converted in the app; the game only loads finished models (no scanning here).
-                    NativeBridge.start(context.getPackageName(), privateDir.getAbsolutePath(), icon);
+                    NativeBridge.start(context.getPackageName(), privateDir.getAbsolutePath(), icon, duringCreation);
                     log.log("GIBox runtime-loaded 游戏 " + context.getPackageName(), null);
                 } catch (Throwable e) {
                     loading.set(false);

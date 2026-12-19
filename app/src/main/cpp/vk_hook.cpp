@@ -32,6 +32,7 @@
 #include <initializer_list>
 #include <dlfcn.h>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sstream>
@@ -15401,13 +15402,13 @@ struct WindowStats {
   else if(line.empty()||starts("[anon:")||starts("[anon_shmem:")||starts("[heap]")||starts("[stack"))anon+=pages;
   else other+=pages;
  }
+ size_t mappedPages()const{return system+vendor+anon+gpu+other;}
+ bool complete(size_t pages)const{return std::string_view(mapsState)=="ok"&&mappedPages()+freePages==pages;}
  void describe(std::ostream& out,size_t pages)const{
   out<<" maps="<<mapsState;
   if(mapsError)out<<" open_errno="<<mapsError;
   out<<" parsed="<<parsed<<" malformed="<<malformed<<" gaps="<<gaps<<" largest_pages="<<largestPages;
-  const size_t mapped=system+vendor+anon+gpu+other;
-  const bool complete=std::string_view(mapsState)=="ok"&&mapped+freePages==pages;
-  out<<" complete="<<complete<<" free_pages="<<freePages<<" mapped_pages="<<mapped
+  out<<" complete="<<complete(pages)<<" free_pages="<<freePages<<" mapped_pages="<<mappedPages()
      <<" system_pages="<<system<<" vendor_pages="<<vendor<<" anon_pages="<<anon
      <<" gpu_device_pages="<<gpu<<" other_pages="<<other<<" no_access_pages="<<noAccess;
  }
@@ -15423,6 +15424,10 @@ struct InstallTrace {
  const char* scanState="not-read";
  int scanError=0,protectError=0,patchResult=0;
  PageAttempts scan,probe;
+ const char* reservation=nullptr;
+ size_t earlyFree=0;
+ bool earlyComplete=false;
+ int64_t leadUs=0;
  std::string describe(bool installed=false)const{
   std::ostringstream out;
   out<<"stage="<<(installed?"ready":stage)<<" gipa="<<gipa<<" gdpa="<<gdpa;
@@ -15435,6 +15440,10 @@ struct InstallTrace {
   }
   if(protectError)out<<" mprotect_errno="<<protectError;
   if(patchResult)out<<" patch_rc="<<patchResult;
+  if(reservation){
+   out<<" reservation="<<reservation<<" lead_us="<<leadUs;
+   if(earlyComplete)out<<" early_free_pages="<<earlyFree;
+  }
   out<<" result="<<(installed?"success":"failure");
   return out.str();
  }
@@ -15480,7 +15489,7 @@ void measureWindow(uintptr_t first,uintptr_t last,size_t page,WindowStats& stats
   visitIslandGaps(maps,first,last,page,stats,[](uintptr_t){return false;},true);
  }catch(const std::exception&){stats.mapsState="read-failed";}
 }
-uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& trace){
+uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& trace,bool reserveOnly=false){
  trace.stage="page-size";
  const long size=sysconf(_SC_PAGESIZE);
  trace.pageSize=size;
@@ -15516,7 +15525,8 @@ uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& t
   trace.scanState=scan.mapsState;
   if(found)return result;
  }
- // Retain bounded probes when maps is unavailable or the snapshot raced.
+ // Only the normal installation runs the fallback probes.
+ if(reserveOnly)return nullptr;
  pass=&trace.probe;
  const uintptr_t center=gi&~uintptr_t(page-1);
  for(uintptr_t delta=page;delta<(1u<<27);delta+=2u<<20){
@@ -15528,6 +15538,62 @@ uint32_t* islandNear(uintptr_t gi,uintptr_t gd,std::string& note,InstallTrace& t
  note+="，尝试 "+std::to_string(attempts)+"，返回范围外 "+std::to_string(outside)+"，最后 mmap errno "+std::to_string(error);
  return nullptr;
 }
+bool loaderShape(const void* at){
+ uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);
+ return isB(w0)||(isLanding(w0)&&isB(w1));
+}
+// Loader runs both JNI calls on the same worker. Keep the library alive and
+// reserve only a writable page. No dispatch state or code is changed here.
+struct PageReservation {
+ using Clock=std::chrono::steady_clock;
+ void* library=nullptr;
+ void* instance=nullptr;
+ void* device=nullptr;
+ std::array<uint32_t,4> signature{};
+ uint32_t* page=nullptr;
+ InstallTrace snapshot;
+ std::string note;
+ const char* outcome="load-failed";
+ Clock::time_point finished=Clock::now();
+ PageReservation()=default;
+ PageReservation(const PageReservation&)=delete;
+ PageReservation& operator=(const PageReservation&)=delete;
+ ~PageReservation(){
+  discard();
+  if(library)dlclose(library);
+ }
+ void discard(){
+  if(page){munmap(page,size_t(snapshot.pageSize));page=nullptr;}
+ }
+ void reserve(void* gi,void* gd,bool debug){
+  instance=gi;device=gd;
+  if(!gi||!gd){outcome="lookup-failed";return;}
+  if(!loaderShape(gi)||!loaderShape(gd)){outcome="unsupported";return;}
+  std::memcpy(signature.data(),gi,8);std::memcpy(signature.data()+2,gd,8);
+  snapshot.debug=debug;
+  page=islandNear(reinterpret_cast<uintptr_t>(gi),reinterpret_cast<uintptr_t>(gd),note,snapshot,true);
+  outcome=page?"reserved":"miss";
+  finished=Clock::now();
+ }
+ uint32_t* take(void* gi,void* gd,std::string& info,InstallTrace& trace){
+  const bool same=page&&gi==instance&&gd==device&&
+   !std::memcmp(signature.data(),gi,8)&&!std::memcmp(signature.data()+2,gd,8);
+  if(same){
+   info=note;
+   const bool debug=trace.debug;
+   trace=snapshot;trace.debug=debug;
+   trace.gipa=trace.gdpa="checked";
+  }else if(page){
+   discard();outcome="changed";
+  }
+  trace.reservation=same?"reused":outcome;
+  trace.leadUs=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-finished).count();
+  trace.earlyComplete=snapshot.window.complete(snapshot.windowPages);
+  trace.earlyFree=snapshot.window.freePages;
+  return std::exchange(page,nullptr);
+ }
+};
+thread_local std::unique_ptr<PageReservation> pendingPage;
 // The stub at `at`: [landing pad] b target. Fills island[0..4]: ldr x17, #8; br x17; .quad hook (where the stub's "b"
 // will go), then "b target" (the original, returned). The page must be writable; nothing in the stub is written here:
 // `site` and `jump` are the stub's branch and its new encoding, written by patch() once every entry is ready.
@@ -18370,8 +18436,21 @@ void preparePaimonTextures(const std::string& modelDir,bool skin){
  (void)modelDir;(void)skin;
 #endif
 }
+void reservePage(bool debug) noexcept{
+ if(pendingPage)return;
+ try{
+  auto early=std::make_unique<PageReservation>();
+  early->library=dlopen("libvulkan.so",RTLD_NOW);
+  if(early->library){
+   void* gi=dlsym(early->library,"vkGetInstanceProcAddr");
+   void* gd=dlsym(early->library,"vkGetDeviceProcAddr");
+   early->reserve(gi,gd,debug);
+  }
+  pendingPage=std::move(early);
+ }catch(const std::exception&){} // The original installation remains available.
+}
 // Hooks the loader's two lookup functions; the result and the reason when it cannot are kept in the tracker's stats.
-static bool installLoader(std::string& detail,InstallTrace& trace){
+static bool installLoader(std::string& detail,InstallTrace& trace,PageReservation* early){
  void* lib=dlopen("libvulkan.so",RTLD_NOW);if(!lib){detail="无法加载 libvulkan.so";vkcap::tracker().installed(false,detail);return false;}
  trace.stage="lookup";
  void* gipa=dlsym(lib,"vkGetInstanceProcAddr");void* gdpa=dlsym(lib,"vkGetDeviceProcAddr");
@@ -18457,14 +18536,16 @@ static bool installLoader(std::string& detail,InstallTrace& trace){
 #undef ATTACHMENT_HOOKS
 #endif
  // Both stubs are checked before either is written: one of another shape leaves libvulkan.so untouched.
- auto shape=[](void* at){uint32_t w0,w1;std::memcpy(&w0,at,4);std::memcpy(&w1,static_cast<const char*>(at)+4,4);return isB(w0)||(isLanding(w0)&&isB(w1));};
  trace.stage="shape";
- const bool giShape=shape(gipa),gdShape=shape(gdpa);
+ const bool giShape=loaderShape(gipa),gdShape=loaderShape(gdpa);
  trace.gipa=giShape?"checked":"unsupported";trace.gdpa=gdShape?"checked":"unsupported";
  if(!giShape||!gdShape){detail="libvulkan.so 的入口不是 [bti] + b 形式（vkGetInstanceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gipa))+"，vkGetDeviceProcAddr "+instructionWords(reinterpret_cast<uintptr_t>(gdpa))+"），未写入";vkcap::tracker().installed(false,detail);return false;}
  std::string pageInfo;
- uint32_t* island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo,trace);
+ uint32_t* island=early?early->take(gipa,gdpa,pageInfo,trace):nullptr;
+ if(!island)island=islandNear(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<uintptr_t>(gdpa),pageInfo,trace);
  if(!island){detail="在 libvulkan.so 的跳转范围内没有可用的 GIBox 页，"+pageInfo+"，未写入";vkcap::tracker().installed(false,detail);return false;}
+ auto releasePage=[size=size_t(trace.pageSize)](uint32_t* p){munmap(p,size);};
+ std::unique_ptr<uint32_t,decltype(releasePage)> unused(island,releasePage);
  Redirect gi,gd;std::string why;
  trace.stage="prepare";
  const bool giReady=prepare(reinterpret_cast<uintptr_t>(gipa),reinterpret_cast<void*>(&onGetInstanceProcAddr),island,gi,why);
@@ -18472,20 +18553,23 @@ static bool installLoader(std::string& detail,InstallTrace& trace){
  const bool gdReady=giReady&&prepare(reinterpret_cast<uintptr_t>(gdpa),reinterpret_cast<void*>(&onGetDeviceProcAddr),island+8,gd,why);
  if(giReady)trace.gdpa=gdReady?"prepared":"failed";
  if(!gdReady){
-  munmap(island,size_t(sysconf(_SC_PAGESIZE)));
   detail=why+"，未写入";vkcap::tracker().installed(false,detail);return false;}
  instanceProcOriginal=reinterpret_cast<GetProc>(gi.original);deviceProcOriginal=reinterpret_cast<GetProc>(gd.original);
  vkcap::tracker().installed(true,"");   // before the stubs change: a lookup through them already wraps
+ // Once patching starts a partial installation may still need the page.
+ unused.release();
  if(!patch(island,{&gi,&gd},why,trace)){detail=why;vkcap::tracker().installed(false,detail);return false;}
  detail=pageInfo+"，vkGetInstanceProcAddr："+gi.what+"；vkGetDeviceProcAddr："+gd.what+"；包装函数调用加载器自己的导出";return true;}
 bool install(std::string& detail,std::string* installDebug){
  InstallTrace trace;trace.debug=installDebug!=nullptr;
+ auto early=std::move(pendingPage);
+ trace.reservation=early?early->outcome:"not-attempted";
  if(installDebug)installDebug->clear();
  auto report=[&](bool success){
   if(installDebug)try{*installDebug=trace.describe(success);}catch(const std::exception&){}
  };
  bool installed;
- try{installed=installLoader(detail,trace);}catch(const std::exception&){report(false);throw;}
+ try{installed=installLoader(detail,trace,early.get());}catch(const std::exception&){report(false);throw;}
  report(installed);
  return installed;
 }

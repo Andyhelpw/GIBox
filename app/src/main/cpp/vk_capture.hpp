@@ -3147,6 +3147,7 @@ inline Tracker& tracker(){static Tracker t;return t;}
 }
 // vk_hook.cpp (Android only): hooks the Vulkan loader's lookups; detail says what was hooked or why not.
 namespace ms::vkhook {
+void reservePage(bool debug) noexcept;
 bool install(std::string& detail,std::string* installDebug=nullptr);
 void preparePaimonTextures(const std::string& modelDir,bool skin=false);
 void configureVulkanProbes(std::vector<uint32_t> probes);
