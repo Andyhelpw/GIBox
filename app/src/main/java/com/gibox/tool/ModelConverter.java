@@ -2433,10 +2433,15 @@ public final class ModelConverter {
                 int[] range=combo.subs.get(i);
                 String key=range[0]+","+range[1]+","+row[0]+","+row[1]+","+row[2];
                 LinkedHashSet<String> choices=identities.computeIfAbsent(key,k->new LinkedHashSet<>());
-                if(choices.size()>=32)continue;
+                if(group.runtimeDraws==null&&choices.size()>=32)continue;
                 String identity=logicSignature(Collections.singletonList(draw),true,layout.byName,layout.table,layout.mainNs,
                     fields.keySet(),new StringBuilder());
-                if(identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1)choices.add(identity);
+                boolean valid=identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1;
+                if(group.runtimeDraws!=null){
+                    check(valid,"运行时绘制缺少可识别的资源绑定："+draw.part);
+                    check(choices.size()<32||choices.contains(identity),"运行时绘制的资源别名超过当前模型格式上限："+draw.part);
+                }
+                if(valid)choices.add(identity);
             }
             if(group.runtimeDraws!=null){
                 for(Object item:group.runtimeDraws){Map<String,Object> row=Json.obj(item,"runtimeDraw");
@@ -2767,25 +2772,53 @@ public final class ModelConverter {
         return values.size()>1;
     }
 
-    /** At a branch join retain only bindings that agree on every incoming path. */
+    private static final int MAX_RUNTIME_ROWS=1024; // model::maxPartDraws
+    private static final int MAX_PROJECTION_LINES=65536;
+    // These are sets of distinct resource bindings, never assignments of INI variables.
+    // A branch can replace several slots together. Keep those correlations at a join.
     private static final class GeometryBranch {
-        final Map<String,String> entry;
-        Map<String,String> exit;
+        final Set<Map<String,String>> entry;
+        final Set<Map<String,String>> exit=new LinkedHashSet<>();
         boolean otherwise;
-        GeometryBranch(Map<String,String> entry){this.entry=new LinkedHashMap<>(entry);}
-        void merge(Map<String,String> bindings){
-            if(exit==null){exit=new LinkedHashMap<>(bindings);return;}
-            for(Map.Entry<String,String> binding:exit.entrySet())
-                if(!binding.getValue().equals(bindings.get(binding.getKey())))binding.setValue("");
-            for(String slot:bindings.keySet())exit.putIfAbsent(slot,"");
+        GeometryBranch(Set<Map<String,String>> entry){this.entry=entry;}
+    }
+    // Follow local run calls in the packing view only. The original INI, scopes, and
+    // pre/post execution stay with the runtime engine. Bound expansion even for an
+    // acyclic graph of repeated calls to empty lists.
+    private static boolean geometryLines(Ini ini,Section section,List<String> out,Set<Section> stack,int[] remaining){
+        if(stack.size()>=16||!stack.add(section))return false;
+        int depth=0;
+        for(String line:section.lines){
+            if(--remaining[0]<0)return false;
+            String low=lower(line);
+            if(low.startsWith("if "))depth++;
+            if(low.equals("endif")){
+                if(depth==0)return false;
+                depth--;
+            }
+            if(depth==0&&(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")))return false;
+            String[] pair=kv(line);
+            if(pair!=null&&pair[0].equals("run")){
+                String name=lower(pair[1]);
+                Section target=ini.sections.get(name);
+                if(target!=null&&name.startsWith("commandlist")){
+                    if(name.contains("\\")||!geometryLines(ini,target,out,stack,remaining))return false;
+                    continue;
+                }
+            }
+            out.add(line);
         }
+        stack.remove(section);
+        return depth==0;
     }
     /** Collect explicit draw snapshots along branches without evaluating their conditions. */
     static Map<String,Section> runtimeGeometrySections(Ini ini,File src)throws Exception{
         Map<String,Section> projected=new LinkedHashMap<>(ini.sections);
-        Set<String> unboundAuto=new HashSet<>(),explicitGeometry=new HashSet<>();
+        Map<String,String> unboundAuto=new HashMap<>();
+        Set<String> explicitGeometry=new HashSet<>(),inheritedAuto=new HashSet<>();
         Map<String,Resource> assets=null;
         boolean conditionalGeometry=false;
+        int[] remaining={MAX_PROJECTION_LINES};
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             String name=entry.getKey();Section section=entry.getValue();
             if(name.startsWith("resource")){
@@ -2793,30 +2826,49 @@ public final class ModelConverter {
                 continue;
             }
             if(!name.startsWith("textureoverride"))continue;
+            List<String> lines=new ArrayList<>();
+            if(!geometryLines(ini,section,lines,new HashSet<>(),remaining))return null;
             List<String[]> commands=new ArrayList<>();
-            for(String line:section.lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
+            for(String line:lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
             if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
             boolean explicitDraw=commands.stream().anyMatch(pair->pair[0].equals("drawindexed")||pair[0].equals("drawindexedinstanced"));
             String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
             if(explicitDraw&&!hash.isEmpty()){
                 if(commands.stream().anyMatch(pair->pair[0].equals("ib")))explicitGeometry.add(hash);
-                else if(commands.stream().anyMatch(pair->pair[0].equals("drawindexed")&&pair[1].equalsIgnoreCase("auto")))unboundAuto.add(hash);
+                else if(commands.stream().anyMatch(pair->pair[0].equals("drawindexed")&&pair[1].equalsIgnoreCase("auto"))){
+                    // Only a simple, unconditional hash-wide caller can borrow child bindings.
+                    if(lines.size()!=commands.size()||commands.stream().anyMatch(pair->
+                        !pair[0].matches("hash|match_priority|handling|drawindexed|filter_index")))return null;
+                    if(unboundAuto.put(hash,section.name.substring(15))!=null)return null;
+                }
+            }
+            // GIMI often issues auto from a hash-wide override after the child
+            // selected its IB. Only the packing view needs an explicit draw here.
+            if(!explicitDraw&&!hash.isEmpty()&&commands.stream().anyMatch(pair->pair[0].equals("ib"))
+                &&commands.stream().anyMatch(pair->pair[0].equals("match_first_index"))){
+                inheritedAuto.add(section.name.substring(15));
+                explicitDraw=true;
+                lines.add("drawindexed = auto");
             }
             Section projection=new Section(section.name);
             Deque<GeometryBranch> branches=new ArrayDeque<>();
-            Map<String,String> bindings=new LinkedHashMap<>(),emitted=new LinkedHashMap<>();
+            Set<Map<String,String>> bindings=Collections.singleton(Collections.emptyMap());
+            Map<String,String> emitted=new LinkedHashMap<>();
             Map<String,Integer> vertexKinds=new HashMap<>();
-            for(String line:section.lines){String low=lower(line);
+            for(String line:lines){String low=lower(line);
                 if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
                 if(low.equals("endif")){
                     GeometryBranch branch=branches.poll();if(branch==null)return null;
-                    branch.merge(bindings);if(!branch.otherwise)branch.merge(branch.entry);
+                    branch.exit.addAll(bindings);if(!branch.otherwise)branch.exit.addAll(branch.entry);
+                    if(branch.exit.size()>MAX_RUNTIME_ROWS)return null;
                     bindings=branch.exit;continue;
                 }
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elif ")){
+                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
                     GeometryBranch branch=branches.peek();if(branch==null||branch.otherwise)return null;
-                    branch.otherwise=low.equals("else");branch.merge(bindings);bindings=new LinkedHashMap<>(branch.entry);continue;
+                    branch.otherwise=low.equals("else");branch.exit.addAll(bindings);
+                    if(branch.exit.size()>MAX_RUNTIME_ROWS)return null;
+                    bindings=branch.entry;continue;
                 }
                 String[] pair=kv(line);if(pair==null)return null;
                 String command=pair[0];
@@ -2829,19 +2881,29 @@ public final class ModelConverter {
                         if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
                     }else{
                         // Flush the bindings at the material call, before later assignments
-                        // can change them. Unknown or local lists may issue their own draws.
+                        // can change them. Unknown external lists may issue their own draws.
                         String target=lower(pair[1]);
-                        if(conditional||ini.sections.containsKey(target)||
+                        if(conditional||bindings.size()!=1||ini.sections.containsKey(target)||
                            (!MATERIAL_CALLS.containsKey(target)&&!texFxTransparency(target)))return null;
                     }
-                    if(bindings.containsValue("")||!bindings.keySet().containsAll(emitted.keySet()))return null;
-                    for(Map.Entry<String,String> bind:bindings.entrySet()){
-                        if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
+                    for(Map<String,String> state:bindings){
+                        if(draw&&state.containsKey("ib")&&unbound(state.get("ib")))continue;
+                        if(!state.keySet().containsAll(emitted.keySet()))return null;
+                        for(Map.Entry<String,String> bind:state.entrySet()){
+                            if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
+                        }
+                        emitted.putAll(state);
+                        projection.lines.add(line);
+                        if(projection.lines.size()>MAX_PROJECTION_LINES)return null;
                     }
-                    emitted.putAll(bindings);
                     conditionalGeometry|=conditional;
-                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[012]|vb[0-9]+"))){
+                    continue;
+                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t(?:[012]|69|70)|vb[0-9]+"))){
                     if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return null;
+                    conditionalGeometry|=conditional;
+                    // shaderAssets collects effect masks. The runtime binds them per issued
+                    // draw, so they must not multiply the packed geometry alternatives.
+                    if(command.equals("ps-t69")||command.equals("ps-t70"))continue;
                     if(command.startsWith("vb")){
                         if(unbound(pair[1]))return null;
                         if(assets==null)assets=resources(ini,src,ini.vars);
@@ -2849,8 +2911,13 @@ public final class ModelConverter {
                         if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
                         vertexKinds.put(command,kind);
                     }
-                    bindings.put(command,pair[1]);
-                    conditionalGeometry|=conditional;
+                    Set<Map<String,String>> next=new LinkedHashSet<>();
+                    for(Map<String,String> state:bindings){
+                        Map<String,String> updated=new LinkedHashMap<>(state);
+                        updated.put(command,pair[1]);
+                        next.add(updated);
+                    }
+                    bindings=next;
                     continue;
                 }else if(command.startsWith("draw")&&(!command.equals("draw")||indexed||conditional)
                          ||command.startsWith("pre ")||command.startsWith("post ")||
@@ -2860,7 +2927,19 @@ public final class ModelConverter {
             if(!branches.isEmpty())return null;
             projected.put(name,projection);
         }
-        return conditionalGeometry&&Collections.disjoint(unboundAuto,explicitGeometry)?projected:null;
+        if(!conditionalGeometry||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry))return null;
+        if(!inheritedAuto.isEmpty()){
+            List<LogicSection> sections=logicSections(ini,new StringBuilder());
+            if(sections==null)return null;
+            Map<String,LogicSection> byName=new HashMap<>();
+            for(LogicSection section:sections)byName.put(section.name,section);
+            for(String child:inheritedAuto){
+                LogicSection part=byName.get(child),caller=byName.get(unboundAuto.get(part.hash));
+                if(caller==null||part.priority>caller.priority||
+                    part.priority==caller.priority&&part.name.compareTo(caller.name)>=0)return null;
+            }
+        }
+        return projected;
     }
     private static void collectRuntimeDraws(Ini ini, Map<String,Section> projected,File src,List<Bones> bones,
                                             Map<String,String> mapping,Build build,int combo,String fallback,StringBuilder log)throws Exception{
@@ -2872,7 +2951,7 @@ public final class ModelConverter {
         }finally{ini.sections.clear();ini.sections.putAll(original);}
         for(Group group:build.groups.values()){
             ComboRows rows=group.combos.get(combo);
-            check(rows!=null&&group.combos.containsKey(0),"运行时几何缺少可供 Unity 兼容使用的初始部件");
+            check(rows!=null&&group.combos.containsKey(0),"运行时几何缺少初始部件");
             Map<String,Object> unique=new LinkedHashMap<>();
             for(int i=0;i<rows.subs.size();i++){
                 int[] range=rows.subs.get(i);String[] fields=rows.rows.get(i);
@@ -2881,7 +2960,7 @@ public final class ModelConverter {
                     "slot",Integer.parseInt(fields[1]),"sourceSlot",Integer.parseInt(fields[2]));
                 unique.putIfAbsent(packedRowKey(row),row);
             }
-            check(!unique.isEmpty()&&unique.size()<=1024,"运行时几何绘制段数量超限");
+            check(!unique.isEmpty()&&unique.size()<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
             group.runtimeDraws=new ArrayList<>(unique.values());ini.runtimeDraws.addAll(rows.authored);
         }
         check(!ini.runtimeDraws.isEmpty(),"运行时几何没有可打包的源索引范围");

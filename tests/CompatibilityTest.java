@@ -330,6 +330,54 @@ public final class CompatibilityTest {
             ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
         }
     }
+    private static void nestedRuntimeDraws(File base)throws Exception{
+        StringJoiner predicate=new StringJoiner(" || ");
+        StringBuilder keys=new StringBuilder();
+        for(int i=0;i<20;i++){
+            predicate.add("$v"+i+" == 1");
+            keys.append("[KeyPick").append(i).append("]\nkey = ").append((char)('A'+i))
+                .append("\ntype = cycle\n$v").append(i).append(" = 0,1\n");
+        }
+        String text=GimiPatternsTest.ini(GimiPatternsTest.varDecls(20),"","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\nrun = CommandListChoose\nrun = CommandListRender\n")
+            +"\n[CommandListChoose]\nif "+predicate+"\nrun = CommandListOther\nendif\n"
+            +"[CommandListOther]\nib = ResourceCitlaliHeadIB\nps-t0 = ResourceCitlaliHeadDiffuse\nps-t69 = ResourceMask\n"
+            +"[CommandListRender]\ndrawindexed = 3,0,0\n[ResourceMask]\nfilename = Mask.dds\n"+keys;
+        File src=GimiPatternsTest.mod(base,"nested-runtime",text),out=new File(base,"nested-runtime-out");
+        GimiPatternsTest.put(src,"Mask.dds",new byte[128]);
+        ModelConverter.Options options=new ModelConverter.Options().variants(true);
+        options.indexedVulkan=options.resourceOnly=true;
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,0,options,DECODE,log);
+        Map<String,Object> m=Fixtures.manifest(out),logic=Json.obj(m.get("logic"),"logic");
+        ok(!m.containsKey("variants")&&!log.toString().contains("只用初始值"),"unexpected enumeration: "+log);
+        Json.arr(logic.get("keys"),"independent key cycles",20,20);
+        Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"three reachable draw bindings",3,3);
+        ok(m.containsKey("shaderTextures"),"non-default effect mask missing");
+        if(nativeChecker!=null){
+            Process p=new ProcessBuilder(nativeChecker,"--live-branches",out.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
+            ok(p.waitFor()==0,"native live branch selection failed");
+        }
+        String inherited=text.replace("handling = skip\n\n","handling = skip\ndrawindexed = auto\n\n")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto","ps-t0 = ResourceCitlaliHeadDiffuse")
+            .replace("run = CommandListRender\n","");
+        File auto=new File(base,"nested-runtime-auto");
+        GimiPatternsTest.put(src,"Citlali.ini",inherited);
+        ModelConverter.convert(src,null,auto,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(auto,0).get("runtimeDraws"),"hash-wide auto and nested conditional IB",3,3);
+        if(nativeChecker!=null){
+            Process p=new ProcessBuilder(nativeChecker,"--live-branches",auto.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
+            ok(p.waitFor()==0,"inherited drawindexed = auto must read the current child's bindings");
+        }
+        GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_first_index = 6\ndrawindexed = auto"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a scoped auto cannot supply other segments");
+        GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_priority = -1\ndrawindexed = auto"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"auto before the child cannot read its IB");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("run = CommandListOther","run = CommandListChoose"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"recursive run must not expand");
+    }
     private static void conditionalMaterialDraws(File base)throws Exception{
         // Sixteen independent toggles, but only two source ranges and no default Body draw.
         StringBuilder switches=new StringBuilder(),condition=new StringBuilder();
@@ -1104,7 +1152,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

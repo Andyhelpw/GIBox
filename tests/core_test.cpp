@@ -46,6 +46,38 @@ int main(int argc,char**argv){
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
+ // Drive a converted model through the same live passes as the Vulkan path.
+ if(argc==5&&std::string(argv[1])=="--live-branches"){
+  auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
+  const std::string target=argv[3];
+  LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
+  assert(m->logic.choices.size()==1);
+  std::set<std::string> keys;
+  for(const auto& part:m->parts)for(const auto& row:part.runtimeDraws){
+   keys.insert(row.resourceKeys.begin(),row.resourceKeys.end());
+  }
+  std::string original;
+  for(int value:{0,1,0}){
+   assert(driver.set(argv[4],value));
+   bool seen=false;
+   for(const auto& pass:m->logic.passes){
+    migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;d.shaderRegex=true;
+    for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
+    if(!m->logic.parts.count(pass.name)){driver.useRelated(pass.name,driver.observe(d));continue;}
+    const auto draw=driver.drawLive(pass.name,d);
+    assert(draw.total==1&&draw.effects.size()==1&&keys.count(draw.signature));
+    assert((draw.effects[0].textures[0].kind==migoto::Ref::Mod)==(value&&pass.name==target));
+    if(pass.name==target){
+     seen=true;
+     if(original.empty())original=draw.signature;
+     assert((draw.signature!=original)==bool(value));
+    }
+   }
+   assert(seen);
+  }
+  std::cout<<"Live branches: PASS (independent keys, nested lists, shared draw, material and mask restoration)\n";
+  return 0;
+ }
  // Converter output check (called by the Java tests): the folder must load exactly as the runtime will load it.
  if(argc==2){std::string p=argv[1];auto m=loadModelFile(p,true,true,-1,{},false,true);auto s=readSummary(p);assert(m->parts.size()==s.parts.size()&&!m->parts.empty()&&m->variants.combos.empty());
   if(std::any_of(s.parts.begin(),s.parts.end(),[](const auto& part){return !staticModelPart(part);})){
