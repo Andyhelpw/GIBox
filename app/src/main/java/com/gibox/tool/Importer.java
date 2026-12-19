@@ -478,6 +478,10 @@ public final class Importer {
             Mod m = byName.get(d.getName()); if (m == null) { m = new Mod(); m.name = d.getName(); byName.put(m.name, m); }
             m.model = d; m.converted = true; if (!outfit.isEmpty()) m.outfit = outfit; if (broken) { m.outdated = true; m.reason = "模型文件无法读取"; }
             if (!lod.isEmpty()) { m.outdated = true; m.reason = "转换时骨骼库记录的是低精度模型 " + lod + "，骨骼不匹配"; }
+            // Older scene imports can have a populated manifest but an empty category cache.
+            if (m.targets.automatic.isEmpty() && Characters.isLoading(built)) {
+                m.targets.automatic.add(new ModTargets.Target(0, "", "其他"));
+            }
             if (m.source == null) m.id = built;
             else {
                 if (m.id != 0 && built != 0 && built != m.id) m.outdated = true;

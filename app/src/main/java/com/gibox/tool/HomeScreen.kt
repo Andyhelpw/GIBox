@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,9 +40,12 @@ import com.itos.coui.layout.Divider
 import com.itos.coui.layout.Footer
 import com.itos.coui.layout.Group
 import com.itos.coui.scroll.rememberCouiOverscrollEffect
+import com.itos.coui.segmentbutton.SegmentedControl
 import com.itos.coui.text.CouiTextKind
 import com.itos.coui.text.Text
 import com.itos.coui.theme.CouiTheme
+
+private val categories = listOf("角色 MOD", "场景 MOD", "其他")
 
 @Composable
 internal fun ModManagementScreen(
@@ -49,30 +54,31 @@ internal fun ModManagementScreen(
     searchState: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     pickZip: (() -> Unit)? = null,
 ) {
+    var category by rememberSaveable { mutableIntStateOf(0) }
     var searching by searchState
     var query by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val searchList = rememberLazyListState()
-    val groups = state.groups()
-    val filter = query.trim()
-    val (characters, otherGroups) = remember(groups) {
-        groups.partition { !Characters.isScene(it.id) && !Characters.isLoading(it.id) }
-    }
-    val results = remember(characters, searching, filter) {
-        if (!searching) characters else characters.filter { group ->
-            filter.isNotEmpty() && (group.title.contains(filter, true) || group.id.toString().contains(filter) ||
-                group.mods.any { state.matchesMod(it, filter) })
+    val selectCategory: (Int) -> Unit = {
+        if (category != it) {
+            listState.requestScrollToItem(0)
+            category = it
         }
     }
-    val flatMods = remember(otherGroups, searching, filter) {
-        otherGroups.flatMap { group ->
-            when {
-                !searching -> group.mods
-                filter.isEmpty() -> emptyList()
-                group.title.contains(filter, true) -> group.mods
-                else -> group.mods.filter { state.matchesMod(it, filter) }
+    val groups = state.groups()
+    val filter = query.trim()
+    val results = remember(groups, searching, filter, category) {
+        groups.filter { group ->
+            if (searching) filter.isNotEmpty() && (group.title.contains(filter, true) || group.id.toString().contains(filter) || group.mods.any { state.matchesMod(it, filter) })
+            else category == when {
+                Characters.isLoading(group.id) -> 2
+                Characters.isScene(group.id) -> 1
+                else -> 0
             }
-        }.distinctBy { it.name }
+        }
+    }
+    val flatMods = remember(results, searching, category) {
+        if (searching || category == 0) emptyList() else results.flatMap { it.mods }.distinctBy { it.name }
     }
     val home = openFeature != null
     val showFloatingImport = pickZip != null && state.libraryReady && !searching
@@ -117,19 +123,33 @@ internal fun ModManagementScreen(
                         ActionRow("第三方公共库", showNext = true) { state.open(Screen.ExternalLibraries) }
                     }
                 }
+                item {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        SegmentedControl(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            labels = categories, selectedIndex = category, onSelected = selectCategory)
+                    } else Group {
+                        ChoiceRow("MOD 分类", category, categories.mapIndexed { i, label -> i to label }, change = selectCategory)
+                    }
+                }
             }
             if (!state.libraryReady) item { Footer(text = "正在读取模组…") }
-            if (state.libraryReady && results.isEmpty() && flatMods.isEmpty() && (!searching || filter.isNotEmpty())) item {
-                Footer(text = if (searching) "没有找到“$filter”" else "还没有 MOD。点右下角的加号，选择 MOD 的 .zip 压缩包。")
+            if (state.libraryReady && results.isEmpty() && (!searching || query.isNotBlank())) item {
+                Footer(text = when {
+                    searching && query.isNotBlank() -> "没有找到“${query.trim()}”"
+                    category == 2 -> "还没有加载图片、头像、名片或其他 MOD。"
+                    category == 1 -> "还没有 NPC、怪物、武器或风之翼 MOD。"
+                    else -> "还没有角色 MOD。点右下角的加号，选择 MOD 的 .zip 压缩包。"
+                })
             }
-            items(results, key = { it.id }) { group ->
+            if (!searching && category != 0) {
+                items(flatMods, key = { "mod:${it.name}" }) { mod -> Group { ModRow(state, mod) } }
+            } else items(results, key = { it.id }) { group ->
                 Group {
                     ActionRow(group.title, showNext = true, trailing = {
                         Text(text = "${group.mods.size} 个", kind = CouiTextKind.ItemValue, color = CouiTheme.colorScheme.onSurfaceVariant)
                     }) { state.open(Screen.Character(group.id)) }
                 }
             }
-            items(flatMods, key = { "mod:${it.name}" }) { mod -> Group { ModRow(state, mod) } }
         }
     }
 }

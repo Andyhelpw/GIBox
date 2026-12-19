@@ -226,6 +226,10 @@ public final class ModTargets {
             if(ModConfig.geometry(ini))labels.kinds.add("模型");
             else if(ModConfig.executable(ini))labels.kinds.add("贴图 / UI");
             for(Rule rule:rules(ini)){
+                if(!"shader".equals(rule.resource)&&SceneModels.otherHash(rule.hash)){
+                    labels.automatic.add(new Target(0,"","其他"));
+                    continue;
+                }
                 Set<Target> matches=index.match(rule);
                 if(!matches.isEmpty())evidence.add(matches);
             }
