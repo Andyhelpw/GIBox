@@ -312,6 +312,8 @@ inline MaterialCalls materialCallsOf(const Json& j){
  return result;
 }
 struct LogicSpec {
+ unsigned sampledSlots=0;
+ std::map<std::string,std::string> slotMaterials;
  struct Selector {std::string variable;int value;};
  std::optional<Selector> geometrySelector{};
  MaterialCalls materialCalls;
@@ -336,6 +338,16 @@ inline const std::vector<std::string>& logicFields(){static const std::vector<st
 inline bool logicSlot(const std::string& s){return !s.empty()&&s.size()<=16&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")==s.npos;}
 inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpec& animation,const Variants& variants){LogicSpec l;const auto& j=m.at("logic");if(j.type==Json::Null)return l;
  require(j.type==Json::Object,"logic：不是对象");
+ if(j.at("sampledSlots").type!=Json::Null)l.sampledSlots=juint(j,"sampledSlots",1,7);
+ const auto& slots=j.at("slotMaterials");
+ if(slots.type!=Json::Null){
+  require(slots.type==Json::Object&&slots.object.size()<=1024,"logic：实时材质表无效");
+  for(const auto& [key,id]:slots.object){
+   require(key.size()<=1024&&key.rfind("file:",0)==0&&id.type==Json::String&&!id.string.empty()&&id.string.size()<=128,
+           "logic：实时材质条目无效");
+   l.slotMaterials.emplace(key,id.string);
+  }
+ }
  const auto& selector=j.at("geometrySelector");
  if(selector.type!=Json::Null){
   auto variable=jstr(selector,"variable",512);

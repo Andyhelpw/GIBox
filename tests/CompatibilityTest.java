@@ -235,6 +235,27 @@ public final class CompatibilityTest {
     static String runNative(String flag,String request,File base)throws Exception{File req=File.createTempFile("native-",".json",base);Files.write(req.toPath(),request.getBytes("UTF-8"));
         Process p=new ProcessBuilder(nativeChecker,flag,req.getAbsolutePath()).redirectErrorStream(true).start();java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];
         for(int n;(n=p.getInputStream().read(chunk))>0;)bytes.write(chunk,0,n);String reply=new String(bytes.toByteArray(),"UTF-8").trim();ok(p.waitFor()==0,"native tool "+flag+": "+reply);return reply;}
+    private static void localFilters(File base)throws Exception{
+        String cfg=GimiPatternsTest.ini("global $tag = 1\nglobal $speed = 0.5\n","","","")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse","local $Tag = ps-t0\nif $TAG == 17\nps-t0 = ResourceCitlaliHeadDiffuse\nelif $tag == 18\nps-t0 = ResourceCitlaliBodyDiffuse\nendif")
+            +"\n[TextureOverrideTag]\nhash=abcd1234\nfilter_index=17\n[Present]\nif $speed > 0.005\n$speed=$speed*0.5\nendif\n"
+            +"[CommandListUnused]\nlocal $other = ps-t2\nif $other == 42\nendif\n";
+        File src=GimiPatternsTest.mod(base,"local-filters",cfg),out=new File(base,"out-local-filters");
+        ModelConverter.Ini parsed=new ModelConverter.Ini(src);
+        ok(parsed.choices.get("$tag").equals(Collections.singleton(1))&&!parsed.choices.containsKey("$speed"),"shadowed globals");
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true);
+        opt.resourceOnly=true;opt.indexedVulkan=true;
+        ModelConverter.convert(src,null,out,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> logic=Json.obj(Fixtures.manifest(out).get("logic"),"logic");
+        ok(Json.obj(logic.get("slotMaterials"),"slots").size()==2&&((Number)logic.get("sampledSlots")).intValue()==1,"live slots");
+        ok(Arrays.equals(Files.readAllBytes(new File(src,"Citlali.ini").toPath()),Files.readAllBytes(new File(out,"logic/0.ini").toPath())),"original logic");
+        Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"rows",2,2);
+        try{
+            new ModelConverter.Ini(GimiPatternsTest.mod(base,"local-scope",cfg+"\n[CommandListScope]\nif 1\nlocal $ghost = 4\nendif\nif $ghost == 4\nendif\n"));
+            throw new AssertionError("local escaped its branch");
+        }catch(IllegalArgumentException ex){ok(ex.getMessage().contains("$ghost"),"unknown globals remain errors");}
+    }
+
     private static void mixedVertexLayouts(File base)throws Exception{
         // Two draws share a position/weight stream and IB hash, but their auxiliary bindings differ.
         for(int stride:new int[]{28,36,20})for(boolean wideFirst:new boolean[]{false,true}){
@@ -1152,7 +1173,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

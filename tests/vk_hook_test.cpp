@@ -2848,6 +2848,32 @@ static void publicResourcesTrial(){
  const uint64_t set=9822;
  for(unsigned i=0;i<2;++i)tracker.descriptorWrite(set,i,0,{ResourceKind::Texture,9818});
  tracker.bindDescriptors(id,false,9820,0,&set,1,nullptr,0);
+ // Slot values are filter_index results, not global variables or Vulkan
+ // binding numbers. The INI reads before rebinding, and uses the saved value twice.
+ {
+  ms::LogicSpec spec;
+  spec.files={{"","local.ini","[ResourceA]\n[ResourceB]\n[ResourceIB]\n[TextureOverrideTag]\nhash = "+hex(rgba)+
+    "\nfilter_index = 17\n[TextureOverrideMesh]\nhash = 1111aaab\nhandling = skip\nib = ResourceIB\n"
+    "local $sample = ps-t0\nif $sample == 17\nps-t0 = ResourceA\nendif\ndrawindexed = 3,0,0\n"
+    "if $sample == 17\nps-t0 = ResourceB\nendif\ndrawindexed = 3,3,0\n"}};
+  spec.resources={{"resourcea","file:a"},{"resourceb","file:b"},{"resourceib","file:i"}};
+  spec.parts["Part"]={{"ib","Part","ib"},{"ps-t0","Part","ps-t0"}};
+  spec.slotMaterials={{"file:a","first"},{"file:b","second"}};
+  ms::LogicDriver driver(spec,{},ms::LogicDriver::Source::VulkanModel);
+  migoto::DrawInfo input;input.live=true;input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1111aaab);
+  observeSkinSlots(input,id,1,driver.core());
+  assert(input.bindings.at("ps-t0").hash==rgba&&!input.bindings.count("ps-t1"));
+  auto plan=driver.drawLive("Part",input);
+  assert(plan.packed==2&&plan.slotMaterials.at(0)[0]=="first"&&plan.slotMaterials.at(1)[0]=="second");
+  assert(plan.signature.find("ps-t0=-;")!=plan.signature.npos);
+  SharedSkin skin;skin.slotMaterials={{"first",{40,~0u,~0u}},{"second",{41,~0u,~0u}}};
+  std::vector<SharedSkinDraw> rows(2);
+  assert(bindSkinMaterials(skin,plan,rows)&&rows[0].images[0]==40&&rows[1].images[0]==41);
+  input.bindings["ps-t0"]=migoto::Ref::game(android);
+  auto miss=driver.drawLive("Part",input);
+  assert(miss.slotMaterials.empty()&&miss.signature==plan.signature);
+  assert(!tracker.skinSamples(id,1,std::set<uint32_t>{rgba,raw})[0]);
+ }
  static unsigned native;
  native=0;
  auto oldDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){

@@ -12,6 +12,7 @@
 #include "migoto/tex_fx.hpp"
 #include "model.hpp"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <optional>
 #include <set>
@@ -96,6 +97,7 @@ public:
                   std::vector<migoto::ResourceCopy> copies{};std::vector<migoto::AttachmentBinding> outputs{};std::vector<IndexedInstances> instances{};
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
+                  std::map<size_t,std::array<std::string,3>> slotMaterials{};
                   std::vector<size_t> packedSignatureEnds{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
@@ -219,7 +221,7 @@ public:
    precedingDraws.resize(result.draws.size()+1);
   }
   for(size_t i=0;i<result.draws.size();i++){
-   const auto& draw=result.draws[i];
+   auto& draw=result.draws[i];
    if(!precedingDraws.empty()){precedingDraws[i]=plan.total;}
    if(emptyIndexed(draw))continue;
    if(draw.kind=="drawauto"){
@@ -281,6 +283,19 @@ public:
     snapshot.bindings=draw.bindings;snapshot.outputs=draw.outputs;snapshot.shaderParams=draw.shaderParams;
     snapshot.viewport=draw.viewport;snapshot.automatic=draw.automatic;snapshot.kind=draw.kind;snapshot.where=draw.where;
     plan.shaderResources.emplace(plan.total,ShaderDraw{std::move(snapshot),std::move(deferred)});
+   }
+   // Extract only the final packed draw's file bindings, after all INI reads,
+   // shader snapshots and post actions. Keep the geometry key independent of
+   // which texture filter fired. Unknown references must not match a bare row.
+   if(!spec.slotMaterials.empty()&&!dispatch&&!draw.fromCaller&&!procedural){
+    for(unsigned channel=0;channel<3;channel++){
+     const auto it=draw.bindings.find("ps-t"+std::to_string(channel));
+     if(it==draw.bindings.end()||it->second.kind!=migoto::Ref::Mod)continue;
+     const auto name=spec.slotMaterials.find(identity(it->second));
+     if(name==spec.slotMaterials.end()||customResources)return {};
+     plan.slotMaterials[plan.packed-1][channel]=name->second;
+     draw.bindings.erase(it);
+    }
    }
    plan.instances.push_back(instance);
    if(i<result.preDraws){plan.pre++;}

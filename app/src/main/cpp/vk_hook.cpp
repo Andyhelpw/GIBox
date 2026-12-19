@@ -1744,6 +1744,7 @@ struct SharedSkin {
  std::shared_ptr<const ModelShaderStates> modelStates;
  std::shared_ptr<const ShaderResourceAssets> shaderAssets;
  std::map<std::string,unsigned> shaderImages;
+ std::map<std::string,SkinTextureSlots> slotMaterials;
  std::vector<unsigned> presentImages;
  std::optional<ms::Assignment> frameState;
  std::set<unsigned> frameEffectImages;
@@ -4127,6 +4128,7 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
      if(ms::drawn(row.when,values)){images.insert(row.images.begin(),row.images.end());}
     }
     images.insert(skin.images.begin(),skin.images.end());
+    for(const auto& entry:skin.slotMaterials)images.insert(entry.second.begin(),entry.second.end());
     if(skin.animated){admit(images);}
     else{
      auto& model=models[next->skinMods[profile]];
@@ -7044,6 +7046,7 @@ std::set<unsigned> selectedSkinImages(TintDevice& device,unsigned profile){
    for(const auto& row:slot){if(ms::drawn(row.when,assignment)){images.insert(row.images.begin(),row.images.end());}}
   }
  }else{images.insert(skin.images.begin(),skin.images.end());}
+ for(const auto& entry:skin.slotMaterials)images.insert(entry.second.begin(),entry.second.end());
  if(skin.frameState){
   images.insert(skin.frameEffectImages.begin(),skin.frameEffectImages.end());
   for(const auto& route:skin.logicPasses)for(const auto& layer:route.convertedLayers){
@@ -14394,6 +14397,32 @@ void recordSkinLayer(VkCommandBuffer command,const TintDraw::Pass& pass,VkPipeli
  *layer.requestRecorded=recordTransparencyGeometry(command,call,layer,votes);
  tintCmdBindPipeline.load()(command,VK_PIPELINE_BIND_POINT_GRAPHICS,original);
 }
+// Mirror the original INI texture backend's set-zero ps-tN namespace. Only
+// actual bound image identities participate in filter_index evaluation.
+void observeSkinSlots(migoto::DrawInfo& draw,uintptr_t command,unsigned mask,const migoto::Engine& engine){
+ const auto slots=T().skinSamples(command,mask,engine.overrides);
+ for(unsigned i=0;i<slots.size();i++){
+  if(slots[i])draw.bindings.emplace("ps-t"+std::to_string(i),migoto::Ref::game(*slots[i]));
+ }
+}
+bool bindSkinMaterials(const SharedSkin& skin,const ms::LogicDriver::LiveDraw& selection,std::vector<SharedSkinDraw>& rows){
+ for(const auto& [row,slots]:selection.slotMaterials){
+  if(row>=rows.size()||rows[row].flippedUv)return false;
+  for(const auto& name:slots){
+   if(name.empty())continue;
+   auto material=skin.slotMaterials.find(name);
+   if(material==skin.slotMaterials.end())return false;
+   for(size_t role=0;role<material->second.size();role++){
+    const auto image=material->second[role];
+    if(image==~0u)continue;
+    auto& destination=rows[row].images[role];
+    if(destination!=~0u&&destination!=image)return false;
+    destination=image;
+   }
+  }
+ }
+ return true;
+}
 using RelatedSkinDraw=std::pair<SkinLogic::InputKey,ms::LogicDriver::RelatedDraw>;
 ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& profile,ms::vkcap::SkinHit hit,
                                        VkCommandBuffer command,const TintCmd& bind,const SkinSource* source,unsigned vertexBindings,
@@ -14463,6 +14492,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  describeDrawBuffers(draw,device,bind,command,driver.core(),profile.shaderAssets?&profile.shaderAssets->buffers:nullptr);
  if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
+ if(profile.logic->sampledSlots)observeSkinSlots(draw,in,profile.logic->sampledSlots,driver.core());
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
   // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
   if(source&&(binding==0||binding==2))continue;
@@ -14878,6 +14908,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       }
       for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv});}
      }
+    }
+    if(!selection.slotMaterials.empty()&&!bindSkinMaterials(profile,selection,liveRows)){
+     reportSkinIni(pendingLogic,shared.profile,"实时材质绑定冲突或缺少已验证的贴图资源");
+     miss(SkinMiss::Material);return;
     }
     const auto instanceEnd=uint64_t(firstInstance)+instanceCount;
     for(auto& instance:selection.instances){
@@ -17899,6 +17933,10 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    if(inserted)at->second=packedRowVertices(*skin.mesh,range);
    return at->second;
   };
+  if(skin.logic)for(const auto& entry:skin.logic->slotMaterials){
+   require(!part.runtimeDraws.empty()&&!skin.rigid&&model.materials.count(entry.second),"实时材质缺少蒙皮几何或贴图");
+   skin.slotMaterials.emplace(entry.second,packedDraw({},entry.second,{}).images);
+  }
   const auto& geometryRows=part.runtimeDraws.empty()?part.draws:part.runtimeDraws;
   for(const auto& draw:geometryRows){
    if(!draw.sub.count)continue;
@@ -18469,6 +18507,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg){
   for(auto& image:skin.images){rebaseImage(image);}
   for(auto& image:skin.effectImages){rebaseImage(image.second);}
   for(auto& image:skin.shaderImages){rebaseImage(image.second);}
+  for(auto& entry:skin.slotMaterials)for(auto& image:entry.second){rebaseImage(image);}
   for(auto& image:skin.presentImages){rebaseImage(image);}
   for(auto& draw:skin.iniDraws)for(auto& row:draw)for(auto& image:row.images){rebaseImage(image);}
   for(auto& pass:skin.logicPasses)for(auto& [key,row]:pass.convertedLayers){

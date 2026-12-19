@@ -1382,6 +1382,28 @@ public:
   const auto* state=drawResourcesLocked(command);
   if(state)result=state->observed;else result.clear();
  }
+ // Resolve only requested element-zero slots. Ambiguous PC identities stay
+ // unknown rather than changing the result according to candidate order.
+ template<class Index>
+ std::array<std::optional<uint32_t>,3> skinSamples(uintptr_t command,unsigned mask,const Index& rules){
+  std::array<std::optional<uint32_t>,3> raw{},selected{};
+  std::lock_guard<std::mutex> lock(m);
+  const auto* state=drawResourcesLocked(command);if(!state)return raw;
+  unsigned ambiguous=0;
+  for(const auto* list:{&state->observed,&state->vertexDescriptors})for(const auto& hit:*list){
+   const auto& slot=hit.slot;const unsigned i=slot.binding;
+   if(slot.kind!=ResourceKind::Texture||slot.set||slot.element||i>=raw.size()||!(mask&(1u<<i)))continue;
+   if(!hit.raw)raw[i]=hit.hash;
+   if(!rules.count(hit.hash))continue;
+   if(selected[i]&&selected[i]!=hit.hash)ambiguous|=1u<<i;
+   selected[i]=hit.hash;
+  }
+  for(unsigned i=0;i<raw.size();i++){
+   if(ambiguous&(1u<<i))raw[i].reset();
+   else if(raw[i]&&selected[i])raw[i]=selected[i];
+  }
+  return raw;
+ }
  // Reuse the draw cache without mutating the separate public observer index.
  template<class Index>
  void boundVertexControls(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits){
