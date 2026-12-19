@@ -5,6 +5,77 @@ extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include "vk_hook.cpp"
 #include <iostream>
 #include <cassert>
+// Exercise EndRenderPass -> real compute -> LOAD with depth at attachment 1.
+// Verify the resumed pass doesn't clear either attachment at finalization.
+struct ResumeTrial {
+ VkImage images[2]{};
+ VkDeviceMemory memory[2]{};
+ VkImageView views[2]{};
+ VkRenderPass initial{};
+ VkFramebuffer framebuffer{};
+ std::shared_ptr<ResumedPass> resumed=std::make_shared<ResumedPass>();
+ SkinBuffer readback{};
+ void* bytes=nullptr;
+ void record(VkDevice device,const TextureUpload& upload,VkCommandBuffer cb,VkPipeline pipeline,uint32_t groups){
+  constexpr VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT};
+  constexpr VkImageAspectFlags aspects[]={VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT};
+  VkAttachmentDescription attachments[2]{};
+  for(unsigned i=0;i<2;i++){
+   const VkImageUsageFlags use=i?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,formats[i],
+    {4,4,1},1,1,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,use|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
+   assert(vkCreateImage(device,&ci,nullptr,&images[i])==VK_SUCCESS);
+   VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,images[i],&req);
+   const VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,req.size,uint32_t(__builtin_ctz(req.memoryTypeBits))};
+   assert(vkAllocateMemory(device,&ai,nullptr,&memory[i])==VK_SUCCESS);
+   assert(vkBindImageMemory(device,images[i],memory[i],0)==VK_SUCCESS);
+   const VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,images[i],VK_IMAGE_VIEW_TYPE_2D,formats[i],{},{aspects[i],0,1,0,1}};
+   assert(vkCreateImageView(device,&vi,nullptr,&views[i])==VK_SUCCESS);
+   attachments[i]={0,formats[i],VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
+    VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL};
+  }
+  VkAttachmentReference color{0,VK_IMAGE_LAYOUT_GENERAL},depth{1,VK_IMAGE_LAYOUT_GENERAL};
+  VkSubpassDescription sub{};sub.colorAttachmentCount=1;sub.pColorAttachments=&color;sub.pDepthStencilAttachment=&depth;
+  const VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,2,attachments,1,&sub,0,nullptr};
+  assert(vkCreateRenderPass(device,&info,nullptr,&initial)==VK_SUCCESS);
+  for(auto& a:attachments){a.initialLayout=a.finalLayout;a.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;}
+  assert(vkCreateRenderPass(device,&info,nullptr,&resumed->handle)==VK_SUCCESS);
+  resumed->clearSlots.resize(info.attachmentCount);
+  const VkFramebufferCreateInfo frame{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,initial,2,views,4,4,1};
+  assert(vkCreateFramebuffer(device,&frame,nullptr,&framebuffer)==VK_SUCCESS);
+  VkClearValue clear[2]{};clear[0].color.float32[0]=1;clear[1].depthStencil.depth=0.75f;
+  const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,initial,framebuffer,{{0,0},{4,4}},2,clear};
+  vkCmdBeginRenderPass(cb,&begin,VK_SUBPASS_CONTENTS_INLINE);
+  TextureExecution::Dispatch job{};job.pipeline=pipeline;job.groups={groups,1,1};
+  job.scope={framebuffer,begin.renderArea,resumed};
+  recordComputeDispatch(cb,job,{});
+  vkCmdEndRenderPass(cb);
+  std::array<uint32_t,32> zero{};
+  assert(makeSkinBuffer(device,upload,readback,sizeof(zero),VK_BUFFER_USAGE_TRANSFER_DST_BIT,zero.data(),VK_WHOLE_SIZE,nullptr,&bytes));
+  const VkMemoryBarrier sync{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&sync,0,nullptr,0,nullptr);
+  for(unsigned i=0;i<2;++i){
+   const VkBufferImageCopy region{i*64,0,0,{aspects[i],0,0,1},{0,0,0},{4,4,1}};
+   vkCmdCopyImageToBuffer(cb,images[i],VK_IMAGE_LAYOUT_GENERAL,readback.buffer,1,&region);
+  }
+  const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
+ }
+ void check(VkDevice device){
+  for(int i=0;i<16;i++){
+   assert(static_cast<uint32_t*>(bytes)[i]==255);
+   assert(static_cast<float*>(bytes)[16+i]==0.75f);
+  }
+  vkUnmapMemory(device,readback.memory);releaseSkinBuffer(device,readback);
+  vkDestroyFramebuffer(device,framebuffer,nullptr);
+  vkDestroyRenderPass(device,initial,nullptr);vkDestroyRenderPass(device,resumed->handle,nullptr);
+  for(unsigned i=0;i<2;i++){
+   vkDestroyImageView(device,views[i],nullptr);vkDestroyImage(device,images[i],nullptr);vkFreeMemory(device,memory[i],nullptr);
+  }
+  std::cout<<"Vulkan compute resume PASS: color and depth preserved across LOAD\n";
+ }
+};
 // Optional external capture, no game assets in the repository. Replay the actual
 // hook and compare both GPU output streams with two independent stock dispatches.
 static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue queue,uint32_t family,
@@ -151,7 +222,9 @@ vb1 = ResourceWeights
   auto stock=v;stock[3]=reference;const auto referenceSet=setFor(stock.data(),4);
   // Only change set 0. Set 1 and the native compute pipeline must have been restored.
   vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&referenceSet,0,nullptr);
-  vkCmdDispatch(cb,groups,1,1);
+  ResumeTrial resume;
+  if(live)resume.record(device,dev.upload,cb,pipeline,groups);
+  else vkCmdDispatch(cb,groups,1,1);
   const auto& gpu=skin.profiles[profile];
   const VkDescriptorSet expected[]={writeSkinSet(device,skin,gpu.input,v[2],buffers[6]),gpu.count};
   assert(expected[0]&&expected[1]);
@@ -183,6 +256,7 @@ vb1 = ResourceWeights
   assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
   const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
   assert(vkQueueSubmit(queue,1,&submit,{})==VK_SUCCESS&&vkQueueWaitIdle(queue)==VK_SUCCESS);
+  if(live)resume.check(device);
   assert(!std::memcmp(host[3],host[5],rest.size()));
   assert(!std::memcmp(host[10],host[11],mesh.rest.size()));
   assert(std::memcmp(host[10],host[6],mesh.rest.size()));
@@ -218,6 +292,7 @@ int main(){
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  load(cmdCopyBuffer,"vkCmdCopyBuffer");
+ load(gpuCmdBeginRenderPass,"vkCmdBeginRenderPass");load(gpuCmdEndRenderPass,"vkCmdEndRenderPass");
  #define UP(F) load(up##F,"vk" #F)
  UP(GetPhysicalDeviceProperties);
  UP(GetPhysicalDeviceMemoryProperties2);UP(EnumerateDeviceExtensionProperties);

@@ -1852,7 +1852,11 @@ static void attachmentPreservationTrial(){
  const auto prevBegin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
   assert(contents==VK_SUBPASS_CONTENTS_INLINE);
   const auto handle=gpuHandle(info->renderPass);
-  assert(info->clearValueCount==((handle==26004||handle==26021)?2u:0u));
+  assert(info->pClearValues);
+  assert(info->clearValueCount==((handle==26004||handle==26021)?2u:3u));
+  if(handle==26020||handle==26022){
+   assert(info->pClearValues[2].depthStencil.depth==0&&info->pClearValues[2].depthStencil.stencil==0);
+  }
   events.push_back(handle);
  });
  const auto prevEnd=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){events.push_back(1);});

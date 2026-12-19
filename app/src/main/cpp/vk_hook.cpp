@@ -795,6 +795,13 @@ struct OwnedRenderTarget : customShader::RenderTarget {
 };
 struct ResumedPass {
  static constexpr uint64_t preservationWindow=8; // graphics queue submissions
+ // Keep clear slots addressable by attachment index through command
+ // finalization, including depth/stencil on a LOAD restart. LOAD ignores
+ // their contents. The original first pass still uses the caller's clears.
+ std::vector<VkClearValue> clearSlots{};
+ VkRenderPassBeginInfo begin(VkRenderPass pass,VkFramebuffer frame,VkRect2D area)const{
+  return {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass,frame,area,uint32_t(clearSlots.size()),clearSlots.data()};
+ }
  VkRenderPass handle{};
  VkRenderPass first{},final{};
  uint64_t used=0;
@@ -3641,6 +3648,7 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
   auto request=dev.resumeRequests.extract(dev.resumeRequests.begin());
   auto& pass=*dev.resumedPasses.at(request.key());
   const auto& recipe=request.mapped();
+  pass.clearSlots.resize(recipe.resume.definitions.size());
   auto make=[&](const attachments::ResumePass& source,VkRenderPass& handle){
    VkRenderPass created{};
    if(!create||source.create(device,create,created)!=VK_SUCCESS)return false;
@@ -3685,6 +3693,7 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
  }
  const auto sub=job.renderPass.subpass();
  const auto passInfo=job.renderPass.info(sub);
+ pass.clearSlots.resize(passInfo.attachmentCount);
  if(create(device,&passInfo,nullptr,&pass.handle)!=VK_SUCCESS){pass.handle={};pass.unavailable=true;return;}
  if(independent){independent->pass=pass.handle;pass.independent=std::move(independent);}
  const auto& size=parent->second.size;
@@ -5904,7 +5913,7 @@ void resourceOnCmdEndRenderPass(VkCommandBuffer c){
   auto& command=at->second.second;
   observeDeferredPass(s.devices.at(at->second.first),command,false);
   if(const auto& pass=command.preservedPass){
-   finish={VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,pass->final,command.targets.framebuffer,command.targets.area,0,nullptr};
+   finish=pass->begin(pass->final,command.targets.framebuffer,command.targets.area);
    command.preservedPass.reset();
   }
   command.targets={};
@@ -9992,7 +10001,7 @@ struct AttachmentTransferScope {
  VkRect2D area{};
  std::shared_ptr<const ResumedPass> resume;
  void restore(VkCommandBuffer command)const{
-  const VkRenderPassBeginInfo restart{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,resume->handle,framebuffer,area,0,nullptr};
+  const auto restart=resume->begin(resume->handle,framebuffer,area);
   gpuCmdBeginRenderPass.load()(command,&restart,VK_SUBPASS_CONTENTS_INLINE);
  }
 };
@@ -11996,6 +12005,7 @@ PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const
  if(tintCreateImageView.load()(device,&view,nullptr,&target.view)!=VK_SUCCESS){target.view={};return fail();}
  if(gpuCreateRenderPass.load()(device,&renderPass,nullptr,&pass->handle)!=VK_SUCCESS){pass->handle={};return fail();}
  auto renderTarget=std::make_shared<OwnedRenderTarget>();
+ pass->clearSlots.resize(renderPass.attachmentCount);
  renderTarget->device=device;renderTarget->destroy=gpuDestroyRenderPass.load();renderTarget->pass=pass->handle;
  renderTarget->layout.formats.color={swap.format};
  renderTarget->layout.standaloneExtent={swap.size.width,swap.size.height};
