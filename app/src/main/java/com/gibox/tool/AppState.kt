@@ -1179,7 +1179,21 @@ class AppState private constructor(private val context: Context) {
 
     // ---------------------------------------------------------------- background work, errors
     private val textureCache by lazy { File(context.cacheDir, "converted-textures") }
-    private val decoder = object : ModelConverter.TextureDecoder {
+    private val converterPrefs = context.getSharedPreferences("converter", Context.MODE_PRIVATE)
+    var textureCompression by mutableStateOf(
+        converterPrefs.getInt("textureCompression", GpuTextures.DEFAULT_COMPRESSION).coerceIn(0, 100)
+    )
+        private set
+
+    fun saveTextureCompression(value: Int) {
+        textureCompression = value.coerceIn(0, 100)
+        converterPrefs.edit().putInt("textureCompression", textureCompression).apply()
+    }
+
+    // Each conversion, including its background texture jobs, uses one consistent setting.
+    private val decoder: ModelConverter.TextureDecoder get() = object : ModelConverter.TextureDecoder {
+        private val rate = textureCompression
+        override fun compression() = rate
         override fun cacheRoot() = textureCache
         override fun gpuAllowed() = !gameRenderingRecently()
         override fun background() {
@@ -1214,7 +1228,8 @@ class AppState private constructor(private val context: Context) {
             val background = maxOf(priority, android.os.Process.THREAD_PRIORITY_BACKGROUND)
             if (background != priority) android.os.Process.setThreadPriority(thread, background)
             return try {
-                NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit)
+                NativeBridge.gpuTexture(image, dds, linear, color, role, flip, circle, aspect, fit,
+                    GpuTextures.astcBlock(role, rate))
             } finally {
                 if (background != priority) android.os.Process.setThreadPriority(thread, priority)
             }

@@ -293,7 +293,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_packDds
  return gpuTexturePayload(env,*packed);
  }catch(const std::exception& e){exception(env,e);return nullptr;}}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeGpuTexture(
- JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit){try{
+ JNIEnv* env,jclass,jbyteArray input,jboolean dds,jboolean linear,jint color,jint role,jboolean flip,jboolean circle,jfloat aspect,jint fit,jint block){try{
  if(started.load(std::memory_order_acquire))return nullptr;
  ms::require(input&&color>=0&&color<=2&&role>=0&&role<=3&&std::isfinite(aspect)&&
              (aspect==0||(aspect>=.25f&&aspect<=4.f))&&fit>=-1&&fit<=2,"GPU 贴图转换参数无效");
@@ -321,6 +321,6 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_com_gibox_tool_NativeBridge_encodeG
   }
  }
  if(!pixels)return nullptr;
- auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit);
+ auto result=ms::encodeAstc(std::move(*pixels),linear,use,flip,circle,aspect,fit,block);
  return result?gpuTexturePayload(env,*result):nullptr;
  }catch(const std::exception& e){exception(env,e);return nullptr;}}

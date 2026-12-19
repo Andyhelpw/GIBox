@@ -50,9 +50,44 @@ bool qualityAccepts(const uint8_t* source,const Bytes& decoded,TextureUse use){
  }
  return colorError<=uint64_t(decoded.size()/4)*3*8*8;
 }
+
+std::optional<Texture> compress(Texture& rgba,bool roleLinear,TextureUse use,TextureStorage storage){
+ const auto width=rgba.w,height=rgba.h,mips=rgba.mips,block=textureBlockSide(storage);
+ Texture compressed{width,height,Bytes(textureBytes(width,height,mips,storage)),mips,rgba.color,storage};
+ if(compressed.pixels.size()>=rgba.pixels.size())return std::nullopt;
+ astcenc_config config{};
+ const auto profile=rgba.linear(roleLinear)?ASTCENC_PRF_LDR:ASTCENC_PRF_LDR_SRGB;
+ const auto effort=use==TextureUse::Normal?ASTCENC_PRE_MEDIUM:ASTCENC_PRE_FAST;
+ if(astcenc_config_init(profile,block,block,1,effort,0,&config)!=ASTCENC_SUCCESS)return std::nullopt;
+ astcenc_context* context=nullptr;
+ if(astcenc_context_alloc(&config,1,&context,nullptr)!=ASTCENC_SUCCESS)return std::nullopt;
+ const std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> owner(context,astcenc_context_free);
+ constexpr astcenc_swizzle swizzle{ASTCENC_SWZ_R,ASTCENC_SWZ_G,ASTCENC_SWZ_B,ASTCENC_SWZ_A};
+ size_t rawOffset=0,encodedOffset=0;
+ unsigned w=width,h=height;
+ for(unsigned mip=0;mip<mips;mip++){
+  const auto rawBytes=textureLevelBytes(w,h,TextureStorage::Rgba8);
+  const auto encodedBytes=textureLevelBytes(w,h,storage);
+  void* slice=rgba.pixels.data()+rawOffset;
+  astcenc_image image{w,h,1,ASTCENC_TYPE_U8,&slice};
+  auto* destination=compressed.pixels.data()+encodedOffset;
+  if(astcenc_compress_image(context,&image,&swizzle,destination,encodedBytes,0)!=ASTCENC_SUCCESS||
+     astcenc_compress_reset(context)!=ASTCENC_SUCCESS)return std::nullopt;
+  {
+   Bytes checked(rawBytes);
+   void* output=checked.data();
+   astcenc_image decoded{w,h,1,ASTCENC_TYPE_U8,&output};
+   if(astcenc_decompress_image(context,destination,encodedBytes,&decoded,&swizzle,0)!=ASTCENC_SUCCESS||
+      astcenc_decompress_reset(context)!=ASTCENC_SUCCESS||
+      !qualityAccepts(static_cast<const uint8_t*>(slice),checked,use))return std::nullopt;
+  }
+  rawOffset+=rawBytes;encodedOffset+=encodedBytes;w=std::max(1u,w/2);h=std::max(1u,h/2);
+ }
+ return compressed;
+}
 }
 
-std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,bool flip,bool circle,float aspect,int fit){
+std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,bool flip,bool circle,float aspect,int fit,int block){
  const auto levels=textureMipCount(input.w,input.h);
  require(input.storage==TextureStorage::Rgba8&&input.w&&input.h&&input.mips&&input.mips<=levels&&
          input.pixels.size()==textureBytes(input.w,input.h,input.mips),"ASTC 输入纹理无效");
@@ -79,39 +114,20 @@ std::optional<Texture> encodeAstc(Texture input,bool roleLinear,TextureUse use,b
    offset+=bytes;w=std::max(1u,w/2);h=std::max(1u,h/2);ow=std::max(1u,ow/2);oh=std::max(1u,oh/2);
   }
  }else{rgba.pixels=std::move(input.pixels);}
- if(use==TextureUse::Exact)return rgba;
- const unsigned block=use==TextureUse::Color?6:4;
- const auto storage=block==6?TextureStorage::Astc6x6:TextureStorage::Astc4x4;
- Texture compressed{width,height,Bytes(textureBytes(width,height,mips,storage)),mips,rgba.color,storage};
- if(compressed.pixels.size()>=rgba.pixels.size())return rgba;
- astcenc_config config{};
- const auto profile=rgba.linear(roleLinear)?ASTCENC_PRF_LDR:ASTCENC_PRF_LDR_SRGB;
- const auto effort=use==TextureUse::Normal?ASTCENC_PRE_MEDIUM:ASTCENC_PRE_FAST;
- if(astcenc_config_init(profile,block,block,1,effort,0,&config)!=ASTCENC_SUCCESS)return rgba;
- astcenc_context* context=nullptr;
- if(astcenc_context_alloc(&config,1,&context,nullptr)!=ASTCENC_SUCCESS)return rgba;
- const std::unique_ptr<astcenc_context,decltype(&astcenc_context_free)> owner(context,astcenc_context_free);
- constexpr astcenc_swizzle swizzle{ASTCENC_SWZ_R,ASTCENC_SWZ_G,ASTCENC_SWZ_B,ASTCENC_SWZ_A};
- size_t rawOffset=0,encodedOffset=0;
- unsigned w=width,h=height;
- for(unsigned mip=0;mip<mips;mip++){
-  const auto rawBytes=textureLevelBytes(w,h,TextureStorage::Rgba8);
-  const auto encodedBytes=textureLevelBytes(w,h,storage);
-  void* slice=rgba.pixels.data()+rawOffset;
-  astcenc_image image{w,h,1,ASTCENC_TYPE_U8,&slice};
-  auto* destination=compressed.pixels.data()+encodedOffset;
-  if(astcenc_compress_image(context,&image,&swizzle,destination,encodedBytes,0)!=ASTCENC_SUCCESS||
-     astcenc_compress_reset(context)!=ASTCENC_SUCCESS)return rgba;
-  {
-   Bytes checked(rawBytes);
-   void* output=checked.data();
-   astcenc_image decoded{w,h,1,ASTCENC_TYPE_U8,&output};
-   if(astcenc_decompress_image(context,destination,encodedBytes,&decoded,&swizzle,0)!=ASTCENC_SUCCESS||
-      astcenc_decompress_reset(context)!=ASTCENC_SUCCESS||
-      !qualityAccepts(static_cast<const uint8_t*>(slice),checked,use))return rgba;
-  }
-  rawOffset+=rawBytes;encodedOffset+=encodedBytes;w=std::max(1u,w/2);h=std::max(1u,h/2);
+ if(use==TextureUse::Exact||block==0)return rgba;
+ const int baseline=use==TextureUse::Color?6:4;
+ if(block==-1)block=baseline;
+ auto storage=TextureStorage::Astc4x4;
+ for(unsigned i=unsigned(storage);i<=unsigned(TextureStorage::Astc12x12);i++){
+  if(textureBlockSide(TextureStorage(i))==unsigned(block)){storage=TextureStorage(i);break;}
  }
- return compressed;
+ require(textureBlockSide(storage)==unsigned(block),"无效的 ASTC 分块大小");
+ if(auto result=compress(rgba,roleLinear,use,storage))return result;
+ // For coarse blocks that fail the quality gate, try the original footprint
+ // before falling back to RGBA. Never relax the alpha or normal checks.
+ if(block>baseline){
+  if(auto result=compress(rgba,roleLinear,use,baseline==6?TextureStorage::Astc6x6:TextureStorage::Astc4x4))return result;
+ }
+ return rgba;
 }
 }

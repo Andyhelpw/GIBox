@@ -4744,6 +4744,21 @@ static void partialTextureTrial(){
  assert(compressed&&compressed->storage==TextureStorage::BC1&&compressed->pixels==Bytes(16,uint8_t('b'))&&compressed->mips==2);
  assert(astc[0].first->storage==TextureStorage::Astc6x6&&astc[1].first->storage==TextureStorage::Astc4x4);
  assert(astc[0].first->pixels.size()==32&&astc[1].first->mips==2);
+ // Mip offsets must follow the actual ASTC footprint, including non-aligned dimensions.
+ for(auto storage:{TextureStorage::Astc4x4,TextureStorage::Astc5x5,TextureStorage::Astc6x6,
+                   TextureStorage::Astc8x8,TextureStorage::Astc10x10,TextureStorage::Astc12x12}){
+  for(bool linear:{false,true}){
+   const auto format=uploadFormat(storage,linear);
+   const Bytes data(textureBytes(113,69,7,storage));
+   const SampledUpload input{data,113,69,7,format,VK_IMAGE_TYPE_2D,4,16};
+   uint64_t offset=0;
+   for(unsigned level=0;level<7;level++){
+    offset+=input.levelBytes(113>>level,69>>level);
+    assert(offset==textureBytes(113,69,level+1,storage));
+   }
+   assert(offset==data.size());
+  }
+ }
  write(dir+"/gpu/t-0-10.bin","truncated");
  const auto invalid=readSkinImages({sharedImages[0]},{VK_FORMAT_ASTC_6x6_SRGB_BLOCK})[0].first;
  assert(invalid&&invalid->storage==TextureStorage::Rgba8&&invalid->pixels==fallback->pixels);

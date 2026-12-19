@@ -224,7 +224,7 @@ void makeTexture(const std::string& file,const std::string& dir,const jint* opt,
  for(int mode=0;mode<modes;mode++){
   std::optional<ms::Texture> result;
   try{
-   result=ms::encodeAstc(mode+1==modes?std::move(*pixels):*pixels,linear,role,!model&&flip,circle,aspect,modes==1?-1:mode);
+   result=ms::encodeAstc(mode+1==modes?std::move(*pixels):*pixels,linear,role,!model&&flip,circle,aspect,modes==1?-1:mode,opt[9]);
   }catch(const std::exception&){continue;}
   if(!result)continue;
   if(result->storage==ms::TextureStorage::Rgba8&&(model||(!ui&&result->w==unsigned(meta[2])&&
@@ -238,8 +238,8 @@ void makeTexture(const std::string& file,const std::string& dir,const jint* opt,
 }
 API void JNICALL CONV(texture)(JNIEnv* e,jclass,jbyteArray from,jbyteArray to,jintArray options,jintArray metadata){
  try{
-  jint params[9],out[32]{};
-  e->GetIntArrayRegion(options,0,9,params);
+  jint params[10],out[32]{};
+  e->GetIntArrayRegion(options,0,10,params);
   if(e->ExceptionCheck())return;
   makeTexture(path(e,from),path(e,to),params,out);
   e->SetIntArrayRegion(metadata,0,32,out);

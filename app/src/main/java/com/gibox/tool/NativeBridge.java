@@ -25,9 +25,9 @@ public final class NativeBridge {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
         return packDdsBlocks(image);
     }
-    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit) {
+    static synchronized byte[] gpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int block) {
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
-        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit);
+        return encodeGpuTexture(image,dds,linear,color,role,flip,circle,aspect,fit,block);
     }
     static synchronized byte[] graphicsShader(String root,String source,String bundled,String managed,String libraries,int stage) {
         System.loadLibrary("gibox_shader");
@@ -89,5 +89,5 @@ public final class NativeBridge {
     private static native byte[] decodeDds(byte[] dds);
     private static native byte[] decodeModelDds(byte[] dds, boolean linear, int colorSpace);
     private static native byte[] packDdsBlocks(byte[] dds);
-    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit);
+    private static native byte[] encodeGpuTexture(byte[] image,boolean dds,boolean linear,int color,int role,boolean flip,boolean circle,float aspect,int fit,int block);
 }

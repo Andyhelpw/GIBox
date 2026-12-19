@@ -17,6 +17,7 @@ public final class ModelConverter {
         byte[] decode(byte[] image) throws Exception;
         default File cacheRoot(){return null;}
         default boolean gpuAllowed(){return false;}
+        default int compression(){return GpuTextures.DEFAULT_COMPRESSION;}
         default long availableBytes(){return Runtime.getRuntime().maxMemory();}
         default void background(){}
         default void convertFile(byte[] source,byte[] output,int[] options,int[] metadata)throws Exception{

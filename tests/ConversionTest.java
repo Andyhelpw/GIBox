@@ -36,6 +36,18 @@ public final class ConversionTest {
                 public File cacheRoot(){return cache;}
                 public byte[] decode(byte[] b){throw new AssertionError("used Java heap for image");}
             };
+            check(GpuTextures.astcBlock(GpuTextures.COLOR,GpuTextures.DEFAULT_COMPRESSION)==6);
+            check(GpuTextures.astcBlock(GpuTextures.NORMAL,GpuTextures.DEFAULT_COMPRESSION)==4);
+            check(GpuTextures.astcBlock(GpuTextures.UI,GpuTextures.DEFAULT_COMPRESSION)==4);
+            for(int role=0;role<=3;role++){
+                int prev=0;
+                for(int rate=0;rate<=100;rate++){
+                    int side=GpuTextures.astcBlock(role,rate);
+                    check(side>=prev&&side<=(role==GpuTextures.COLOR?12:6));
+                    check((side==0)==(role==GpuTextures.EXACT||rate==0));
+                    prev=side;
+                }
+            }
             List<Integer> progress=new ArrayList<>();
             List<String> stages=new ArrayList<>();
             ConversionProgress job=new ConversionProgress(2,(s,v)->{stages.add(s);progress.add(v);});
@@ -56,6 +68,27 @@ public final class ConversionTest {
             }
             ConversionTextures.Entry flipped=plan(a,true).prepare(decoder,null,0);
             check(flipped.hit&&!flipped.dir.equals(first.dir)&&flipped.m[13]==0);
+            class Configured implements ModelConverter.TextureDecoder {
+                int rate=50;
+                public boolean gpuAllowed(){return true;}
+                public int compression(){return rate;}
+                public File cacheRoot(){return cache;}
+                public byte[] decode(byte[] data){throw new AssertionError();}
+                public void convertFile(byte[] source,byte[] target,int[] opts,int[] meta)throws Exception{
+                    check(opts[9]==GpuTextures.astcBlock(GpuTextures.COLOR,rate));
+                    ConversionIO.texture(source,target,opts,meta);
+                }
+            }
+            Configured configured=new Configured();
+            ConversionTextures.Entry standard=plan(a,false).prepare(configured,null,0);
+            configured.rate=100;
+            ConversionTextures.Entry coarse=plan(a,false).prepare(configured,null,0);
+            check(!coarse.hit&&!coarse.dir.equals(standard.dir));
+            configured.rate=0;
+            check(plan(a,false).prepare(configured,null,0).dir.equals(first.dir));
+            configured.rate=GpuTextures.DEFAULT_COMPRESSION;
+            ConversionTextures.Entry reset=plan(a,false).prepare(configured,null,0);
+            check(reset.hit&&reset.dir.equals(standard.dir));
             long stamp=b.lastModified();
             dds.put(154,(byte)1);Files.write(b.toPath(),dds.array());check(b.setLastModified(stamp));
             check(!Control.sameAsset(a,()->new FileInputStream(b)));

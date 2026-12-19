@@ -2959,7 +2959,11 @@ VkFormat uploadFormat(ms::TextureStorage storage,bool linear){
   case Format::BC6S:return VK_FORMAT_BC6H_SFLOAT_BLOCK;
   case Format::BC7:return linear?VK_FORMAT_BC7_UNORM_BLOCK:VK_FORMAT_BC7_SRGB_BLOCK;
   case Format::Astc4x4:return linear?VK_FORMAT_ASTC_4x4_UNORM_BLOCK:VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+  case Format::Astc5x5:return linear?VK_FORMAT_ASTC_5x5_UNORM_BLOCK:VK_FORMAT_ASTC_5x5_SRGB_BLOCK;
   case Format::Astc6x6:return linear?VK_FORMAT_ASTC_6x6_UNORM_BLOCK:VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+  case Format::Astc8x8:return linear?VK_FORMAT_ASTC_8x8_UNORM_BLOCK:VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
+  case Format::Astc10x10:return linear?VK_FORMAT_ASTC_10x10_UNORM_BLOCK:VK_FORMAT_ASTC_10x10_SRGB_BLOCK;
+  case Format::Astc12x12:return linear?VK_FORMAT_ASTC_12x12_UNORM_BLOCK:VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
  }
  return VK_FORMAT_UNDEFINED;
 }
@@ -2974,7 +2978,11 @@ const char* uploadFormatName(VkFormat format){
   GIBOX_TEXTURE_FORMAT(BC6H_UFLOAT_BLOCK) GIBOX_TEXTURE_FORMAT(BC6H_SFLOAT_BLOCK)
   GIBOX_TEXTURE_FORMAT(BC7_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(BC7_SRGB_BLOCK)
   GIBOX_TEXTURE_FORMAT(ASTC_4x4_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_4x4_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_5x5_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_5x5_SRGB_BLOCK)
   GIBOX_TEXTURE_FORMAT(ASTC_6x6_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_6x6_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_8x8_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_8x8_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_10x10_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_10x10_SRGB_BLOCK)
+  GIBOX_TEXTURE_FORMAT(ASTC_12x12_UNORM_BLOCK) GIBOX_TEXTURE_FORMAT(ASTC_12x12_SRGB_BLOCK)
   default:return "UNDEFINED";
  }
 #undef GIBOX_TEXTURE_FORMAT
@@ -3022,7 +3030,9 @@ struct SampledUpload {
  VkImageType type=VK_IMAGE_TYPE_2D;
  unsigned texelBytes=4,blockBytes=0;
  uint64_t levelBytes(unsigned width,unsigned height)const{
-  return blockBytes?uint64_t((width+3)/4)*((height+3)/4)*blockBytes:uint64_t(width)*height*texelBytes;
+  if(!blockBytes)return uint64_t(width)*height*texelBytes;
+  const auto block=imageBlock(format);
+  return uint64_t((width+block[0]-1)/block[0])*((height+block[1]-1)/block[1])*blockBytes;
  }
 };
 bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& u,
@@ -3056,6 +3066,7 @@ bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& 
    VkBufferImageCopy copy{};copy.bufferOffset=size;copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,level,0,1};copy.imageExtent={w,h,1};
    regions[i].push_back(copy);size+=p.levelBytes(w,h);w=std::max(w/2,1u);h=std::max(h/2,1u);
   }
+  if(size-regions[i].front().bufferOffset!=p.pixels.size())return false;
  }
  const ::VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,nullptr,0,size,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_SHARING_MODE_EXCLUSIVE,0,nullptr};
  if(upCreateBuffer.load()(d,&b,nullptr,&u.staging)!=VK_SUCCESS){u.staging={};return false;}
@@ -4530,7 +4541,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
    }
   };
   if(bc){formats(ms::TextureStorage::BC1,ms::TextureStorage::BC7);}
-  if(astc){formats(ms::TextureStorage::Astc4x4,ms::TextureStorage::Astc6x6);}
+  if(astc){formats(ms::TextureStorage::Astc4x4,ms::TextureStorage::Astc12x12);}
   upGetPhysicalDeviceMemoryProperties.load()(p,&u.memory);
   device.budget.heap=uploadHeap(u.memory);
   device.budget.driver=supportsMemoryBudget(p,properties.apiVersion);
