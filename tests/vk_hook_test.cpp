@@ -20,6 +20,79 @@ static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFF
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void imageArgumentTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string source=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %a DescriptorSet 0
+OpDecorate %a Binding 3
+OpDecorate %b DescriptorSet 0
+OpDecorate %b Binding 9
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%coord = OpTypeVector %int 2
+%vec = OpTypeVector %float 4
+%img = OpTypeImage %float 2D 0 0 0 1 Unknown
+%fn = OpTypeFunction %void
+%helper = OpTypeFunction %vec %img
+%ptr = OpTypePointer UniformConstant %img
+%output = OpTypePointer Output %vec
+%local = OpTypePointer Function %vec
+%zero = OpConstant %int 0
+%uv = OpConstantComposite %coord %zero %zero
+%a = OpVariable %ptr UniformConstant
+%b = OpVariable %ptr UniformConstant
+%out = OpVariable %output Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%x = OpLoad %img %a
+%y = OpLoad %img %b
+%first = OpFunctionCall %vec %wrap %x
+%second = OpFunctionCall %vec %wrap %y
+%sum = OpFAdd %vec %first %second
+OpStore %out %sum
+OpReturn
+OpFunctionEnd
+%wrap = OpFunction %vec None %helper
+%arg = OpFunctionParameter %img
+%wrapper = OpLabel
+%alias = OpCopyObject %img %arg
+%result = OpFunctionCall %vec %fetch %alias
+OpReturnValue %result
+OpFunctionEnd
+%fetch = OpFunction %vec None %helper
+%texture = OpFunctionParameter %img
+%read = OpLabel
+%temp = OpVariable %local Function
+%copy = OpCopyObject %img %texture
+%pixel = OpImageFetch %vec %copy %uv Lod %zero
+OpStore %temp %pixel
+OpReturnValue %pixel
+OpFunctionEnd
+)spv";
+ std::vector<uint32_t> code;
+ assert(tools.Assemble(source,&code)&&tools.Validate(code));
+ const auto raw=code;
+ constexpr auto stage=VK_SHADER_STAGE_FRAGMENT_BIT;
+ customShader::normalizeShaderArguments(code,stage);
+ assert(code!=raw&&tools.Validate(code));
+ const auto iface=customShader::reflect(code,"main",stage);
+ assert(iface.resources.size()==2&&iface.resources.count({0,3})&&iface.resources.count({0,9}));
+ const auto normalized=code;
+ customShader::normalizeShaderArguments(code,stage);assert(normalized==code);
+ auto unknown=source;
+ unknown.replace(unknown.find("OpLoad %img %a"),std::strlen("OpLoad %img %a"),"OpUndef %img");
+ assert(tools.Assemble(unknown,&code));
+ bool rejected=false;
+ try{customShader::normalizeShaderArguments(code,stage);}catch(const std::runtime_error&){rejected=true;}
+ assert(rejected);
+ std::cout<<"Vulkan image parameters: PASS (multiple sources, forwarded arguments, reflection, unknown origin)\n";
+}
 static void publicShaderProofTrial(){
  using namespace ms::vkshader::evidence;
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
@@ -5667,6 +5740,14 @@ static void immutableIniParamsTrial(){
  assert(!bind()&&dev.shaders.parameterSnapshots.size()==2);
  issued.shaderParams[{1,'x'}]=.5f;
  assert(bind()&&view==first.gpu.view);
+ assert(!bindImageSnapshot(dev,command,{},view,reason));
+ auto& blank=dev.shaders.parameterSnapshots.at({});
+ blank.gpu.view=fake<VkImageView>(10082);blank.lease=std::make_shared<char>(0);
+ dev.upload.initializingResource=blank.lease;
+ assert(!bindImageSnapshot(dev,command,{},view,reason));
+ dev.upload.initializingResource.reset();
+ assert(bindImageSnapshot(dev,command,{},view,reason)&&view==blank.gpu.view&&command.attachmentPins.count(blank.lease));
+ assert(bind()&&view==first.gpu.view);
  std::cout<<"Vulkan cross-CB IniParams: PASS (same-width snapshots isolated, fence and recording lease, no inline upload)\n";
 }
 static void skinSubmissionTrial(){
@@ -6458,7 +6539,7 @@ int main(){
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- publicShaderProofTrial();vertexRegexModuleTrial();
+ imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();

@@ -239,6 +239,89 @@ inline void useTypedBufferViewFormats(std::vector<uint32_t>& code){
   at+=words;
  }
 }
+// Some mobile compilers crash while lowering a by-value image argument.
+// Keep the descriptor identity at the call site and load it in the callee.
+// This runs on imported modules before reflection, including cached packages.
+inline void normalizeShaderArguments(std::vector<uint32_t>& code,VkShaderStageFlagBits stage){
+ std::set<uint32_t> opaque;
+ bool needed=false;
+ for(size_t i=5;i<code.size();){
+  const unsigned n=code[i]>>16,op=code[i]&65535;
+  require(n&&n<=code.size()-i,"SPIR-V 参数指令长度无效");
+  if(n>=2&&(op==SpvOpTypeImage||op==SpvOpTypeSampler||op==SpvOpTypeSampledImage))opaque.insert(code[i+1]);
+  if(op==SpvOpFunctionParameter&&n==3&&opaque.count(code[i+1])){needed=true;break;}
+  i+=n;
+ }
+ if(!needed)return;
+ const auto execution=stage==VK_SHADER_STAGE_VERTEX_BIT?SpvExecutionModelVertex:
+                      stage==VK_SHADER_STAGE_FRAGMENT_BIT?SpvExecutionModelFragment:SpvExecutionModelGLCompute;
+ regex::Module module(code,"main",execution);
+ const auto& ops=module.instructions;
+ std::map<uint32_t,uint32_t> pointers,globals,origins;
+ std::map<std::vector<uint32_t>,uint32_t> types;
+ for(size_t i=module.types;i<module.function;++i){
+  const auto& x=ops[i];
+  if(x.is(SpvOpTypePointer,4)&&x[2]==SpvStorageClassUniformConstant&&opaque.count(x[3]))pointers[x[3]]=x[1];
+  if(x.is(SpvOpVariable,4)&&x[3]==SpvStorageClassUniformConstant)globals[x[2]]=x[1];
+  if((x[0]&65535)==SpvOpTypeFunction&&x.length>=3)types.emplace(std::vector<uint32_t>(x.words+2,x.words+x.length),x[1]);
+ }
+ regex::Module::Replacements edits;
+ regex::Module::Insertions after;
+ std::vector<uint32_t> declarations;
+ std::map<uint32_t,std::vector<unsigned>> arguments;
+ for(size_t i=module.function;i<ops.size();++i){
+  const auto& fn=ops[i];
+  if(!fn.is(SpvOpFunction,5))continue;
+  std::vector<uint32_t> signature{fn[1]},loads;
+  size_t j=i+1;
+  for(;j<ops.size()&&ops[j].is(SpvOpFunctionParameter,3);++j){
+   const auto& param=ops[j];
+   if(!opaque.count(param[1])){signature.push_back(param[1]);continue;}
+   const auto ptr=pointers.find(param[1]);
+   require(ptr!=pointers.end(),"Shader 纹理参数缺少 UniformConstant 指针类型");
+   arguments[fn[2]].push_back(unsigned(signature.size()+3));
+   signature.push_back(ptr->second);
+   const auto id=module.bounds++;
+   edits[{j,1}]=ptr->second;edits[{j,2}]=id;
+   origins[param[2]]=id;
+   loads.insert(loads.end(),{(4u<<16)|SpvOpLoad,param[1],param[2],id});
+  }
+  if(loads.empty())continue;
+  require(j<ops.size()&&ops[j].is(SpvOpLabel,2),"Shader 纹理参数缺少函数入口");
+  while(j+1<ops.size()){
+   const auto op=ops[j+1][0]&65535;
+   if(op!=SpvOpVariable&&op!=SpvOpLine&&op!=SpvOpNoLine)break;
+   ++j;
+  }
+  after.emplace(j,std::move(loads));
+  const auto [type,added]=types.try_emplace(signature,module.bounds);
+  if(added){
+   ++module.bounds;
+   declarations.insert(declarations.end(),{(uint32_t(signature.size()+2)<<16)|SpvOpTypeFunction,type->second});
+   declarations.insert(declarations.end(),signature.begin(),signature.end());
+  }
+  edits[{i,4}]=type->second;
+ }
+ for(size_t i=module.function;i<ops.size();++i){
+  const auto& x=ops[i];
+  if(x.is(SpvOpLoad,4)&&opaque.count(x[1])){
+   const auto global=globals.find(x[3]);
+   const auto ptr=pointers.find(x[1]);
+   if(global!=globals.end()&&ptr!=pointers.end()&&global->second==ptr->second)origins[x[2]]=x[3];
+  }
+  if(x.is(SpvOpCopyObject,4)&&origins.count(x[3]))origins[x[2]]=origins.at(x[3]);
+  if((x[0]&65535)!=SpvOpFunctionCall)continue;
+  const auto call=arguments.find(x[3]);
+  if(call==arguments.end())continue;
+  for(auto operand:call->second){
+   const auto origin=origins.find(x[operand]);
+   require(origin!=origins.end(),"Shader 纹理参数来源不确定，保留原版绘制");
+   edits[{i,operand}]=origin->second;
+  }
+ }
+ require(!arguments.empty(),"Shader 纹理参数布局无法验证");
+ code=module.rewrite({},declarations,{},after,edits);
+}
 struct Blend {
  struct Factors {VkBlendOp op;VkBlendFactor src,dst;};
  std::optional<Factors> color,alpha;

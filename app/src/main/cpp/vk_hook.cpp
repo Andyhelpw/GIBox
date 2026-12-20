@@ -3491,29 +3491,34 @@ void serviceParameterImage(VkDevice device,VkQueue queue,uint32_t family,TintDev
   width=shader.parameterImageRequests.extract(shader.parameterImageRequests.begin()).value();
  }else{
   snapshot=shader.parameterSnapshotRequests.extract(shader.parameterSnapshotRequests.begin()).value();
-  width=unsigned(snapshot->size()/16);
+  width=snapshot->empty()?1u:unsigned(snapshot->size()/16);
  }
  auto& image=snapshot?shader.parameterSnapshots.at(*snapshot):shader.parameterImages.at(width);
  if(dev.renderFrame-image.usedFrame>120)return;
  image.retryAt=upload.clock+8;
- constexpr auto format=VK_FORMAT_R32G32B32A32_SFLOAT;
+ // IniParams always contains at least one float4. The empty snapshot key
+ // denotes the shared transparent texel for unbound Present color inputs.
+ const bool transparent=snapshot&&snapshot->empty();
+ const auto format=transparent?VK_FORMAT_R8G8B8A8_UNORM:VK_FORMAT_R32G32B32A32_SFLOAT;
+ const auto type=transparent?VK_IMAGE_TYPE_2D:VK_IMAGE_TYPE_1D;
  VkImageFormatProperties properties{};
  const auto supported=upGetPhysicalDeviceImageFormatProperties.load();
  if(!supported||!shader.physical||
-    supported(shader.physical,format,VK_IMAGE_TYPE_1D,VK_IMAGE_TILING_OPTIMAL,
+    supported(shader.physical,format,type,VK_IMAGE_TILING_OPTIMAL,
               VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,0,&properties)!=VK_SUCCESS){
+  if(transparent){image.retryAt=~uint64_t{};return;}
   shader.parameterImagesUnsupported=true;shader.parameterImageRequests.clear();shader.parameterSnapshotRequests.clear();return;
  }
  if(width>properties.maxExtent.width)return;
  const auto used=skinBytes(dev)+dev.temporaryImageBytes+upload.imageBytes;
  if(used>=dev.budget.limit)return;
  const auto budget=dev.budget.remaining(used);
- const ms::Bytes zero(snapshot?0:size_t(width)*16);
+ const ms::Bytes zero(transparent?4:snapshot?0:size_t(width)*16);
  const auto lease=std::make_shared<const char>(0);
  if(!snapshot&&!makeSkinBuffer(device,upload,image.staging,zero.size(),
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,budget))return;
  TextureUpload batch;batch.memory=upload.memory;
- const std::vector<SampledUpload> sources{{snapshot?*snapshot:zero,width,1,1,format,VK_IMAGE_TYPE_1D,16}};
+ const std::vector<SampledUpload> sources{{snapshot&&!transparent?*snapshot:zero,width,1,1,format,type,transparent?4u:16u}};
  if(!stageSampledImages(device,queue,family,batch,sources,budget-image.staging.allocation)){
   releaseUpload(device,batch);releaseSkinBuffer(device,image.staging);return;
  }
@@ -11330,6 +11335,25 @@ bool bindTexelBuffer(TintDevice& device,TintCmd& command,const ShaderResourceAss
  command.pinBuffer(buffer);
  return true;
 }
+bool bindImageSnapshot(TintDevice& device,TintCmd& command,ms::Bytes data,VkImageView& view,std::string& reason){
+ auto& shader=device.shaders;
+ const bool transparent=data.empty();
+ const auto found=shader.parameterSnapshots.lower_bound(data);
+ if(!transparent&&(found==shader.parameterSnapshots.end()||found->first!=data)&&
+    shader.parameterSnapshots.size()>=16+shader.parameterSnapshots.count({})){
+  reason="Vulkan IniParams 只读快照缓存暂满";return false;
+ }
+ const auto row=shader.parameterSnapshots.try_emplace(found,std::move(data));
+ auto& image=row->second;
+ image.usedFrame=device.renderFrame;
+ if(!image.gpu.view||device.upload.initializingResource==image.lease){
+  if(!image.gpu.view&&image.retryAt<=device.upload.clock){shader.parameterSnapshotRequests.insert(&row->first);}
+  reason=transparent?"Present 透明占位纹理正在准备":"Vulkan IniParams 只读快照正在准备";return false;
+ }
+ view=image.gpu.view;
+ command.attachmentPins.insert(image.lease);
+ return true;
+}
 bool bindIniParams(TintDevice& device,TintCmd& command,const migoto::IssuedDraw& issued,
                    VkImageView& view,std::optional<ParameterUpdate>& update,std::string& reason,bool immutable=false){
  auto& shader=device.shaders;
@@ -11348,22 +11372,7 @@ bool bindIniParams(TintDevice& device,TintCmd& command,const migoto::IssuedDraw&
   const auto lane=components.find(component);
   if(index>=0&&lane<4){std::memcpy(data.data()+index*16+lane*4,&value,sizeof value);}
  }
- if(immutable){
-  const auto found=shader.parameterSnapshots.lower_bound(data);
-  if((found==shader.parameterSnapshots.end()||found->first!=data)&&shader.parameterSnapshots.size()>=16){
-   reason="Vulkan IniParams 只读快照缓存暂满";return false;
-  }
-  const auto row=shader.parameterSnapshots.try_emplace(found,std::move(data));
-  auto& image=row->second;
-  image.usedFrame=device.renderFrame;
-  if(!image.gpu.view||device.upload.initializingResource==image.lease){
-   if(!image.gpu.view&&image.retryAt<=device.upload.clock){shader.parameterSnapshotRequests.insert(&row->first);}
-   reason="Vulkan IniParams 只读快照正在准备";return false;
-  }
-  view=image.gpu.view;
-  command.attachmentPins.insert(image.lease);
-  return true;
- }
+ if(immutable)return bindImageSnapshot(device,command,std::move(data),view,reason);
  if(!shader.parameterImages.count(width)&&shader.parameterImages.size()>=32){
   reason="Vulkan IniParams 图像缓存暂满";return false;
  }
@@ -13038,6 +13047,15 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
       (ref.kind==migoto::Ref::None||(ref.kind==migoto::Ref::Mod&&assets.parameterBuffers.count(ref.resource)))){
     if(preferSnapshot&&bindIniParams(device,bind,draw,view,extra.parameters,reason,true))continue;
     if(!bindIniParams(device,bind,draw,view,extra.parameters,reason))return false;
+    continue;
+   }
+   // A standalone UI shader may draw a solid panel and a textured label
+   // with the same pipeline. Vulkan still needs a valid sampled descriptor.
+   if(bind.isolatedPass&&bind.isolatedPass->independent&&bind.isolatedPass->independent->layout.standaloneExtent[0]&&
+      (ref.kind==migoto::Ref::None||ref.kind==migoto::Ref::Null)&&type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&
+      row.resource.dimension==SpvDim2D&&!row.resource.arrayed&&!row.resource.multisampled&&!row.resource.depth&&
+      row.resource.sampledScalar==VK_FORMAT_R32_SFLOAT){
+    if(!bindImageSnapshot(device,bind,{},view,reason))return false;
     continue;
    }
    if(ref.kind==migoto::Ref::Attachment){
@@ -16327,6 +16345,7 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
    module->code.resize(bytes/4);std::memcpy(module->code.data(),input.data(),bytes);
    const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
    customShader::useTypedBufferViewFormats(module->code);
+   customShader::normalizeShaderArguments(module->code,kind);
    module->bindings=customShader::reflect(module->code,"main",kind);
    module->positiveViewport=stage=="vs"&&row.at("positiveViewport").type==Json::Bool&&row.at("positiveViewport").boolean;
    require(result.emplace(std::make_pair(section,stage),std::move(module)).second,"SPIR-V 阶段重复");
