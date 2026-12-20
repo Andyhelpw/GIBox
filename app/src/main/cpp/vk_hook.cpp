@@ -15349,7 +15349,7 @@ bool bTo(uintptr_t from,uintptr_t to,uint32_t& out){int64_t d=int64_t(to)-int64_
 // the entire frame is balanced and the return value passes through untouched.
 struct LoaderEntry {
  uintptr_t address=0,site=0,target=0;
-  std::array<uint32_t,6> words{};
+  std::array<uint32_t,7> words{};
  size_t count=0;
  bool framed=false;
  const char* layout="unsupported";
@@ -15367,18 +15367,28 @@ struct LoaderEntry {
   else if(isLanding(words[0])&&isB(words[1])){layout="landing-b";index=1;}
   else {
    // Android 13 / some Qualcomm libvulkan builds authenticate the link register
-   // before the usual frame: paciasp / stp x29,x30 / mov x29,sp / bl / ldp / ret.
-   // Skip the optional landing prefix when checking the frame shape.
+   // before the usual frame: paciasp / stp x29,x30 / mov x29,sp / bl / ldp /
+   // autiasp / ret. Skip the optional landing prefix when checking the shape.
    const size_t frame=isLanding(words[0])?1:0;
    if(available<3){layout="frame-truncated";return;}
    if(words[frame]==0xa9bf7bfdu&&words[frame+1]==0x910003fdu){
-    const size_t needed=frame+5;
-    if(available<needed){layout="frame-truncated";return;}
-    count=needed;
-    std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,(needed-3)*4);
+    const size_t fixed=frame+5;
+    if(available<fixed){layout="frame-truncated";return;}
+    count=fixed;
+    std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,(count-3)*4);
     if((words[frame+2]&0xfc000000u)!=0x94000000u){layout="frame-call-mismatch";return;}
-    if(words[frame+3]!=0xa8c17bfdu||words[frame+4]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
-    index=frame+2;framed=true;layout=frame?"landing-frame-bl":"frame-bl";
+    if(words[frame+3]!=0xa8c17bfdu){layout="frame-return-mismatch";return;}
+    bool authenticated=false;
+    if(words[frame+4]==0xd50323bfu||words[frame+4]==0xd50323ffu){
+     authenticated=true;
+     const size_t needed=frame+6;
+     if(available<needed){layout="frame-truncated";return;}
+     count=needed;
+     std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,(count-3)*4);
+     if(words[frame+5]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+    }else if(words[frame+4]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+    index=frame+2;framed=true;
+    layout=frame?(authenticated?"landing-frame-aut-bl":"landing-frame-bl"):(authenticated?"frame-aut-bl":"frame-bl");
    }else return;
   }
   const uintptr_t branch=address+4*index;
