@@ -1888,8 +1888,13 @@ public:
    call.windowCall=windowCall;call.recording=ticket;
   }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
+  evidenceBindingsLocked(call,compute,fill,false);
+  return true;
+ }
+ void evidenceBindingsLocked(EvidenceCall& call,bool compute,bool fill,bool matched){
   call.bindings.clear();
-  if(found==commands.end())return true;
+  const auto found=commands.find(call.command);
+  if(found==commands.end())return;
   const auto& state=found->second;
   const auto add=[&](const ResourceSlot& slot,ResourceBinding binding){
    if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
@@ -1900,7 +1905,7 @@ public:
     if(binding.size>available)return;
    }
    EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
-   if(publicAudit.enabled&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
+   if((matched||publicAudit.enabled)&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
     const auto& set=(compute?state.compute:state.graphics).sets.at(slot.set);
     item.set=set.handle;item.setGeneration=set.generation;
     if(auto dyn=set.offsets.find({slot.binding,slot.element});dyn!=set.offsets.end())item.dynamic=dyn->second;
@@ -1985,7 +1990,6 @@ public:
     if(call.bindings.size()>=32)break;
    }
   }
-  return true;
  }
  void noteEvidence(ShaderDrawSample sample){
   std::lock_guard<std::mutex> lock(m);
@@ -2458,12 +2462,24 @@ public:
   std::lock_guard<std::mutex> lock(m);
   std::vector<SkinLayoutMiss> out;out.swap(skinLayoutMisses);return out;
  }
- void noteShaderDraw(ShaderDrawSample sample){
+ void noteShaderDraw(ShaderDrawSample sample,EvidenceCall call={}){
   constexpr size_t maxBytes=8u<<20;
   std::lock_guard<std::mutex> lock(m);
   const auto words=(sample.fragment?sample.fragment->size():0)+(sample.vertex?sample.vertex->size():0);
   const auto bytes=words*sizeof(uint32_t);
   if(shaderDrawCount>=maxShaderDrawSamples||bytes>maxBytes-shaderDrawBytes)return;
+  // The broad scene window may be over before the first matching skin.
+  // Attach the exact recorded bindings to its bounded module sample. Only
+  // command-visible bytes are known here, never a later mapped snapshot.
+  if(inspectShaders&&!publicAudit.enabled&&call.command&&call.pipeline){
+   const auto cmd=commands.find(call.command);
+   if(cmd!=commands.end()&&cmd->second.graphics.pipeline==call.pipeline){
+    call.atUs=evidenceNow();
+    call.window=std::make_shared<EvidenceWindow>(EvidenceWindow{"matched-draw",call.atUs,call.atUs});
+    evidenceBindingsLocked(call,false,false,true);
+    sample.evidence=std::move(call);
+   }
+  }
   shaderDrawSamples.push_back(std::move(sample));
   ++shaderDrawCount;shaderDrawBytes+=bytes;
  }

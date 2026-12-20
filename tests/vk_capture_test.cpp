@@ -564,6 +564,28 @@ int main(){
   mapped.beginCommands(1);
   assert(mapped.skinInput(1,1,40,true,40).hash!=tail.hash);
  }
+ {Tracker matched;matched.hotReload=true;matched.inspectShaders=true;
+  const uint32_t values[]={7,11,13,17};
+  matched.created(31,sizeof values,0x12);matched.allocatedDedicatedBuffer(32,31);matched.bound(31,32,0);
+  matched.descriptorLayout(33,{},{{0,1}});matched.descriptorAllocated(34,35,33);
+  matched.pipelineCreated(36,37,{});
+  const uint64_t set=34;
+  matched.descriptorWrite(set,0,0,{ResourceKind::Constant,31,4,8});
+  matched.bindPipeline(40,false,36);matched.bindDescriptors(40,false,37,0,&set,1,nullptr,0);
+  matched.updated(40,31,0,sizeof values,values);
+  EvidenceCall call{};call.kind=EvidenceCall::DrawIndexed;call.command=40;call.pipeline=36;call.arguments={9,1,3};
+  matched.noteShaderDraw({},call);
+  matched.updated(40,31,4,8,nullptr);
+  matched.noteShaderDraw({},call);
+  call.pipeline=38;matched.noteShaderDraw({},call);
+  const auto samples=matched.takeShaderDraws();
+  assert(samples.size()==3&&samples[0].evidence&&samples[1].evidence&&!samples[2].evidence);
+  const auto& first=*samples[0].evidence;
+  assert(first.window->label=="matched-draw"&&first.arguments[2]==3&&first.bindings.size()==1);
+  const auto& source=first.bindings.front();
+  assert(source.set==34&&source.words.size()==2&&source.words[0]==11&&source.words[1]==13);
+  assert(samples[1].evidence->bindings.front().words.empty());
+ }
  {Tracker audit;audit.hotReload=true;audit.publicAudit.enabled=true;audit.inspectShaders=true;
   uint32_t data[]={0,1,2,3};
   audit.created(31,sizeof data,0x10);audit.bound(31,32,0);

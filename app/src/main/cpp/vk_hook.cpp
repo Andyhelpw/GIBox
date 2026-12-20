@@ -15058,7 +15058,8 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  report(result.unsupported);
  return result;
 }
-void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::SkinHit hit){
+void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::SkinHit hit,
+                       VkCommandBuffer command={},const std::optional<migoto::DrawArguments>& args={}){
  if(shaders.reportedDraws.size()>=ms::vkcap::Tracker::maxShaderDrawSamples||
     !shaders.reportedDraws.emplace(pipeline,hit.profile,hit.slot).second)return;
  ms::vkcap::ShaderDrawSample sample;
@@ -15077,7 +15078,13 @@ void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::S
   sample.subpass=recipe.state.subpass;
   if(recipe.layout){sample.setCount=recipe.layout->sets.size();}
  }
- T().noteShaderDraw(std::move(sample));
+ ms::vkcap::EvidenceCall call{};
+ if(command&&args&&args->indexed){
+  call.kind=ms::vkcap::EvidenceCall::DrawIndexed;
+  call.command=gpuHandle(command);call.pipeline=gpuHandle(pipeline);
+  call.arguments={args->count,args->instances,args->first,uint32_t(args->baseVertex),args->firstInstance,0};
+ }
+ T().noteShaderDraw(std::move(sample),std::move(call));
 }
 void reportSkinIni(SkinLogic* logic,unsigned profile,const std::string& reason){
  if(logic&&logic->unsupportedCommands.size()<32&&logic->unsupportedCommands.insert(reason).second){
@@ -15221,7 +15228,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     auto& logic=skinLogicFor(d,profile);
     syncSkinLogic(logic,profile,shared.profile);
    }
-   if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
+   if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared,c,callerGeometry);}
    const bool live=liveLogic(profile)&&shared.slot<profile.logicPasses.size()&&profile.logicPasses[shared.slot].pass;
    if(shared.emptySegmentOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
    if(profile.logic&&profile.logic->driven&&!live)return;
