@@ -1885,6 +1885,12 @@ static void attachmentTargetTrial(){
  builder.destroyPipeline=+[](VkDevice,VkPipeline,const VkAllocationCallbacks*){};
  const auto pipeline=customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);
  assert(pipeline.handle==fake<VkPipeline>(9676)&&pipeline.reason.empty());
+ shader->state.depthTouched=true;shader->state.depthEnable=false;
+ auto offscreenDepth=[&](){return customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);};
+ assert(offscreenDepth().handle==fake<VkPipeline>(9676));
+ shader->state.depthEnable=true;
+ assert(!offscreenDepth().handle);
+ shader->state.depthEnable.reset();shader->state.depthTouched=false;
  auto stencilTarget=targetLayout;
  stencilTarget.layout.formats.depth=stencilTarget.layout.formats.stencil=VK_FORMAT_D24_UNORM_S8_UINT;
  builder.properties=+[](VkPhysicalDevice,VkPhysicalDeviceProperties* properties){

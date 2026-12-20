@@ -1049,7 +1049,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   const bool hasDepth=formats.depth!=VK_FORMAT_UNDEFINED,hasStencil=formats.stencil!=VK_FORMAT_UNDEFINED;
   const bool depthState=target?(hasDepth||hasStencil):game.depthPresent;
   bool blendOverride=false;
-  bool depthOverride=false;
+  bool depthOverride=false,explicitDepthOff=false;
   const auto dynamic=[&](std::initializer_list<VkDynamicState> states){
    for(const auto state:states)if(std::find(game.dynamicStates.begin(),game.dynamicStates.end(),state)!=game.dynamicStates.end())return true;
    return false;
@@ -1130,11 +1130,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     if(!s.depthMerge||s.stencilRef)
      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
     if(!s.depthMerge){
+     explicitDepthOff=false;
      depth.depthTestEnable=VK_TRUE;depth.depthWriteEnable=VK_TRUE;depth.depthCompareOp=VK_COMPARE_OP_LESS;
      depth.stencilTestEnable=VK_FALSE;depth.depthBoundsTestEnable=VK_FALSE;
      depth.front=depth.back={VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_COMPARE_OP_ALWAYS,255,255,0};
     }
-    if(s.depthEnable){depth.depthTestEnable=*s.depthEnable;}
+    if(s.depthEnable){depth.depthTestEnable=*s.depthEnable;explicitDepthOff=!*s.depthEnable;}
     if(s.depthWrite){depth.depthWriteEnable=*s.depthWrite;}
     if(s.depthCompare){depth.depthCompareOp=*s.depthCompare;}
     if(s.stencilEnable){depth.stencilTestEnable=*s.stencilEnable;}
@@ -1223,6 +1224,8 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   if(target){
    const auto readOnly=target->layout.readOnlyAspects;
+   // Evaluate the write mask after merging the full shader stack. A disabled test never writes depth.
+   if(explicitDepthOff){depth.depthWriteEnable=VK_FALSE;}
    require(!(readOnly&VK_IMAGE_ASPECT_DEPTH_BIT)||!depth.depthWriteEnable,
            "离屏管线将写入只读深度附件");
    if((readOnly&VK_IMAGE_ASPECT_STENCIL_BIT)&&depth.stencilTestEnable){
