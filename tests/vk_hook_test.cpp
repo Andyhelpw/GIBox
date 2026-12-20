@@ -421,6 +421,39 @@ OpFunctionEnd
    if(effect==CompositionFallback){assert(!fragment.resources.count({2,paramsBinding}));}
   }
  };
+ {
+  const auto checkCoverage=[&](std::string source,bool expected){
+   std::vector<uint32_t> original;
+   assert(validator.Assemble(source,&original)&&validator.Validate(original));
+   auto result=Patch(original,"main").preserveDiffuseCoverage();
+   if(!expected){assert(result.empty());return;}
+   assert(result.size()==original.size()&&validator.Validate(result));
+   size_t edits=0;
+   for(size_t i=0;i<result.size();++i)edits+=result[i]!=original[i];
+   assert(edits==1&&Patch(result,"main").preserveDiffuseCoverage().empty());
+  };
+  checkCoverage(fragment,true);
+  auto foreign=fragment;
+  foreign.replace(foreign.find("_MainTexAlphaCutoff"),19,"_OtherCutoff");
+  checkCoverage(foreign,false);
+  auto red=fragment;
+  red.replace(red.find("%pixel %c3"),10,"%pixel %c1");
+  checkCoverage(red,false);
+  auto reversed=fragment;
+  reversed.replace(reversed.find("%hidden %discard %visible"),25,"%hidden %visible %discard");
+  checkCoverage(reversed,false);
+  ms::vkhook::DiffuseCoverage image{16,16,ms::Bytes(16*16*4)};
+  for(unsigned i=0;i<256;i++)image.pixels[i*4]=uint8_t(32+i%160);
+  assert(!image.sparse());
+  image.pixels[3]=255;assert(image.sparse());
+  ms::VulkanSkinPayload mesh;mesh.vertices=1;mesh.attributes.resize(20);mesh.indices={0,0,0,0,0,0};
+  assert(!image.missingCoverage(mesh,{0,3}));
+  float u=0.5f;std::memcpy(mesh.attributes.data()+4,&u,4);
+  assert(image.missingCoverage(mesh,{0,3}));
+  mesh.indices[0]=1;assert(!image.missingCoverage(mesh,{0,3}));
+  for(unsigned i=0;i<128;i++)image.pixels[4*i+3]=255;
+  assert(!image.sparse());
+ }
  patch(fragment,Bloom,cutoutChannel);
  // Native bloom stays linear. Opaque TexFx green is added after encoding.
  auto deferred=fragment;

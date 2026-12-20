@@ -1520,7 +1520,7 @@ struct SkinGatePage {
  void* mapped=nullptr;
 };
 struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;
- std::vector<std::string> resourceKeys{};SkinVertices vertices{};uint32_t attributeShift=0;};
+ std::vector<std::string> resourceKeys{};SkinVertices vertices{};uint32_t attributeShift=0;bool sparseDiffuse=false;};
 struct SkinLogicPass {
  const ms::LogicSpec::Pass* pass=nullptr;
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
@@ -1641,7 +1641,7 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  if(const auto exact=route.drawRows.find(key);exact!=route.drawRows.end()){
   if(!exact->second)return {};
   const auto& row=draws[*exact->second];
-  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
+  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse};
  }
  if(!route.streams.empty()){
   if(const auto parts=packedStreams(key)){
@@ -1667,7 +1667,7 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  for(const auto& entry:found->second){
   if(range.start<entry.source.start||uint64_t(range.start)+range.count>uint64_t(entry.source.start)+entry.source.count)continue;
   const auto& row=draws[entry.row];
-  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
+  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse};
   if(selected&&(!samePackedRange(*selected,candidate)||selected->attributeShift!=candidate.attributeShift))return {};
   selected=std::move(candidate);
  }
@@ -9924,6 +9924,15 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
  }
  return *source.texFxOutline;
 }
+const customShader::ShaderPtr& diffuseCoverageShader(){
+ static const customShader::ShaderPtr value=[]{
+  auto shader=std::make_shared<customShader::Shader>();
+  shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
+  shader->preserveDiffuseCoverage=true;
+  return shader;
+ }();
+ return value;
+}
 const customShader::ShaderPtr& regexShader(unsigned effect,bool guarded=false){
  const auto definitions=[](bool withGuard){
   std::array<customShader::ShaderPtr,customShader::regex::CompositionFallback> out{};
@@ -15769,7 +15778,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        reportSkinIni(pendingLogic,shared.profile,"实时 INI 绘制的几何、索引范围或材质没有可验证的转换记录");
        miss(SkinMiss::Logic);return;
       }
-      for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv,{},row.vertices});}
+      for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse});}
      }
     }
     if(selection.deformed.buffer){
@@ -16030,6 +16039,26 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       shader=shaderFor(selection.effects[drawIndex],count,row.flippedUv,states,target,set?set:originalMaterial,instance.packedGeometry());
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
+     }
+     // Retain the MOD and original pipeline while the optional variant
+     // builds, or when its native alpha test cannot be identified.
+     if(row.sparseDiffuse&&live&&set&&bindings[0]!=~0u&&!shader.pipeline&&!target&&states.empty()&&
+        instance.packedGeometry()&&!selection.deformed.buffer&&selection.slotMaterials.empty()&&
+        selection.texFxRequests.empty()&&(drawIndex>=selection.effects.size()||!selection.effects[drawIndex])&&
+        tintCmdBindPipeline.load()){
+      ShaderPipelines::Cached* cached=nullptr;
+      std::string reason;
+      shader.pipeline=queueShaderPipeline(d,state.pipeline,{diffuseCoverageShader()},reason,cached);
+      if(shader.pipeline){
+       state.pinPipeline(shader.pipeline);
+       if(T().inspectShaders&&pendingLogic&&!(pendingLogic->reportedFallbacks&32)){
+        pendingLogic->reportedFallbacks|=32;
+        T().noteTextureEvent("vulkan-skin-coverage",T().skinMods[shared.profile]+"：稀疏 Alpha 数据保留原色，已隔离原生裁切比较，槽 "+std::to_string(shared.slot));
+       }
+      }else if(cached&&T().inspectShaders&&pendingLogic&&!(pendingLogic->reportedFallbacks&64)){
+       pendingLogic->reportedFallbacks|=64;
+       T().noteTextureEvent("vulkan-skin-coverage-skip",T().skinMods[shared.profile]+"："+reason);
+      }
      }
      if(!shader.pipeline&&(target||!states.empty())){
       ShaderPipelines::Cached* cached=nullptr;
@@ -18755,6 +18784,60 @@ struct AnimationCatalogFrame {
  const AnimationFrame& frame;
  const std::shared_ptr<const LogicSpec>& logic;
 };
+// Inspect a small existing mip once at catalogue load, even when uploading
+// compressed pixels. The draw path never decodes or scans a texture.
+struct DiffuseCoverage {
+ unsigned width=0,height=0;
+ Bytes pixels;
+ bool sparse()const{
+  if(width<16||height<16||pixels.size()!=uint64_t(width)*height*4)return false;
+  uint64_t alpha=0,colored=0;
+  unsigned peak=0,lo=255,hi=0;
+  for(size_t i=0;i<pixels.size();i+=4){
+   const unsigned value=std::max({pixels[i],pixels[i+1],pixels[i+2]});
+   alpha+=pixels[i+3];peak=std::max(peak,unsigned(pixels[i+3]));
+   colored+=value>16;lo=std::min(lo,value);hi=std::max(hi,value);
+  }
+  // A detailed, almost fully coloured atlas with small bright islands.
+  // Uniformly invisible resources and black cutout padding fail.
+  const auto n=uint64_t(width)*height;
+  return peak>=128&&alpha<n*4&&colored*16>=n*15&&hi-lo>=32;
+ }
+ bool missingCoverage(const VulkanSkinPayload& mesh,Submesh range)const{
+  if(!width||!height||pixels.size()!=uint64_t(width)*height*4||!range.count||mesh.attributeStride<12||
+     (mesh.indexBytes!=2&&mesh.indexBytes!=4)||
+     uint64_t(range.start)+range.count>mesh.indices.size()/mesh.indexBytes||
+     uint64_t(mesh.vertices)*mesh.attributeStride>mesh.attributes.size())return false;
+  const auto count=std::min(range.count,2048u);
+  uint64_t alpha=0;
+  for(uint32_t i=0;i<count;++i){
+   const auto index=range.start+uint64_t(i)*range.count/count;
+   uint32_t v=0;std::memcpy(&v,mesh.indices.data()+index*mesh.indexBytes,mesh.indexBytes);
+   if(v>=mesh.vertices)return false;
+   const auto* attr=mesh.attributes.data()+size_t(v)*mesh.attributeStride;
+   const float u=f32(attr+4),t=f32(attr+8);
+   if(!(u>=0&&u<=1&&t>=0&&t<=1))return false;
+   const auto x=std::min(unsigned(u*width),width-1),y=std::min(unsigned(t*height),height-1);
+   alpha+=pixels[(y*width+x)*4+3];
+  }
+  return alpha<uint64_t(count)*4;
+ }
+};
+DiffuseCoverage probeCoverage(detail::Blob& blob,const TexRef& ref){
+ auto w=ref.w,h=ref.h;
+ uint64_t off=ref.off;
+ for(unsigned level=0;level<ref.mips;++level){
+  const uint64_t bytes=uint64_t(w)*h*4;
+  if(off>blob.size()||bytes>blob.size()-off)return {};
+  if(std::max(w,h)<=64){
+   DiffuseCoverage result{w,h,blob.read(off,bytes)};
+   if(result.sparse())return result;
+   break;
+  }
+  off+=bytes;w=std::max(w/2,1u);h=std::max(h/2,1u);
+ }
+ return {};
+}
 bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const ModelFile& model,const std::string& dir,
                      const std::string& name,const std::string& persistFile,Catalog& catalog,size_t& budget,
                      std::map<std::pair<uint64_t,bool>,unsigned>* animationImages=nullptr,
@@ -18904,6 +18987,8 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    catalog.notes.push_back("Vulkan "+name+" 独立 TexFx 透明几何超过预加载预算，使用已转换的普通绘制");
   }
  }
+ std::optional<detail::Blob> coverageBlob;
+ std::map<uint64_t,DiffuseCoverage> coverage;
  for(size_t i=0;i<model.parts.size();i++){
   const auto& part=model.parts[i];const auto& explicitRules=summary.parts[i].sourceDraws;const auto& source=explicitRules.empty()?legacy:explicitRules;
   const auto profile=unsigned(catalog.skins.size()+skins.size());
@@ -19003,6 +19088,21 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    auto row=packedDraw(draw.sub,draw.row.name,draw.when);
    row.resourceKeys=draw.resourceKeys;
    if(!skin.rigid){
+    const auto& mat=model.materials.at(draw.row.name);
+    if(skin.logic&&model.blobSize&&mat.mainRef.present()&&mat.lightRef.present()&&mat.mainRef.mips>1&&
+       !part.splitAttributes&&!mat.mainRef.linear(false)){
+     auto [probe,fresh]=coverage.try_emplace(mat.mainRef.off);
+     if(fresh){
+      try{
+       if(!coverageBlob)coverageBlob.emplace(dir+"/model.bin",model.blobSize,0,false);
+       probe->second=probeCoverage(*coverageBlob,mat.mainRef);
+      }catch(const std::runtime_error&){
+       // Optional probe only. Keep the normal material on a package swap.
+       coverageBlob.reset();
+      }
+     }
+     row.sparseDiffuse=probe->second.missingCoverage(*skin.mesh,row.range);
+    }
     row.vertices=rowVertices(row.range);
    }
    skin.iniDraws[size_t(slot)].push_back(std::move(row));
