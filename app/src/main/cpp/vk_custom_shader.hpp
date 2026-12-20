@@ -339,7 +339,8 @@ inline void normalizeShaderArguments(std::vector<uint32_t>& code,VkShaderStageFl
  }
  if(!needed)return;
  const auto execution=stage==VK_SHADER_STAGE_VERTEX_BIT?SpvExecutionModelVertex:
-                      stage==VK_SHADER_STAGE_FRAGMENT_BIT?SpvExecutionModelFragment:SpvExecutionModelGLCompute;
+                      stage==VK_SHADER_STAGE_FRAGMENT_BIT?SpvExecutionModelFragment:
+                      stage==VK_SHADER_STAGE_GEOMETRY_BIT?SpvExecutionModelGeometry:SpvExecutionModelGLCompute;
  regex::Module module(code,"main",execution);
  const auto& ops=module.instructions;
  std::map<uint32_t,uint32_t> pointers,globals,origins;
@@ -431,6 +432,7 @@ struct Shader {
  uint64_t version=0;
  StagePtr vertex,fragment;
  StagePtr compute{};
+ StagePtr geometry{};
  VkShaderStageFlags disabledStages=0;
  State state;
  std::string reason;
@@ -513,8 +515,8 @@ inline State parseState(const migoto::Section& section){
   if(migoto::customShaderSetting(name)){values.try_emplace(name,migoto::lower(migoto::trim(line.val)));}
  }
  for(const auto& [key,value]:values){
-  if(key=="vs"||key=="ps"||key=="cs")continue;
-  if((key=="hs"||key=="ds"||key=="gs")&&value=="null")continue;
+  if(key=="vs"||key=="ps"||key=="cs"||key=="gs")continue;
+  if((key=="hs"||key=="ds")&&value=="null")continue;
   if(key=="max_executions_per_frame"&&migoto::descriptorNumber(value))continue;  // Enforced by CustomShaderRun.
   if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
   else if(key=="depth_stencil_state_merge"){state.depthMerge=boolValue(value);}
@@ -761,7 +763,7 @@ struct Variant {
 inline bool regexStageCandidate(const Shader& shader){
  // Extra descriptors on a replacement stage need a combined layout. Until
  // then only borrow the game's already-bound registers, confirmed by reflection.
- if(shader.disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))return false;
+ if(shader.geometry||shader.disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))return false;
  for(const auto& stage:{shader.vertex,shader.fragment}){
   if(stage)for(const auto& row:stage->bindings.resources){
    if(row.second.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE||
@@ -815,7 +817,7 @@ inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
 inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vector<VkDescriptorSetLayoutBinding>& extra,
                                      const VkPhysicalDeviceLimits& limits){
  using Counts=std::array<uint64_t,6>; // Samplers, UBOs, SSBOs, sampled images, all resources, storage images.
- std::array<Counts,4> counts{};
+ std::array<Counts,5> counts{};
  auto add=[&](const auto& b){
   auto count=[&](Counts& total){
    const auto n=b.descriptorCount;
@@ -835,6 +837,7 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
   if(b.stageFlags&VK_SHADER_STAGE_VERTEX_BIT){count(counts[1]);}
   if(b.stageFlags&VK_SHADER_STAGE_FRAGMENT_BIT){count(counts[2]);}
   if(b.stageFlags&VK_SHADER_STAGE_COMPUTE_BIT){count(counts[3]);}
+  if(b.stageFlags&VK_SHADER_STAGE_GEOMETRY_BIT){count(counts[4]);}
  };
  for(const auto& set:layout.sets){for(const auto& binding:set->bindings){add(binding);}}
  for(const auto& binding:extra){add(binding);}
@@ -982,11 +985,50 @@ inline void validateIndependentColor(const RenderTargetLayout& target,const Inte
   require(alpha!=fragment.output.end(),"离屏 alpha-to-coverage 需要位置 0 的 Alpha 输出");
  }
 }
+// Point-input probes observe the native VS clip position. Their HLSL
+// register space is stage-local, even if the native VS already owns set 0.
+inline Stage pointGeometry(const Stage& src,unsigned set,const VkPhysicalDeviceLimits& limits){
+ require(set<8,"GS 缺少独立描述符集合");
+ Stage result;result.code=src.code;result.positiveViewport=src.positiveViewport;
+ bool points=false,strip=false;
+ unsigned vertices=0;
+ for(size_t i=5;i<result.code.size();){
+  auto* op=result.code.data()+i;
+  const unsigned n=op[0]>>16,kind=op[0]&65535;
+  require(n&&n<=result.code.size()-i,"GS 指令长度无效");
+  if(kind==SpvOpExecutionMode&&n>=3){
+   switch(op[2]){
+    case SpvExecutionModeInputPoints:points=true;break;
+    case SpvExecutionModeOutputTriangleStrip:strip=true;break;
+    case SpvExecutionModeInvocations:require(n==4&&op[3]==1,"GS 暂不支持多次调用");break;
+    case SpvExecutionModeOutputVertices:require(n==4,"GS 未声明输出容量");vertices=op[3];break;
+    default:throw std::runtime_error("GS 暂只支持点输入和三角带输出");
+   }
+  }
+  if(kind==SpvOpDecorate&&n==4&&op[2]==SpvDecorationDescriptorSet){
+   require(!op[3]||op[3]==set,"GS 描述符集合不兼容");op[3]=set;
+  }
+  i+=n;
+ }
+ require(points&&strip&&vertices&&vertices<=limits.maxGeometryOutputVertices,"GS 拓扑或输出顶点数不兼容");
+ result.bindings=reflect(result.code,"main",VK_SHADER_STAGE_GEOMETRY_BIT);
+ require(result.bindings.input.empty()&&result.bindings.constants.empty(),"GS 需要额外的顶点输入或推送常量");
+ const size_t components=4*(1+result.bindings.output.size());
+ require(components<=limits.maxGeometryOutputComponents&&components*vertices<=limits.maxGeometryTotalOutputComponents,
+         "GS 输出超过设备分量限制");
+ for(const auto& [slot,res]:result.bindings.resources){
+  require(slot.first==set&&((res.type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)||iniParamsBinding(slot.second,res)),
+          "GS 暂只支持只读 Buffer 与 IniParams");
+ }
+ return result;
+}
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
                       const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr,
                       bool standalone=false){
  try{
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
+  const Stage* geometry=nullptr;
+  Stage remappedGeometry;
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
   const offset::Spec* move=nullptr;
@@ -1052,6 +1094,8 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
+   if(shader->disabledStages&VK_SHADER_STAGE_GEOMETRY_BIT)geometry=nullptr;
+   if(shader->geometry)geometry=shader->geometry.get();
    mergeRegex(regexEffect,guardedCoverage,*shader);
    if(shader->offsetPatch){
     require(!move,"不可叠加重复的 Offset 顶点修改");
@@ -1062,7 +1106,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
             (!assembly.primitiveRestartEnable||*s.topology==assembly.topology),"拓扑覆盖与原管线的动态拓扑或重启索引不兼容");
     const auto triangle=[](auto type){return type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;};
-    require(*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
+    require((geometry&&*s.topology==VK_PRIMITIVE_TOPOLOGY_POINT_LIST)||*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
             "CustomShader 无法切换图元类别");
     assembly.topology=*s.topology;
    }
@@ -1248,7 +1292,18 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    patched.bindings=reflect(patched.code,entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }
-  if(vertex||fragment||target){
+  if(geometry){
+   require(api.features.geometryShader&&api.properties&&physical,"游戏 Vulkan 设备未启用 Geometry Shader");
+   require(!standalone&&!vertex&&fragment&&!regexEffect&&assembly.topology==VK_PRIMITIVE_TOPOLOGY_POINT_LIST&&
+           !dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY})&&!assembly.primitiveRestartEnable,
+           "GS 需要原版 VS、固定点列表及匹配的自定义 PS");
+   VkPhysicalDeviceProperties props{};api.properties(physical,&props);
+   remappedGeometry=pointGeometry(*geometry,appendSet,props.limits);
+   geometry=&remappedGeometry;
+   Interface allowed;allowed.capabilities={SpvCapabilityGeometry,SpvCapabilityShader};
+   checkBindings(geometry->bindings,allowed,VK_SHADER_STAGE_GEOMETRY_BIT,appendSet,extra,api.features);
+  }
+  if(vertex||fragment||geometry||target){
    Interface standaloneInterface;
    if(standalone){standaloneInterface.capabilities.insert(SpvCapabilityShader);}
    const auto& oldVS=standalone?standaloneInterface:game.stages[0].bindings();
@@ -1263,7 +1318,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
-   require(subset(ps.input,vs.output),"VS / PS 阶段接口不兼容");
+   require(subset(ps.input,geometry?geometry->bindings.output:vs.output),"VS / GS / PS 阶段接口不兼容");
    if(target)validateIndependentColor(target->layout,ps,blends,samples.alphaToCoverageEnable,fragment?nullptr:&game.attachments);
   }
   struct LayoutOwner {
@@ -1305,10 +1360,10 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   struct Modules {
    VkDevice device;
    const BuildApi& api;
-   std::array<VkShaderModule,2> handles{};
+   std::array<VkShaderModule,3> handles{};
    ~Modules(){for(auto handle:handles){if(handle){api.destroyModule(device,handle,nullptr);}}}
   } modules{device,api};
-  std::array<VkPipelineShaderStageCreateInfo,2> stages{};
+  std::array<VkPipelineShaderStageCreateInfo,3> stages{};
   std::array<VkSpecializationInfo,2> specialization{};
   for(unsigned i=0;i<2;i++){
    const auto& original=game.stages[i];
@@ -1325,6 +1380,13 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     stages[i].pSpecializationInfo=&specialization[i];
    }
   }
+  if(geometry){
+   VkShaderModuleCreateInfo info{};
+   info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=geometry->code.size()*4;info.pCode=geometry->code.data();
+   require(api.createModule(device,&info,nullptr,&modules.handles[2])==VK_SUCCESS,"Vulkan 拒绝几何着色器");
+   stages[2].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   stages[2].stage=VK_SHADER_STAGE_GEOMETRY_BIT;stages[2].module=modules.handles[2];stages[2].pName="main";
+  }
   auto state=game.state;
   if(added.setup.layout){state.layout=added.setup.layout;}
   if(target){state.renderPass=target->pass;state.subpass=0;}
@@ -1340,7 +1402,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   auto viewport=game.viewport;viewport.pViewports=game.viewports.empty()?nullptr:game.viewports.data();
   std::vector<VkViewport> corrected;
-  if(vertex&&vertex->positiveViewport){
+  if((vertex&&vertex->positiveViewport)||(geometry&&geometry->positiveViewport)){
    if(dynamic({VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT})){added.setup.viewportWithCount=true;}
    else if(dynamic({VK_DYNAMIC_STATE_VIEWPORT})){
     require(viewport.viewportCount&&viewport.viewportCount<=32,"动态视口数量超出支持范围");
@@ -1357,7 +1419,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();
   blend.attachmentCount=uint32_t(blends.size());
   blend.pAttachments=blends.empty()?nullptr:blends.data();
-  state.stageCount=stages.size();state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
+  state.stageCount=geometry?3:2;state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
   state.pViewportState=&viewport;state.pRasterizationState=&raster;state.pMultisampleState=&samples;
   state.pDepthStencilState=depthState?&depth:nullptr;state.pColorBlendState=&blend;
   state.pDynamicState=game.dynamicStates.empty()?nullptr:&dyn;

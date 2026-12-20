@@ -296,7 +296,7 @@ void packStructuredRecords(std::vector<uint32_t>& code){
 
 std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,3>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
- if(stage<0||stage>2)throw std::runtime_error("只接受 VS、PS 和 CS");
+ if(stage<0||stage>3)throw std::runtime_error("只接受 VS、PS、CS 和 GS");
  auto contents=readShader(entry,maxCode);
  if(contents.compare(0,4,"DXBC")==0||contents.compare(0,4,"DXIL")==0)
   throw std::runtime_error("DXBC / DXIL 无法直接转换，请提供 HLSL 源码或 Vulkan SPIR-V");
@@ -311,7 +311,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   static const bool initialized=glslang::InitializeProcess();
   if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
   contents=normalizeHlslSystemValues(contents);
-  constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute};
+  constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute,EShLangGeometry};
   const auto language=languages[stage];
   glslang::TShader shader(language);
   const auto path=entry.string();
@@ -321,14 +321,14 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   shader.setStringsWithLengthsAndNames(&data,&bytes,&name,1);
   shader.setEntryPoint("main");
   shader.setSourceEntryPoint("main");
-  constexpr const char* macros[]{"#define VERTEX_SHADER 1\n","#define PIXEL_SHADER 1\n","#define COMPUTE_SHADER 1\n"};
+  constexpr const char* macros[]{"#define VERTEX_SHADER 1\n","#define PIXEL_SHADER 1\n","#define COMPUTE_SHADER 1\n","#define GEOMETRY_SHADER 1\n"};
   shader.setPreamble(macros[stage]);
   shader.setEnvInput(glslang::EShSourceHlsl,language,glslang::EShClientVulkan,100);
   shader.setEnvClient(glslang::EShClientVulkan,glslang::EShTargetVulkan_1_1);
   shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_3);
   shader.setAutoMapLocations(true);
   shader.setHlslIoMapping(true);
-  if(stage==0){shader.setInvertY(true);}
+  if(stage==0||stage==3){shader.setInvertY(true);}
   if(stage==2){
    // D3D uses separate register spaces for SRV, UAV, constant buffers and samplers.
    shader.setShiftBinding(glslang::EResUav,256);
@@ -350,7 +350,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
  std::string error;
  validator.SetMessageConsumer([&](auto,const char*,const spv_position_t&,const char* message){if(error.empty()){error=message;}});
  if(!validator.Validate(code))throw std::runtime_error("SPIR-V 校验失败："+error);
- constexpr uint32_t models[]{spv::ExecutionModelVertex,spv::ExecutionModelFragment,spv::ExecutionModelGLCompute};
+ constexpr uint32_t models[]{spv::ExecutionModelVertex,spv::ExecutionModelFragment,spv::ExecutionModelGLCompute,spv::ExecutionModelGeometry};
  for(size_t i=5;i<code.size();i+=code[i]>>16){
   if((code[i]&0xffff)==spv::OpEntryPoint&&(code[i]>>16)>=5&&code[i+1]==models[stage]&&
      std::memcmp(code.data()+i+3,"main",5)==0)return code;

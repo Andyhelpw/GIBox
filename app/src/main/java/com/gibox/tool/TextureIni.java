@@ -479,7 +479,7 @@ final class TextureIni {
 
     private void shaderLine(File ini,String namespace,String section,String line,int eq)throws Exception{
         String stage=lower(line.substring(0,eq).trim());
-        if(!stage.equals("vs")&&!stage.equals("ps")&&!stage.equals("cs"))return;
+        if(!stage.equals("vs")&&!stage.equals("ps")&&!stage.equals("cs")&&!stage.equals("gs"))return;
         String name=qualified(section,namespace);
         String path=line.substring(eq+1).replace("\"","").trim();
         if(path.equalsIgnoreCase("null"))return;
@@ -582,7 +582,7 @@ final class TextureIni {
                     Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
                     byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
                         directory(bundledIncludes),directory(managedIncludes),directory(libraryIncludes),
-                        stage.getKey().equals("vs")?0:stage.getKey().equals("ps")?1:2);
+                        stage.getKey().equals("vs")?0:stage.getKey().equals("ps")?1:stage.getKey().equals("cs")?2:3);
                     Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
                     String file="shaders/"+stages.size()+".spv";
                     Files.createDirectories(new File(dir,"shaders").toPath());
@@ -590,7 +590,7 @@ final class TextureIni {
                     java.util.zip.CRC32 crc=new java.util.zip.CRC32();
                     crc.update(code);
                     Map<String,Object> output=Json.of("section",section.getKey(),"stage",stage.getKey(),"file",file,"bytes",code.length,"crc32",crc.getValue());
-                    if(stage.getKey().equals("vs")){
+                    if(stage.getKey().equals("vs")||stage.getKey().equals("gs")){
                         try(DataInputStream source=new DataInputStream(Files.newInputStream(stage.getValue().toPath()))){
                             if(source.readInt()!=0x03022307)output.put("positiveViewport",true);
                         }

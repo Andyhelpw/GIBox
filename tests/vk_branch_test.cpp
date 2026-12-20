@@ -453,6 +453,77 @@ OpFunctionEnd
  std::cout<<"Vulkan world uniform PASS: two layouts, four live columns and invalid ranges rejected\n";
 }
 
+// Optional offline compiled pair. Exercise the same native VS, descriptor
+// relocation and pipeline builder used by independent point probes.
+static void pointTrial(VkDevice device,VkPhysicalDevice physical,customShader::BuildApi api,bool enabled){
+ const char* path=std::getenv("GIBOX_TEST_POINT_PROBE");
+ if(!path)return;
+ auto load=[&](const char* suffix,VkShaderStageFlagBits kind){
+  auto module=std::make_shared<customShader::Stage>();
+  std::ifstream file(std::string(path)+suffix,std::ios::binary|std::ios::ate);
+  assert(file&&file.tellg()>0);
+  module->code.resize(size_t(file.tellg())/4);file.seekg(0);
+  file.read(reinterpret_cast<char*>(module->code.data()),module->code.size()*4);
+  module->bindings=customShader::reflect(module->code,"main",kind);
+  return module;
+ };
+ auto shader=std::make_shared<customShader::Shader>();
+ shader->fragment=load(".frag.spv",VK_SHADER_STAGE_FRAGMENT_BIT);
+ shader->geometry=load(".geom.spv",VK_SHADER_STAGE_GEOMETRY_BIT);
+ shader->state.topology=VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+ VkPhysicalDeviceProperties props{};api.properties(physical,&props);
+ if(!enabled){std::cout<<"Geometry shader not enabled, skipping probe\n";return;}
+ auto mapped=customShader::pointGeometry(*shader->geometry,2,props.limits);
+ assert(mapped.bindings.resources.count({2,120})&&mapped.bindings.resources.count({2,1}));
+ auto limits=props.limits;limits.maxGeometryOutputVertices=1;
+ bool rejected=false;
+ try{customShader::pointGeometry(*shader->geometry,2,limits);}catch(const std::runtime_error&){rejected=true;}
+ assert(rejected);
+ customShader::RenderTarget target;
+ constexpr unsigned width=11,height=3;
+ const auto format=VK_FORMAT_R32G32B32A32_SFLOAT;
+ target.layout.formats.color={format};target.layout.samples=VK_SAMPLE_COUNT_1_BIT;
+ VkAttachmentDescription color{0,format,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,
+  VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ VkAttachmentReference ref{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+ VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=1;sub.pColorAttachments=&ref;
+ VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,nullptr,0,1,&color,1,&sub,0,nullptr};
+ assert(vkCreateRenderPass(device,&rp,nullptr,&target.pass)==VK_SUCCESS);
+ customShader::Graphics graphics;
+ graphics.state.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+ graphics.state.basePipelineIndex=-1;
+ graphics.layout=std::make_shared<const customShader::PipelineLayout>();
+ graphics.attachments=target.layout.formats;
+ for(unsigned i=0;i<graphics.stages.size();++i){
+  auto& stage=graphics.stages[i].state;
+  stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stage.stage=i?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_VERTEX_BIT;
+ }
+ graphics.vertex.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+ graphics.assembly.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+ graphics.assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+ graphics.viewport.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+ graphics.viewport.viewportCount=graphics.viewport.scissorCount=1;
+ graphics.viewports={{0,0,float(width),float(height),0,1}};
+ graphics.scissors={{{0,0},{width,height}}};
+ graphics.raster.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+ graphics.raster.frontFace=VK_FRONT_FACE_CLOCKWISE;
+ graphics.raster.lineWidth=1;
+ graphics.samples.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+ graphics.samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
+ graphics.blend.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+ graphics.stages[0].module=load(".vert.spv",VK_SHADER_STAGE_VERTEX_BIT);
+ graphics.stages[1].module=shader->fragment;
+ for(auto& stage:graphics.stages)stage.entry="main";
+ auto create=[&](){return customShader::create(device,physical,false,graphics,{shader},api,&target);};
+ assert(!create().handle);
+ api.features.geometryShader=VK_TRUE;
+ auto ready=create();
+ if(!ready.handle)std::cerr<<"probe pipeline: "<<ready.reason<<std::endl;
+ assert(ready.handle&&ready.extra.size()==2);
+ customShader::release(device,api,ready);vkDestroyRenderPass(device,target.pass,nullptr);
+ std::cout<<"Vulkan GS point probe PASS: layout, topology and device features\n";
+}
 int main(){
  T().hotReload=true; T().allSkins=true; T().skinnedModel=true;
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
@@ -489,7 +560,10 @@ int main(){
  std::vector<VkQueueFamilyProperties> qf(qn);upGetPhysicalDeviceQueueFamilyProperties.load()(p,&qn,qf.data());
  uint32_t family=0;while(family<qn&&((qf[family].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))!=(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT)))++family;assert(family<qn);
  const float priority=1;const VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,nullptr,0,family,1,&priority};
- const VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,nullptr,0,1,&qc,0,nullptr,0,nullptr,nullptr};
+ VkPhysicalDeviceFeatures features{},available{};
+ vkGetPhysicalDeviceFeatures(p,&available);
+ if(std::getenv("GIBOX_TEST_POINT_PROBE"))features.geometryShader=available.geometryShader;
+ const VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,nullptr,0,1,&qc,0,nullptr,0,nullptr,&features};
 
  VkDevice device{};assert(upCreateDevice.load()(p,&dc,nullptr,&device)==VK_SUCCESS);
  VkQueue queue{};upGetDeviceQueue.load()(device,family,0,&queue);
@@ -628,6 +702,7 @@ int main(){
  assert(vkCreateCommandPool(device,&pc,nullptr,&pool)==VK_SUCCESS);
  dev.families[pool]=family;
  worldTrial(device,p,queue,pool,dev.upload,api);
+ pointTrial(device,p,api,features.geometryShader);
  std::array<uint32_t,8> initial{1,1,1,0,11,22,33,44};
  SkinBuffer source{},target{};
  void *src=nullptr,*dst=nullptr;

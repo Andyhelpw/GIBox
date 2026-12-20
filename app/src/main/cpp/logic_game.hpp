@@ -740,7 +740,7 @@ private:
     sampled=true;
    }
   }
-  if(sampled)skinPolicy.unavailableProbes.emplace(&list,producer->name+"：离屏采样依赖未支持的 Geometry Shader，保留模型主绘制，跳过依赖该附件的模拟");
+  if(sampled)skinPolicy.unavailableProbes.emplace(&list,producer->name+"：Geometry Shader 探针需要跨绘制深度引用及独立附件，未确认安全生命周期，跳过依赖该附件的模拟");
  }
  void indexSkinEffects(){
   using namespace migoto;

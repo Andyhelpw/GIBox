@@ -4557,7 +4557,7 @@ ShaderPipelines::Cached* queueComputePipeline(TintDevice& device,Resolve resolve
 }
 bool changesGraphicsPipeline(const customShader::Shader& shader){
  const auto& state=shader.state;
- return shader.vertex||shader.fragment||state.blendTouched||state.depthTouched||state.rasterTouched||state.topology;
+ return shader.vertex||shader.fragment||shader.geometry||(shader.disabledStages&VK_SHADER_STAGE_GEOMETRY_BIT)||state.blendTouched||state.depthTouched||state.rasterTouched||state.topology;
 }
 template<class Resolve>
 bool hasProceduralVertexStage(const std::vector<std::string>& stack,Resolve resolve){
@@ -13183,8 +13183,8 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
   bool conflict=false;
   auto resource=[&](const char* suffix){
    migoto::Ref selected;
-   for(const auto& [stage,prefix]:std::array<std::pair<VkShaderStageFlagBits,const char*>,2>{{
-        {VK_SHADER_STAGE_VERTEX_BIT,"vs-"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ps-"}}}){
+   for(const auto& [stage,prefix]:std::array<std::pair<VkShaderStageFlagBits,const char*>,3>{{
+        {VK_SHADER_STAGE_VERTEX_BIT,"vs-"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ps-"},{VK_SHADER_STAGE_GEOMETRY_BIT,"gs-"}}}){
     if(!(row.stages&stage))continue;
     const auto slot=std::string(prefix)+suffix+number;
     const auto at=remaining.find(slot);
@@ -14983,7 +14983,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   draw.skinShaderResources=[&profile](const auto& stack){
    return std::any_of(stack.begin(),stack.end(),[&](const auto& name){
     const auto shader=profile.modelShader(name);
-    return shader&&(shader->vertex||shader->fragment);
+    return shader&&(shader->vertex||shader->fragment||shader->geometry);
    });
   };
  }
@@ -16574,7 +16574,7 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
   const auto& row=files.array[i];
   try{
    const auto section=migoto::lower(jstr(row,"section",512)),stage=jstr(row,"stage",2);
-   require(migoto::customShaderSection(section)&&(stage=="vs"||stage=="ps"||stage=="cs"),"SPIR-V 段或阶段无效");
+   require(migoto::customShaderSection(section)&&(stage=="vs"||stage=="ps"||stage=="cs"||stage=="gs"),"SPIR-V 段或阶段无效");
    const auto filename="shaders/"+std::to_string(i)+".spv";
    const auto bytes=juint(row,"bytes",20,customShader::maxModuleBytes);
    require(jstr(row,"file",64)==filename&&bytes%4==0&&total+bytes<=(16u<<20),"SPIR-V 文件或长度无效");
@@ -16582,12 +16582,12 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
    require(input.size()==bytes&&crc32(input.data(),input.size())==juint(row,"crc32",0,UINT32_MAX),"SPIR-V 数据不完整，请重新转换");
    auto module=std::make_shared<customShader::Stage>();
    module->code.resize(bytes/4);std::memcpy(module->code.data(),input.data(),bytes);
-   const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
+   const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:stage=="gs"?VK_SHADER_STAGE_GEOMETRY_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
    customShader::useTypedBufferViewFormats(module->code);
    customShader::normalizeShaderArguments(module->code,kind);
    module->bindings=customShader::reflect(module->code,"main",kind);
-   module->positiveViewport=stage=="vs"&&row.at("positiveViewport").type==Json::Bool&&row.at("positiveViewport").boolean;
-   if(module->positiveViewport)module->quadRow=customShader::quadParameterRow(*module);
+   module->positiveViewport=(stage=="vs"||stage=="gs")&&row.at("positiveViewport").type==Json::Bool&&row.at("positiveViewport").boolean;
+   if(stage=="vs"&&module->positiveViewport)module->quadRow=customShader::quadParameterRow(*module);
    require(result.emplace(std::make_pair(section,stage),std::move(module)).second,"SPIR-V 阶段重复");
    total+=bytes;
   }catch(const std::exception& ex){errors.push_back("着色器 "+texdiag::str(row,"section")+"："+ex.what());}
@@ -16952,15 +16952,15 @@ customShader::ShaderPtr parseCustomShader(const std::string& name,const migoto::
   VkShaderStageFlags seen=0;
   for(const auto& line:section.lines){
    const auto stage=migoto::lower(line.key);
-   if(stage!="vs"&&stage!="ps"&&stage!="cs")continue;
-   const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
+   if(stage!="vs"&&stage!="ps"&&stage!="cs"&&stage!="gs")continue;
+   const auto kind=stage=="vs"?VK_SHADER_STAGE_VERTEX_BIT:stage=="ps"?VK_SHADER_STAGE_FRAGMENT_BIT:stage=="gs"?VK_SHADER_STAGE_GEOMETRY_BIT:VK_SHADER_STAGE_COMPUTE_BIT;
    if(seen&kind)continue;
    seen|=kind;
    if(migoto::lower(migoto::trim(line.val))=="null"){shader->disabledStages|=kind;continue;}
    require(assets,line.raw+"：转换包缺少离线 SPIR-V，请用新版重新转换这个 MOD");
    const auto module=assets->find({name,stage});
    require(module!=assets->end(),line.raw+"：缺少可用 SPIR-V，见转换日志");
-   auto& output=stage=="vs"?shader->vertex:stage=="ps"?shader->fragment:shader->compute;
+   auto& output=stage=="vs"?shader->vertex:stage=="ps"?shader->fragment:stage=="gs"?shader->geometry:shader->compute;
    output=module->second;
   }
  }catch(const std::exception& ex){shader->reason=ex.what();}
