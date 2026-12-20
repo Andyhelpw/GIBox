@@ -67,7 +67,7 @@ final class TextureMod {
         check(id == 0 || Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 的角色 ID 越界");
         log.append(ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini)?
             "Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
-        Map<String, Object> doc = TextureDiag.analyze(src, ini.file, id, dest.getName(), log);
+        Map<String, Object> doc = TextureDiag.analyze(src, ini, id, dest.getName(), log);
         if(!o.packedHashes.isEmpty())doc.put("packedHashes",new ArrayList<>(o.packedHashes));
         if(!o.packedInputs.isEmpty())doc.put("packedInputs",new ArrayList<>(o.packedInputs));
         File base=ini.file.getAbsoluteFile().getParentFile();
@@ -159,7 +159,7 @@ final class TextureMod {
                     check(ext.endsWith(".dds") || ext.endsWith(".png"), "只支持 DDS / PNG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
                     boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
                     int explicitColor=effectMasks.contains(name)?1:0;
-                    int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.use(TextureDiag.role("",name,f.getName())));
+                    int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.EXACT);
                     String digest=TextureIni.digest(f);
                     String identity=digest+":"+dds+":"+linear+":"+explicitColor+":"+use;
                     Map<String,Object> previous=encoded.get(identity);
@@ -228,13 +228,13 @@ final class TextureMod {
                     log.append("贴图 ").append(name).append("：").append(sw).append("x").append(sh).append(sw != w ? " 缩到 " + w + "x" + y : "").append("（RGBA，").append(pixels.length >> 10).append(" KiB）\n");
                 } catch (Exception e) { log.append("贴图 ").append(name).append(" 无法读取：").append(e.getMessage()).append("，跳过引用它的规则\n"); }
             }
-            // The game side writes diffuse (_MainTex) and lightmap (_LightMapTex) only; anything else is diagnosed, not written.
+            // Raw shader slots and hash-bound views remain usable without a material role.
             int usable = 0, rules = 0;
             for (Object raw : (List<?>) doc.get("rules")) { Map<?, ?> r = (Map<?, ?>) raw; if ("control".equals(r.get("kind"))) continue; rules++; boolean any = false;
-                for (Object t : (List<?>) r.get("textures")) { Map<?, ?> b = (Map<?, ?>) t; any = any || (("diffuse".equals(b.get("role")) || "lightmap".equals(b.get("role")) || "normal".equals(b.get("role")) || r.containsKey("matchVulkan")) && decoded.contains(b.get("resource"))); }
+                for (Object t : (List<?>) r.get("textures")) { Map<?, ?> b = (Map<?, ?>) t; any = any || (TextureDiag.textureKey((String)b.get("slot")) || r.containsKey("matchVulkan")) && decoded.contains(b.get("resource")); }
                 if (any) usable++; }
             check(component||usable>0||(ini!=null&&(ini.hasOverrides&&!textures.isEmpty()||ini.hasGeometry()||ini.hasShaders()||ini.hasExternalCalls())),
-                "纯贴图 MOD 里没有能写入的贴图：" + rules + " 条规则都不是能确认的 diffuse / lightmap，或其贴图无法读取");
+                "纯贴图 MOD 里没有能写入的贴图：" + rules + " 条规则没有可用的贴图绑定，或其贴图无法读取");
             List<Object> vars = new ArrayList<>(); Map<String, Object> defaults = new LinkedHashMap<>();
             for (Object raw : (List<?>) doc.get("variables")) { Map<?, ?> v = (Map<?, ?>) raw; List<?> values = (List<?>) v.get("values"); if (values == null || values.isEmpty() || values.size() > 64 || vars.size() >= 16) continue;
                 String name = (String) v.get("name"); Object initial = v.get("initial"); vars.add(Json.of("name", name, "values", new ArrayList<Object>(values)));

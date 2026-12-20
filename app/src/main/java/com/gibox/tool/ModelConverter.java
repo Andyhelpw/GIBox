@@ -79,7 +79,7 @@ public final class ModelConverter {
         boolean resourceOnly,localConditions;
         int sampledSlots;
         boolean packingAlternates;
-        final Map<String,Integer> liveTextures=new LinkedHashMap<>();
+        final Map<String,Integer> liveTextures=new LinkedHashMap<>(),filterChannels=new LinkedHashMap<>();
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
         String geometrySelector;
         int geometryValue;
@@ -289,8 +289,8 @@ public final class ModelConverter {
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
     private static boolean unbound(String name){return name==null||name.equalsIgnoreCase("null");}
-    private static boolean nnFix(String name){return lower(name.trim()).equals("commandlist\\global\\orfix\\nnfix");}
-    private static boolean customShaderName(String name){
+    static boolean nnFix(String name){return lower(name.trim()).equals("commandlist\\global\\orfix\\nnfix");}
+    static boolean customShaderName(String name){
         String key=lower(name.trim());
         return key.startsWith("customshader")||key.startsWith("builtincustomshader");
     }
@@ -335,12 +335,35 @@ public final class ModelConverter {
         }
         bindings.keySet().removeIf(k->k.startsWith("resource\\gimi\\"));
     }
-    private static void namedMaterialRef(Map<String,String> bindings,String key,String value){
+    // The converter records file identities only. GPU copies, views and their
+    // execution order still belong to the original INI engine.
+    private static final Pattern REF_OPTIONS=Pattern.compile("^(?:(?:ref|reference|unless_null|no_view_cache)\\s+)+");
+    private static final Pattern TRAILING_UNLESS=Pattern.compile("\\s+unless_null$");
+    private static final Pattern UNLESS_NULL=Pattern.compile("(?:^|\\s)unless_null(?:\\s|$)");
+    static String bindingSource(String value){
         String src=lower(value.trim());
-        boolean unless=src.endsWith(" unless_null")||src.startsWith("unless_null ")||src.contains(" unless_null ");
-        src=src.replaceFirst("^(?:(?:ref|reference|copy|unless_null)\\s+)+","").replaceFirst("\\s+unless_null$","");
-        if(src.startsWith("ps-t")||src.startsWith("resource\\gimi\\"))src=bindings.get(src);
-        if(!unless||!unbound(src))bindings.put(key,src==null?"null":src);
+        if(src.indexOf(' ')<0&&src.indexOf('\t')<0)return src;
+        return TRAILING_UNLESS.matcher(REF_OPTIONS.matcher(src).replaceFirst("")).replaceFirst("");
+    }
+    static boolean retainNull(String value){
+        String src=lower(value);
+        return src.contains("unless_null")&&UNLESS_NULL.matcher(src).find();
+    }
+    static String snapshotSource(Map<String,String> bindings,String value){
+        String src=bindingSource(value);
+        if(bindings.containsKey(src))return bindings.get(src);
+        if(src.startsWith("ps-t")||src.startsWith("vs-t")||src.startsWith("resource\\gimi\\")||
+           src.matches("vb[0-9]+")||src.equals("ib")||src.equals("this"))return null;
+        return src;
+    }
+    private static void bindReference(Map<String,Resource> rs,Map<String,String> bindings,String key,String value){
+        String source=snapshotSource(bindings,value);
+        // Preserve the old named material copy projection for file-backed images.
+        if(key.startsWith("resource\\gimi\\")&&source!=null&&source.startsWith("copy "))
+            source=snapshotSource(bindings,source.substring(5));
+        if(retainNull(value)&&unbound(source))return;
+        if(key.startsWith("resource")&&source!=null&&!source.startsWith("resource")&&!unbound(source))return;
+        assign(rs,bindings,key,source==null?"null":source);
     }
     private static String streamKey(int kind){return "vertex-stream:"+kind;}
     private static String streamName(int kind){return new String[]{"Position","Blend","Texcoord","Packed28"}[kind];}
@@ -381,8 +404,9 @@ public final class ModelConverter {
             }
             ordered.addAll(post);lines=ordered;
         }
-        for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];if(binding(k))assign(rs,bindings,k,v);
-            else if(k.startsWith("resource\\gimi\\"))namedMaterialRef(bindings,k,v);
+        for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];
+            if(k.startsWith("pre "))k=k.substring(4).trim();
+            if(binding(k)||k.startsWith("resource")||k.matches("vs-t[0-9]+"))bindReference(rs,bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
             else if(texFxArgument(k)){int n=drawArgument(v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
             else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
@@ -1175,6 +1199,13 @@ public final class ModelConverter {
         if((mask&6)==6||(orfix&&(mask&4)!=0))return NORMAL_SLOTS;
         return BASIC_SLOTS;
     }
+    static String materialRole(int mask,boolean orfix,int slot){
+        int[] layout=materialSlots(mask,orfix);
+        if(slot==layout[0])return "diffuse";
+        if(slot==layout[1])return "lightmap";
+        if(slot>=0&&slot==layout[2])return "normal";
+        return "unknown";
+    }
     private static Resource[] textures(Draw d,Map<String,Resource> rs){
         Map<String,String> bindings=d.bindings;
         if(bindings.containsKey("mat-nn-color")){
@@ -1198,7 +1229,12 @@ public final class ModelConverter {
             if(!unbound(ref))out[k]=resource(rs,ref);
         }
         String[] viaThis={"this:diffuse","this:lightmap","this:normalmap"};
-        for(int k=0;k<3;k++)if(out[k]==null&&d.bindings.containsKey(viaThis[k]))out[k]=resource(rs,d.bindings.get(viaThis[k]));
+        for(int k=0;k<3;k++){
+            // A texture-hash override can replace an inherited game view, not an explicit unbind.
+            if(out[k]!=null||!bindings.containsKey(viaThis[k]))continue;
+            if(layout[k]>=0&&"null".equalsIgnoreCase(bindings.get(prefix+layout[k])))continue;
+            out[k]=resource(rs,bindings.get(viaThis[k]));
+        }
         return out;}
     /**
      * Textures given as 3DMigoto texture replacements ("[TextureOverrideXBodyDiffuse] hash = <the game's texture>
@@ -2595,9 +2631,9 @@ public final class ModelConverter {
                     // Only used to recover symmetric filter tables when none of the
                     // original PC texture hashes exists on the device. Actual writes
                     // always select the destination view at draw time.
-                    if(Integer.bitCount(slots)>1&&ini.sampledSlots!=0){
-                        String hint=lower(resource);
-                        role=hint.contains("lightmap")?1:hint.contains("normalmap")?2:hint.contains("diffuse")?0:-1;
+                    if(Integer.bitCount(slots)>1){
+                        int evidence=ini.filterChannels.getOrDefault(resource,0);
+                        role=Integer.bitCount(evidence)==1?Integer.numberOfTrailingZeros(evidence):-1;
                     }
                     if(role<0||(slots&(1<<role))==0){
                         unclassified.add(key);
@@ -2846,7 +2882,7 @@ public final class ModelConverter {
     /** A texture-only mod: its read-only diagnostic written for the game side (phase 1, nothing is replaced); the
      *  sentence that says so, for the refusal. Called only when the refusal is certain. */
     private static String textureDiag(File src,Ini ini,int id,File dest,Options o,StringBuilder log){if(o.textureDiag==null)return "";
-        try{Map<String,Object> doc=TextureDiag.analyze(src,ini.file,id,dest.getName(),log);File f=TextureDiag.write(o.textureDiag,dest.getName(),doc);log.append("纯贴图诊断已写出：").append(f.getPath()).append('\n');
+        try{Map<String,Object> doc=TextureDiag.analyze(src,ini,id,dest.getName(),log);File f=TextureDiag.write(o.textureDiag,dest.getName(),doc);log.append("纯贴图诊断已写出：").append(f.getPath()).append('\n');
             return "。已写出只读诊断 "+TextureDiag.DIR+"/"+f.getName()+"：进游戏让该角色出场，日志里的 texture-diag-* 记录 INI 规则和游戏渲染器、子网格、材质槽的对应情况；这一阶段不改变画面";}
         catch(Exception e){log.append("纯贴图诊断未写出：").append(e.getMessage()).append('\n');return "（只读诊断未写出："+e.getMessage()+"）";}}
     private static int generationCounter=0;
@@ -2906,7 +2942,7 @@ public final class ModelConverter {
     }
 
     private static final int MAX_RUNTIME_ROWS=1024; // model::maxPartDraws
-    private static final int MAX_PROJECTION_LINES=65536;
+    static final int MAX_PROJECTION_LINES=65536;
     // These are sets of distinct resource bindings, never assignments of INI variables.
     // A branch can replace several slots together. Keep those correlations at a join.
     private static final class GeometryBranch {
@@ -2944,10 +2980,99 @@ public final class ModelConverter {
         stack.remove(section);
         return depth==0;
     }
+    // The live pack needs the union of possible source files per binding, not
+    // the Cartesian product of all independent conditional assignments.
+    static final class SlotSources {
+        private static final class Branch {
+            final Map<String,Set<String>> entry,exit=new HashMap<>();
+            boolean otherwise,hasExit;
+            Branch(Map<String,Set<String>> entry){this.entry=entry;}
+        }
+        final Deque<Branch> stack=new ArrayDeque<>();
+        Map<String,Set<String>> state=new HashMap<>();
+        void begin(){stack.push(new Branch(state));state=new HashMap<>(state);}
+        private void merge(Branch branch){
+            if(!branch.hasExit){
+                branch.exit.putAll(state);branch.hasExit=true;return;
+            }
+            // On a path without a write the original view is still live.
+            Set<String> keys=new HashSet<>(branch.exit.keySet());keys.addAll(state.keySet());
+            for(String key:keys){
+                Set<String> before=branch.exit.getOrDefault(key,Collections.singleton(key));
+                Set<String> after=state.getOrDefault(key,Collections.singleton(key));
+                if(before.equals(after))continue;
+                Set<String> union=new LinkedHashSet<>(before);
+                union.addAll(after);branch.exit.put(key,union);
+            }
+        }
+        void alternative(boolean otherwise){
+            Branch branch=stack.peek();merge(branch);branch.otherwise=otherwise;
+            state=new HashMap<>(branch.entry);
+        }
+        void end(){
+            Branch branch=stack.pop();merge(branch);
+            if(!branch.otherwise){state=branch.entry;merge(branch);}
+            state=branch.exit;
+        }
+        Set<String> bind(String key,String src,boolean unless){
+            Set<String> refs=state.get(src);
+            if(refs==null)refs=Collections.singleton(src);
+            if(unless&&refs.contains("null")){
+                Set<String> possible=new LinkedHashSet<>(refs);
+                possible.remove("null");
+                possible.addAll(state.getOrDefault(key,Collections.singleton(key)));
+                refs=possible;
+            }
+            state.put(key,refs);
+            return refs;
+        }
+    }
+    private static final Pattern FILTER_TEST=Pattern.compile("(\\$\\w+|ps-t[012])\\s*==\\s*([+]?\\d+(?:\\.\\d*)?)");
+    private static int channelBit(String channel){
+        switch(lower(channel)){
+            case "diffuse":return 1;
+            case "lightmap":return 2;
+            case "normal":case "normalmap":return 4;
+            default:return 0;
+        }
+    }
+    static int textureChannels(Ini ini,String hash){
+        int mask=0;
+        List<String[]> hits=ini.pcTextures.get(hash);
+        if(hits!=null)for(String[] hit:hits)mask|=channelBit(hit[2]);
+        return mask;
+    }
+    // Only for the runtime's symmetric filter-table fallback. A filter labels
+    // the original sampled image, never the replacement's filename.
+    private static Map<Float,Integer> filterChannels(Ini ini){
+        Map<Float,Integer> tags=new HashMap<>();
+        for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
+            if(!entry.getKey().startsWith("textureoverride"))continue;
+            String hash=null,tag=null;
+            for(String line:entry.getValue().lines){
+                String[] a=kv(line);if(a==null)continue;
+                if(a[0].equals("hash"))hash=lower(a[1]);
+                if(a[0].equals("filter_index"))tag=a[1];
+            }
+            if(hash==null||tag==null)continue;
+            float index;
+            try{index=Float.parseFloat(tag);}catch(NumberFormatException ignored){continue;}
+            if(!(index>0)||!Float.isFinite(index))continue;
+            int mask=textureChannels(ini,hash);
+            if(mask==0){
+                // Legacy filter-only declarations with no recorded PC texture.
+                for(String role:new String[]{"diffuse","lightmap","normalmap"})
+                    if(entry.getKey().endsWith("tag"+role))mask=channelBit(role);
+            }
+            tags.merge(index,mask,(left,right)->left.equals(right)?left:0);
+        }
+        return tags;
+    }
     // A packing view for models whose conditions read live slots. Only file-backed
     // geometry belongs here. logicData still loads the untouched files from disk.
     private static Map<String,Section> liveSlotGeometry(Ini ini,File src,StringBuilder log)throws Exception{
         Map<String,Resource> files=resources(ini,src,ini.vars);
+        Map<Float,Integer> filters=filterChannels(ini);
         Map<String,Section> view=new LinkedHashMap<>(ini.sections);
         List<Evaluated> providers=new ArrayList<>();
         Set<String> indexed=new LinkedHashSet<>();
@@ -2960,18 +3085,22 @@ public final class ModelConverter {
             boolean draws=lines.stream().map(ModelConverter::kv).anyMatch(a->a!=null&&a[0].startsWith("drawindexed"));
             Set<String> assigned=new HashSet<>();
             Map<String,Integer> destinations=new LinkedHashMap<>();
+            Map<String,String> sampled=new HashMap<>();
+            SlotSources sources=new SlotSources();
             int materialMask=0;
             Deque<String> path=new ArrayDeque<>();
             for(String line:lines){
                 String low=lower(line);
-                if(low.startsWith("if ")){path.push(low.substring(3).trim());continue;}
+                if(low.startsWith("if ")){sources.begin();path.push(low.substring(3).trim());continue;}
                 if(low.startsWith("elif ")||low.startsWith("else if ")||low.startsWith("elseif ")){
-                    path.pop();path.push(low.substring(low.startsWith("elif ")?5:low.startsWith("elseif ")?7:8).trim());continue;
+                    sources.alternative(false);path.pop();path.push(low.substring(low.startsWith("elif ")?5:low.startsWith("elseif ")?7:8).trim());continue;
                 }
-                if(low.equals("else")){path.push("!("+path.pop()+")");continue;}
-                if(low.equals("endif")){path.pop();continue;}
+                if(low.equals("else")){sources.alternative(true);path.push("!("+path.pop()+")");continue;}
+                if(low.equals("endif")){sources.end();path.pop();continue;}
                 String[] a=kv(line);if(a==null)continue;
-                String k=a[0],v=lower(a[1]).replaceFirst("^(?:ref|reference)\\s+","");
+                String k=a[0],v=bindingSource(a[1]);
+                if(k.startsWith("pre "))k=k.substring(4).trim();
+                if(k.startsWith("local $")&&v.matches("ps-t[012]"))sampled.put(k.substring(6).trim(),v);
                 if(k.equals("hash")||k.startsWith("match_")||k.equals("handling")||k.equals("filter_index")||k.startsWith("drawindexed")){
                     packed.lines.add(line);
                 }else if(k.equals("ib")){
@@ -2993,10 +3122,22 @@ public final class ModelConverter {
                         Map<String,String> choices=ini.providerChoices.computeIfAbsent(first,x->new LinkedHashMap<>());
                         if(choices.putIfAbsent(String.join(" && ",path),v)!=null)return null;
                     }
-                }else if(k.matches("ps-t[012]")&&files.containsKey(v)){
+                }else if(k.startsWith("resource")||k.matches("(?:ps|vs)-t[0-9]+")){
+                    Set<String> refs=sources.bind(k,v,retainNull(a[1]));
+                    if(!k.matches("ps-t[012]"))continue;
+                    Set<String> choices=new LinkedHashSet<>();
+                    for(String ref:refs)if(files.containsKey(ref))choices.add(ref);
+                    if(choices.isEmpty())continue;
                     int bit=1<<(k.charAt(4)-'0');
-                    destinations.merge(v,bit,(previous,slot)->previous|slot);
+                    for(String choice:choices)destinations.merge(choice,bit,(previous,slot)->previous|slot);
                     materialMask|=bit;
+                    if(!path.isEmpty()&&!filters.isEmpty()){
+                        Matcher eq=FILTER_TEST.matcher(path.peek());
+                        if(eq.matches()&&k.equals(sampled.getOrDefault(eq.group(1),eq.group(1)))){
+                            int channels=filters.getOrDefault(Float.parseFloat(eq.group(2)),0);
+                            for(String choice:choices)ini.filterChannels.merge(choice,channels,(left,right)->left|right);
+                        }
+                    }
                 }else if(k.equals("run")&&MATERIAL_CALLS.containsKey(v))return null;
             }
             int[] layout=materialSlots(materialMask,false);
@@ -3117,23 +3258,26 @@ public final class ModelConverter {
                     }
                     conditionalGeometry|=conditional;
                     continue;
-                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t(?:[012]|69|70)|vb[0-9]+"))){
-                    if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return null;
+                }else if(explicitDraw&&(command.equals("ib")||command.startsWith("resource")||command.matches("ps-t(?:[0123]|69|70)|vb[0-9]+"))){
+                    String source=bindingSource(pair[1]);
+                    if(!source.matches("resource[^\\s]+|null|ps-t[0-3]"))return null;
                     conditionalGeometry|=conditional;
                     // shaderAssets collects effect masks. The runtime binds them per issued
                     // draw, so they must not multiply the packed geometry alternatives.
                     if(command.equals("ps-t69")||command.equals("ps-t70"))continue;
                     if(command.startsWith("vb")){
-                        if(unbound(pair[1]))return null;
+                        if(unbound(source)||!source.startsWith("resource"))return null;
                         if(assets==null)assets=resources(ini,src,ini.vars);
-                        int kind=streamKind(resource(assets,pair[1]),command);
+                        int kind=streamKind(resource(assets,source),command);
                         if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
                         vertexKinds.put(command,kind);
                     }
                     Set<Map<String,String>> next=new LinkedHashSet<>();
                     for(Map<String,String> state:bindings){
                         Map<String,String> updated=new LinkedHashMap<>(state);
-                        updated.put(command,pair[1]);
+                        String resolved=snapshotSource(state,pair[1]);
+                        if(resolved==null)return null;
+                        if(!unbound(resolved)||!retainNull(pair[1]))updated.put(command,resolved);
                         next.add(updated);
                     }
                     bindings=next;
@@ -3217,7 +3361,7 @@ public final class ModelConverter {
                 ini.sections.clear();ini.sections.putAll(view);
                 return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,view);
             }
-            ini.liveTextures.clear();ini.providerChoices.clear();
+            ini.liveTextures.clear();ini.filterChannels.clear();ini.providerChoices.clear();
         }
         Map<String,Section> projected=null;
         if(o.indexedVulkan&&o.variants&&!o.gpuScene)try{projected=runtimeGeometrySections(ini,src);}

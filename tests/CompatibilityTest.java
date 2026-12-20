@@ -87,6 +87,88 @@ public final class CompatibilityTest {
             ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
         }
     }
+    private static void slotRouting(File base)throws Exception{
+        String statements="ps-t0 = ResourceCitlaliHeadDiffuse\nrun = CommandListSave\n"
+            +"ps-t0 = ResourceCitlaliBodyDiffuse\nps-t1 = ref ResourceSaved\n"
+            +"ps-t1 = ref null unless_null\nps-t2 = ResourceNormal\n";
+        String assets="[ResourceSaved]\n[CommandListSave]\nResourceSaved = ref ps-t0\n"
+            +"[ResourceNormal]\nfilename = Normal.dds\n";
+        String cfg=GimiPatternsTest.ini("","","","").replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",statements)+assets;
+        File src=GimiPatternsTest.mod(base,"slot-routing",cfg),out=new File(base,"slot-routing-out");
+        GimiPatternsTest.put(src,"CitlaliHeadDiffuse.dds",new byte[]{11});
+        GimiPatternsTest.put(src,"CitlaliBodyDiffuse.dds",new byte[]{22});
+        GimiPatternsTest.put(src,"Normal.dds",new byte[]{33});
+        ModelConverter.convert(src,null,out,10000107,new ModelConverter.Options().fallback("Body"),DECODE,new StringBuilder());
+        Map<String,Object> mat=Fixtures.material(out,"Material0");
+        ok(pixel(out,mat,"main")==11&&pixel(out,mat,"normalmap")==22&&pixel(out,mat,"lightmap")==33,
+           "an alias captures the original SRV before its source slot changes");
+        String raw="[TextureOverrideA]\nhash=1111abcd\nmatch_first_index=0\nif $style == 0\n"
+            +"pre ps-t0 = ResourceNormal\nps-t1 = ResourceCitlaliBodyDiffuse\nelse\n"+statements
+            +"endif\nps-t69 = ResourceCitlaliHeadDiffuse\n"
+            +"[TextureOverrideB]\nhash=1111abcd\nmatch_first_index=9\nps-t0=ResourceNormal\n"
+            +"ps-t2=ResourceCitlaliHeadDiffuse\nps-t3=ResourceCitlaliBodyDiffuse\nrun=CommandList\\global\\ORFix\\ORFix\n"
+            +"[TextureOverrideC]\nhash=1111abcd\nmatch_first_index=13\nps-t0=ResourceNormal\n"
+            +"ps-t1=ResourceCitlaliHeadDiffuse\nps-t2=ResourceCitlaliBodyDiffuse\nrun=CommandList\\global\\ORFix\\NNFix\n"
+            +"[ShaderOverrideCustom]\nhash=abcdefff45674567\nps-t1=ResourceNormal\n"
+            +assets+"[ResourceCitlaliHeadDiffuse]\nfilename=CitlaliHeadDiffuse.dds\n"
+            +"[ResourceCitlaliBodyDiffuse]\nfilename=CitlaliBodyDiffuse.dds\n";
+        GimiPatternsTest.put(src,"Citlali.ini","[Constants]\nglobal $style=0\n"+raw);
+        Map<String,Object> diag=TextureDiag.analyze(src,new ModelConverter.Ini(src),0,"test",new StringBuilder());
+        List<Object> rules=Json.arr(diag.get("rules"),"rules",4,4);
+        String[][] expected={{"diffuse","lightmap","normal","normal","diffuse","lightmap","mask"},
+                             {"normal","diffuse","lightmap"},{"diffuse","lightmap","unknown"},{"unknown"}};
+        for(int i=0;i<expected.length;i++){
+            List<Object> ts=Json.arr(Json.obj(rules.get(i),"rule").get("textures"),"textures",expected[i].length,expected[i].length);
+            for(int j=0;j<ts.size();j++){
+                Map<String,Object> t=Json.obj(ts.get(j),"texture");
+                ok(expected[i][j].equals(t.get("role")),"wrong layout "+i+" "+j+" "+ts);
+                if(i==0&&j==4)ok("resourcecitlaliheaddiffuse".equals(t.get("resource")),"stale alias "+t);
+            }
+        }
+
+        ModelConverter.SlotSources state=new ModelConverter.SlotSources();
+        state.begin();state.bind("resourcealias","resourceone",false);
+        state.alternative(true);state.bind("resourcealias","resourcetwo",false);state.end();
+        ok(state.bind("ps-t0","resourcealias",false).equals(new HashSet<>(Arrays.asList("resourceone","resourcetwo"))),
+            "both aliases survive a branch join");
+        state.begin();state.bind("ps-t1","resourceone",false);state.end();
+        ok(state.bind("ps-t2","ps-t1",false).contains("ps-t1"),"the branch without a write inherits the game view");
+        StringBuilder filters=new StringBuilder();
+        for(int slot=0;slot<3;slot++)filters.append("local $tag"+slot+" = ps-t"+slot+"\n"
+            +"if $tag"+slot+" == 31\nps-t"+slot+" = ResourceCitlaliHeadDiffuse\n"
+            +"elif $tag"+slot+" == 32\nps-t"+slot+" = ResourceNormal\nendif\n");
+        cfg=GimiPatternsTest.ini("","","","").replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",filters.toString())
+            +"[ResourceNormal]\nfilename = Normal.dds\n[TextureOverrideFirst]\nhash=abcdef01\nfilter_index=31\n"
+            +"[TextureOverrideSecond]\nhash=abcdef02\nfilter_index=32\n";
+        GimiPatternsTest.put(src,"Citlali.ini",cfg);
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true);
+        opt.resourceOnly=true;opt.indexedVulkan=true;
+        opt.pcTextures.put("abcdef01",Collections.singletonList(new String[]{"44444444","0","normalmap"}));
+        opt.pcTextures.put("abcdef02",Collections.singletonList(new String[]{"44444444","0","diffuse"}));
+        for(boolean known:new boolean[]{true,false}){
+            File packed=new File(base,"slot-routing-live-"+known);
+            if(!known)opt.pcTextures.clear();
+            ModelConverter.convert(src,null,packed,10000107,opt,DECODE,new StringBuilder());
+            Map<String,Object> logic=Json.obj(Fixtures.manifest(packed).get("logic"),"logic");
+            Map<String,Object> rows=Json.obj(logic.get("slotMaterials"),"slots");
+            if(known){
+                ok(Fixtures.material(packed,(String)rows.get("file:citlaliheaddiffuse.dds")).containsKey("normalmap")
+                    &&Fixtures.material(packed,(String)rows.get("file:normal.dds")).containsKey("main"),"filter roles "+rows);
+            }else Json.arr(logic.get("unclassifiedSlots"),"unclassified",2,2);
+        }
+        cfg=cfg.replace("ps-t0 = ResourceCitlaliBodyDiffuse","if $style == 1\nResourceSaved = ref ResourceA\n"
+            +"else\nResourceSaved = ref ResourceB\nendif\nps-t0 = ref ResourceSaved")
+            .replace("[Constants]","[Constants]\nglobal $style = 0")+
+            "[ResourceSaved]\n[ResourceA]\nfilename=A.dds\n[ResourceB]\nfilename=B.dds\n";
+        GimiPatternsTest.put(src,"Citlali.ini",cfg);
+        for(String file:new String[]{"A.dds","B.dds"})GimiPatternsTest.put(src,file,new byte[]{88});
+        File joined=new File(base,"slot-routing-joined");
+        ModelConverter.convert(src,null,joined,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> live=Json.obj(Fixtures.manifest(joined).get("logic"),"logic");
+        Map<String,Object> joinedMaterials=Json.obj(live.get("slotMaterials"),"slots");
+        ok(joinedMaterials.containsKey("file:a.dds")&&joinedMaterials.containsKey("file:b.dds"),
+            "live branch resources incomplete "+joinedMaterials);
+    }
     private static void materialSnapshots(File base)throws Exception{
         for(boolean named:new boolean[]{false,true}){
             String apply=named?"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
@@ -1196,7 +1278,7 @@ public final class CompatibilityTest {
     public static void main(String[] args)throws Exception{
         computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }
