@@ -386,6 +386,12 @@ struct ShaderDrawSample {
  std::string computeEntry{};
  std::shared_ptr<const std::vector<uint32_t>> compute{};
  std::optional<EvidenceCall> evidence{};
+ struct ProbeContext {
+  bool geometryEnabled=false;
+  enum Depth { Unknown, Empty, Bound } depth=Unknown;
+  uint32_t format=0,usage=0,samples=0,width=0,height=0,layout=0;
+ };
+ std::optional<ProbeContext> probe{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
 enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Query,Total};

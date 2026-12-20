@@ -868,6 +868,7 @@ static void shaderCaptureTrial(){
  const auto pipeline=fake<VkPipeline>(990);
  shaders.originals.emplace(pipeline,recipe);
  const ms::vkcap::SkinHit draw{unsigned(tracker.skinMods.size()-1),2,12,24,0x12345678u};
+ shaders.enabledFeatures.geometryShader=true;
  captureShaderDraw(shaders,pipeline,draw);
  captureShaderDraw(shaders,pipeline,draw);
  captureShaderDraw(shaders,fake<VkPipeline>(991),draw);
@@ -875,6 +876,7 @@ static void shaderCaptureTrial(){
  fragment.reset();recipe.reset();
  auto samples=tracker.takeShaderDraws();
  assert(samples.size()==2&&tracker.takeShaderDraws().empty());
+ assert(samples[0].probe&&samples[0].probe->geometryEnabled&&samples[0].probe->depth==ms::vkcap::ShaderDrawSample::ProbeContext::Unknown);
  assert(samples[0].mod=="regex-capture-test"&&samples[0].draw.slot==2&&samples[0].draw.iniHash==0x12345678u);
  assert(samples[0].entry=="main"&&samples[0].colorFormats==std::vector<int32_t>{VK_FORMAT_R8G8B8A8_UNORM});
  assert(samples[0].fragment&&samples[0].fragment->front()==0x07230203u&&!samples[1].fragment);

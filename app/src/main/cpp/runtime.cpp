@@ -234,6 +234,16 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
         <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
         <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
         <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+  if(const auto& probe=sample.probe){
+   using Context=vkcap::ShaderDrawSample::ProbeContext;
+   report<<",\"geometryShaderEnabled\":"<<(probe->geometryEnabled?"true":"false")
+         <<",\"depthAttachment\":"<<quote(probe->depth==Context::Bound?"bound":probe->depth==Context::Empty?"empty":"unknown");
+   if(probe->depth==Context::Bound){
+    report<<",\"depthFormat\":"<<probe->format<<",\"depthUsage\":"<<probe->usage
+          <<",\"depthSamples\":"<<probe->samples<<",\"depthLayout\":"<<probe->layout
+          <<",\"depthSize\":["<<probe->width<<','<<probe->height<<']';
+   }
+  }
   if(const auto& evidence=sample.evidence){
    const auto submitted=evidence->recording?evidence->recording->submitUs.load(std::memory_order_acquire):0;
    if(evidence->recording){
