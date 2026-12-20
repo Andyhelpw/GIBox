@@ -33,6 +33,31 @@ struct Resource {
          std::tie(base.dimension,base.depth,base.arrayed,base.multisampled,base.format);
  }
 };
+// A per-object Unity matrix may live in a combined Android uniform block.
+// Keep the actual descriptor aligned. Shift the consumer member, never the
+// descriptor offset (which may have a much larger minimum alignment).
+struct WorldUniform {
+ uint32_t set,binding,offset,offsetWord;
+};
+inline bool readsWorldColumns(const std::vector<uint32_t>& code,uint32_t variable){
+ std::map<uint32_t,uint32_t> constants;
+ unsigned columns=0;
+ for(size_t i=5;i<code.size();){
+  const auto* op=code.data()+i;
+  const unsigned n=*op>>16,kind=*op&65535;
+  if(!n||n>code.size()-i)return false;
+  if(kind==SpvOpConstant&&n==4)constants.emplace(op[2],op[3]);
+  if((kind==SpvOpAccessChain||kind==SpvOpInBoundsAccessChain)&&n>=4&&op[3]==variable){
+   if(n!=6||!constants.count(op[4])||constants.at(op[4])||!constants.count(op[5])||constants.at(op[5])>=4)return false;
+   columns|=1u<<constants.at(op[5]);
+  }
+  if((kind==SpvOpPtrAccessChain||kind==SpvOpInBoundsPtrAccessChain||kind==SpvOpLoad||kind==SpvOpCopyObject)
+     &&n>=4&&op[3]==variable)return false;
+  if(kind==SpvOpFunctionCall&&n>4&&std::find(op+4,op+n,variable)!=op+n)return false;
+  i+=n;
+ }
+ return columns==15;
+}
 struct Interface {
  using Slot=std::pair<unsigned,unsigned>;
  std::map<Slot,VkFormat> input,output;
@@ -41,6 +66,7 @@ struct Interface {
  std::set<SpvCapability> capabilities;
  std::set<std::string> extensions;
  std::array<uint32_t,3> localSize{};
+ std::optional<WorldUniform> world{};
 };
 inline Interface reflect(const std::vector<uint32_t>& code,const std::string& name,VkShaderStageFlagBits stage){
  require(code.size()>=5&&code.size()<=maxModuleBytes/4&&code[0]==0x07230203,"SPIR-V 文件无效");
@@ -55,6 +81,7 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
  const auto* entry=spvReflectGetEntryPoint(&source.module,name.c_str());
  require(entry&&unsigned(entry->shader_stage)==unsigned(stage),"SPIR-V 入口点或 Shader 阶段不匹配");
  Interface result;
+ bool ambiguousWorld=false;
  if(stage==VK_SHADER_STAGE_COMPUTE_BIT){
   require(entry->execution_mode_count==1&&entry->execution_modes[0]==SpvExecutionModeLocalSize,
           "Compute Shader 需要固定工作组尺寸");
@@ -104,6 +131,26 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
     default:throw std::runtime_error("Shader 需要暂不支持的描述符类型 "+std::to_string(type));
    }
    require(row.count&&row.count<=256,"不支持无固定长度的 Shader 描述符数组");
+   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&row.count==1&&!ambiguousWorld){
+    const auto& block=row.block;
+    for(unsigned k=0;k<block.member_count;k++){
+     const auto& m=block.members[k];
+     if(!m.type_description||!(m.type_description->type_flags&SPV_REFLECT_TYPE_FLAG_FLOAT)||
+        m.numeric.scalar.width!=32||m.numeric.vector.component_count!=4||
+        m.array.dims_count!=1||m.array.stride!=16||m.array.dims[0]<4||m.offset%16||
+        m.offset>block.size||block.size-m.offset<64)continue;
+     const std::string_view member=m.name?m.name:"";
+     const bool sourceMatrix=stage==VK_SHADER_STAGE_VERTEX_BIT&&m.array.dims[0]==4&&
+       (member=="hlslcc_mtx4x4unity_ObjectToWorld"||member=="unity_ObjectToWorld");
+     const bool worldInput=stage==VK_SHADER_STAGE_COMPUTE_BIT&&set.set==0&&block.member_count==1&&
+       block.type_description&&block.type_description->type_name&&
+       std::string_view(block.type_description->type_name)=="WorldCB"&&m.offset==0&&
+       readsWorldColumns(code,row.spirv_id);
+     if(!sourceMatrix&&!worldInput)continue;
+     if(result.world){result.world.reset();ambiguousWorld=true;break;}
+     result.world=WorldUniform{set.set,row.binding,m.offset,m.word_offset.offset};
+    }
+   }
    const auto& image=row.image;
    const auto readOnly=SPV_REFLECT_DECORATION_NON_WRITABLE;
    Resource binding{type,row.count,row.block.size,unsigned(image.dim),image.depth,image.arrayed,image.ms,unsigned(image.image_format),
@@ -800,6 +847,18 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
  for(unsigned i=0;i<counts.size();i++){
   for(unsigned j=0;j<counts[i].size();j++){require(counts[i][j]<=(i?stageMax:setMax)[j],"新增描述符超过设备管线限制");}
  }
+}
+inline bool relocateWorld(const Stage& input,uint32_t offset,Stage& output){
+ const auto& source=input.bindings.world;
+ if(!source||offset%16||offset>16384-64||source->offsetWord>=input.code.size()||
+    source->offsetWord<4||input.code[source->offsetWord]!=0)return false;
+ const auto* op=input.code.data()+source->offsetWord-4;
+ if(op[0]!=((5u<<16)|SpvOpMemberDecorate)||op[2]!=0||op[3]!=SpvDecorationOffset)return false;
+ output.code=input.code;
+ output.code[source->offsetWord]=offset;
+ output.bindings=reflect(output.code,"main",VK_SHADER_STAGE_COMPUTE_BIT);
+ const auto resource=output.bindings.resources.find({source->set,source->binding});
+ return resource!=output.bindings.resources.end()&&resource->second.bytes>=offset+64;
 }
 inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Stage& stage,const BuildApi& api){
  Variant out;

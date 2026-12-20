@@ -72,6 +72,7 @@ struct Ref {
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
  uint64_t bindingVersion=0;
+ std::optional<uint32_t> worldOffset{};
  // Immutable source of a full file-to-UAV initialization, never a claim
  // that the mutable buffer still has the same bytes as its source.
  std::shared_ptr<const std::string> fileSeed{};
@@ -87,7 +88,7 @@ struct Ref {
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer&&worldOffset==o.worldOffset;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
 struct ResourceAllocation {Ref ref;const char* error=nullptr;};
@@ -248,6 +249,7 @@ struct DrawInfo {
  // A missing sample must not roll back preceding INI instructions (e.g. counts).
  std::function<bool(std::string_view,uint32_t,const Var&)> observedStore{};
  std::function<Ref(const std::string&)> bufferAt{};
+ std::function<std::optional<Ref>(const std::vector<std::string>&,const std::string&)> worldAt{};
  std::function<Ref(const std::string&)> sampledAt{};
  std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
  std::function<ResourceAllocation(uint64_t,const std::string&,const Ref&)> allocateBuffer{};
@@ -1778,7 +1780,14 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const auto& to=destination?dynamicDestination:(targetSlot=="this"?s.thisSlot:targetSlot);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=has(CopyDescription);
-  Ref r=resolveResource(s,sourceSlot=="this"?sourceSlot:from);
+  // Only an explicit INI binding takes precedence over a reflected matrix.
+  // The descriptor at the same numeric ordinal can be an unrelated UBO.
+  std::optional<Ref> world;
+  if(live&&s.draw&&s.draw->worldAt&&from=="vs-cb2"&&startsWith(to,"cs-cb")&&
+     has(CopyReference)&&!s.shaderStack.empty()&&!s.bindings->count(from)){
+   world=s.draw->worldAt(s.shaderStack,to);
+  }
+  Ref r=world?*world:resolveResource(s,sourceSlot=="this"?sourceSlot:from);
   if(backBufferSlot(to)){resourceUnsupported(s,where,"交换链目标只能作为源资源引用");return;}
   if(backBufferSlot(from)&&r.kind!=Ref::Attachment){
    resourceUnsupported(s,where,from=="fakeswapchain"?"Vulkan 后端没有上游的 FakeSwapChain":"当前 Vulkan 绘制未确认交换链图像");

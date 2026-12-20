@@ -1990,6 +1990,7 @@ struct ShaderPipelines {
   std::vector<customShader::ShaderPtr> shaders;
   std::shared_ptr<const customShader::RenderTarget> target;
   customShader::StagePtr compute{};
+  std::optional<uint32_t> worldOffset{};
  };
  struct Result {Key key;customShader::Variant variant;};
  std::shared_ptr<std::atomic<size_t>> capturedBytes=std::make_shared<std::atomic<size_t>>(0);
@@ -4459,7 +4460,16 @@ void serviceCustomShaders(VkDevice device,TintDevice& dev){
   try{
    programs.running=std::async(std::launch::async,[device,physical=programs.physical,independent=programs.independentBlend,
                                                source=std::move(source),request=std::move(request),api]{
-    if(request.compute){return ShaderPipelines::Result{request.key,customShader::createCompute(device,physical,*request.compute,api)};}
+    if(request.compute){
+     customShader::Stage adjusted;
+     if(request.worldOffset){
+      try{
+       if(!customShader::relocateWorld(*request.compute,*request.worldOffset,adjusted))
+        return ShaderPipelines::Result{request.key,customShader::Variant{{},"无法验证物体变换矩阵布局"}};
+      }catch(const std::exception& e){return ShaderPipelines::Result{request.key,customShader::Variant{{},e.what()}};}
+     }
+     return ShaderPipelines::Result{request.key,customShader::createCompute(device,physical,request.worldOffset?adjusted:*request.compute,api)};
+    }
     if(!source){return ShaderPipelines::Result{request.key,customShader::createPresentGraphics(device,physical,request.shaders,api,*request.target)};}
     std::shared_lock<std::shared_mutex> safe(shaderObjects);
     auto variant=source->alive.load(std::memory_order_acquire)?
@@ -4513,7 +4523,7 @@ VkPipeline queueShaderPipeline(TintDevice& device,VkPipeline original,std::vecto
 template<class Resolve>
 ShaderPipelines::Cached* queueComputePipeline(TintDevice& device,Resolve resolve,
                                               const std::vector<std::string>& stack,bool& boundedTextLayout,
-                                              std::string& reason){
+                                              std::string& reason,const migoto::IssuedDraw* issued=nullptr){
  customShader::StagePtr compute;
  uint64_t version=0;
  for(const auto& name:stack){
@@ -4525,12 +4535,21 @@ ShaderPipelines::Cached* queueComputePipeline(TintDevice& device,Resolve resolve
  if(!compute){reason="dispatch 缺少启用的 CustomShader CS";return nullptr;}
  auto& shaders=device.shaders;
  ShaderPipelines::Key key{{},{version},std::nullopt};
+ std::optional<uint32_t> world;
+ if(issued&&compute->bindings.world){
+  const auto& uniform=*compute->bindings.world;
+  const auto source=issued->bindings.find("cs-cb"+std::to_string(uniform.binding%256));
+  if(source!=issued->bindings.end()&&source->second.worldOffset){
+   world=source->second.worldOffset;
+   std::get<1>(key).push_back(uint64_t(*world)+1);
+  }
+ }
  if(const auto at=shaders.cached.find(key);at!=shaders.cached.end()){
   auto& cached=at->second;cached.used=device.upload.clock;
   if(cached.done){reason=cached.variant.reason;return cached.variant.handle?&cached:nullptr;}
  }else{
   if(shaders.cached.size()>=ShaderPipelines::maxVariants){reason="Vulkan 管线缓存暂满";return nullptr;}
-  shaders.pending.push_back({key,{},{},std::move(compute)});
+  shaders.pending.push_back({key,{},{},std::move(compute),world});
   shaders.cached.emplace(std::move(key),ShaderPipelines::Cached{{},{},device.upload.clock,false});
  }
  reason="Compute 管线正在后台准备";
@@ -11918,7 +11937,7 @@ std::optional<TextureExecution::Dispatch> planComputeDispatch(
   reason="当前 Vulkan 图形队列不支持 Compute 调度";return {};
  }
  bool boundedTextLayout=false;
- auto* pipeline=queueComputePipeline(device,shader,issued.shaderStack,boundedTextLayout,reason);
+ auto* pipeline=queueComputePipeline(device,shader,issued.shaderStack,boundedTextLayout,reason,&issued);
  if(!pipeline)return {};
  if(boundedTextLayout&&(dispatch.indirect||dispatch.groups!=std::array<uint32_t,3>{1,1,1})){
   reason="GIMI 排版着色器需要单个 Compute 工作组";return {};
@@ -14970,6 +14989,27 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  }
  describeRenderTarget(draw,device,bind,profile.shaderAssets&&profile.shaderAssets->computeImages);
  describeDrawBuffers(draw,device,bind,command,driver.core(),profile.shaderAssets?&profile.shaderAssets->buffers:nullptr);
+ if(profile.shaderAssets){
+  draw.worldAt=[&](const auto& stack,const std::string& dest)->std::optional<migoto::Ref>{
+   const auto shader=profile.modelShader(stack.back());
+   if(!shader||!shader->compute||!shader->compute->bindings.world)return {};
+   const auto& target=*shader->compute->bindings.world;
+   if(dest!="cs-cb"+std::to_string(target.binding%256))return {};
+   const auto found=device.shaders.originals.find(bind.pipeline);
+   if(found==device.shaders.originals.end())return migoto::Ref{};
+   const auto& vs=found->second->stages[0];
+   if(!vs.module)return migoto::Ref{};
+   try{
+    const auto& world=vs.bindings().world;
+    if(!world)return migoto::Ref{};
+    const auto source=T().boundDrawDescriptor(in,{ResourceKind::Constant,world->set,world->binding},false);
+    if(!source||source->size<world->offset+64ull)return migoto::Ref{};
+    auto result=migoto::Ref::game(0);result.hashKnown=false;result.buffer=storeBufferRef(*source);
+    result.worldOffset=world->offset;
+    return result;
+   }catch(const std::exception&){return migoto::Ref{};}
+  };
+ }
  if(draw.shaderRegex){draw.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  draw.bindings.emplace("ib",migoto::Ref::game(*hash));
  if(profile.logic->sampledSlots){

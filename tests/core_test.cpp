@@ -60,7 +60,9 @@ filter_index = 31
 cs = sim.hlsl
 cs-t3 = vb0
 cs-u2 = ResourceState
+cs-cb1 = ref vs-cb2
 dispatch = 1,1,1
+cs-cb1 = null
 [CustomShaderWarp]
 cs = warp.hlsl
 cs-t2 = ResourceState
@@ -156,10 +158,16 @@ endif
  }
  {
   auto live=d;live.deformSkin=true;
+  live.worldAt=[](const auto&,const std::string& dest){
+   assert(dest=="cs-cb1");
+   auto matrix=migoto::Ref::game(0);matrix.buffer={78,3,512,704,0};matrix.worldOffset=96;
+   return matrix;
+  };
+  live.bufferAt=[](const std::string& slot){return slot=="vs-cb2"?migoto::Ref::game(77):migoto::Ref{};};
   migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
   input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;
   std::map<std::string,migoto::Ref> allocated;
-  live.validBuffer=[](const auto& r){return r.managed();};
+  live.validBuffer=[](const auto& r){return r.managed()||(r.kind==migoto::Ref::Game&&r.buffer.handle==78&&r.buffer.generation==3);};
   live.checkBufferCopy=[](const auto&)->const char*{return nullptr;};
   live.allocateBuffer=[&](uint64_t,const std::string& name,const migoto::Ref& src){
    auto& ref=allocated[name];
@@ -177,6 +185,8 @@ endif
   auto real=driver.drawLive("Mesh",live,&undo);
   for(const auto& err:real.unsupported)std::cerr<<err<<"\n";
   assert(real.dispatches.size()==2&&real.deformed.buffer&&real.signature==plan.signature);
+  const auto& world=real.dispatches.begin()->second.bindings.at("cs-cb1");
+  assert(world.worldOffset==96&&world.buffer.handle==78&&world.buffer.offset==512);
   assert(real.deformed.buffer.offset==0&&real.deformed.buffer.size==400&&real.deformed.buffer.stride==40);
   assert(real.copies.size()>=3&&real.copies.back().destination==real.deformed);
   assert(driver.set("$extra",0));

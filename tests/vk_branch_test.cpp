@@ -346,6 +346,113 @@ vb1 = ResourceWeights
  state.devices.erase(device);sharedSkins.clear();pcSkinProfiles.clear();T().skinMods.clear();T().setSkinReplacement(false,false,{});
  std::cout<<"Vulkan paired skin PASS: two poses, smaller/equal/larger geometry, mixed Position and Blend, both outputs exact\n";
 }
+// A combined read-only VS block with leading fields. Relocate the member
+// rather than creating a misaligned VkDescriptorBufferInfo at the member.
+static void worldTrial(VkDevice device,VkPhysicalDevice physical,VkQueue queue,VkCommandPool pool,
+                       const TextureUpload& upload,const customShader::BuildApi& api){
+ const std::string source=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpName %block "WorldCB"
+OpMemberName %block 0 "columns"
+OpDecorate %arr ArrayStride 16
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %in Binding 513
+OpDecorate %in DescriptorSet 0
+OpDecorate %result BufferBlock
+OpMemberDecorate %result 0 Offset 0
+OpDecorate %out Binding 256
+OpDecorate %out DescriptorSet 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%f = OpTypeFloat 32
+%v = OpTypeVector %f 4
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%count = OpConstant %uint 16
+%arr = OpTypeArray %v %count
+%block = OpTypeStruct %arr
+%result = OpTypeStruct %v
+%pb = OpTypePointer Uniform %block
+%pr = OpTypePointer Uniform %result
+%pv = OpTypePointer Uniform %v
+%in = OpVariable %pb Uniform
+%out = OpVariable %pr Uniform
+%main = OpFunction %void None %fn
+%start = OpLabel
+%p = OpAccessChain %pv %in %zero %zero
+%q = OpAccessChain %pv %in %zero %one
+%r = OpAccessChain %pv %in %zero %two
+%s = OpAccessChain %pv %in %zero %three
+%a = OpLoad %v %p
+%b = OpLoad %v %q
+%c = OpLoad %v %r
+%d = OpLoad %v %s
+%ab = OpFAdd %v %a %b
+%cd = OpFAdd %v %c %d
+%sum = OpFAdd %v %ab %cd
+%dest = OpAccessChain %pv %out %zero
+OpStore %dest %sum
+OpReturn
+OpFunctionEnd
+)spv";
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ customShader::Stage original;
+ assert(tools.Assemble(source,&original.code)&&tools.Validate(original.code));
+ original.bindings=customShader::reflect(original.code,"main",VK_SHADER_STAGE_COMPUTE_BIT);
+ assert(original.bindings.world);
+ customShader::Stage rejected;
+ assert(!customShader::relocateWorld(original,7,rejected));
+ auto invalid=source;invalid.replace(invalid.find("%zero %three"),12,"%zero %count");
+ assert(tools.Assemble(invalid,&rejected.code));
+ assert(!customShader::reflect(rejected.code,"main",VK_SHADER_STAGE_COMPUTE_BIT).world);
+ for(unsigned offset:{32u,96u}){
+  customShader::Stage shifted;
+  assert(customShader::relocateWorld(original,offset,shifted)&&tools.Validate(shifted.code));
+  auto variant=customShader::createCompute(device,physical,shifted,api);assert(variant.handle);
+  const VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
+  const VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,1,2,sizes};
+  VkDescriptorPool descriptors{};
+  assert(vkCreateDescriptorPool(device,&dp,nullptr,&descriptors)==VK_SUCCESS);
+  const VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,descriptors,1,&variant.setLayout};
+  VkDescriptorSet set{};assert(vkAllocateDescriptorSets(device,&da,&set)==VK_SUCCESS);
+  std::array<float,128> data{};
+  for(unsigned i=0;i<16;++i)data[offset/4+i]=float(i+offset);
+  SkinBuffer input{},output{};void* mapped=nullptr;
+  assert(makeSkinBuffer(device,upload,input,sizeof data,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,data.data()));
+  assert(makeSkinBuffer(device,upload,output,16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,data.data(),VK_WHOLE_SIZE,nullptr,&mapped));
+  const VkDescriptorBufferInfo info[]={{input.buffer,0,sizeof data},{output.buffer,0,16}};
+  VkWriteDescriptorSet writes[2]{};
+  for(unsigned i=0;i<2;++i)writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,i?256u:513u,0,1,sizes[i].type,nullptr,info+i,nullptr};
+  vkUpdateDescriptorSets(device,2,writes,0,nullptr);
+  VkCommandBuffer cb{};
+  const VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,0,nullptr};
+  assert(vkAllocateCommandBuffers(device,&allocate,&cb)==VK_SUCCESS&&vkBeginCommandBuffer(cb,&begin)==VK_SUCCESS);
+  vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,variant.handle);
+  vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,variant.layout,0,1,&set,0,nullptr);
+  vkCmdDispatch(cb,1,1,1);
+  const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
+  assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
+  const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&cb,0,nullptr};
+  assert(vkQueueSubmit(queue,1,&submit,{})==VK_SUCCESS&&vkQueueWaitIdle(queue)==VK_SUCCESS);
+  for(unsigned i=0;i<4;++i)assert(static_cast<float*>(mapped)[i]==float(4*(offset+i)+24));
+  vkFreeCommandBuffers(device,pool,1,&cb);
+  vkUnmapMemory(device,output.memory);releaseSkinBuffer(device,output);releaseSkinBuffer(device,input);
+  vkDestroyDescriptorPool(device,descriptors,nullptr);
+  vkDestroyPipeline(device,variant.handle,nullptr);vkDestroyPipelineLayout(device,variant.layout,nullptr);
+  vkDestroyDescriptorSetLayout(device,variant.setLayout,nullptr);
+ }
+ std::cout<<"Vulkan world uniform PASS: two layouts, four live columns and invalid ranges rejected\n";
+}
+
 int main(){
  T().hotReload=true; T().allSkins=true; T().skinnedModel=true;
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
@@ -520,6 +627,7 @@ int main(){
  const VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
  assert(vkCreateCommandPool(device,&pc,nullptr,&pool)==VK_SUCCESS);
  dev.families[pool]=family;
+ worldTrial(device,p,queue,pool,dev.upload,api);
  std::array<uint32_t,8> initial{1,1,1,0,11,22,33,44};
  SkinBuffer source{},target{};
  void *src=nullptr,*dst=nullptr;
