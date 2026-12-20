@@ -785,13 +785,21 @@ inline void validateSkeleton(unsigned id,const std::vector<SkeletonRenderer>& re
 }
 // Read back by the runtime: a character showing only a lower level of detail (the world Traveler on some devices) can
 // build on it when its bones and bindposes are exactly the full mesh's recorded here.
-inline std::vector<SkeletonRenderer> readSkeleton(const std::string& file,std::string* root=nullptr){auto b=read(file,64*1024*1024);auto j=JsonParser(std::string(b.begin(),b.end())).parse();
+inline std::vector<SkeletonRenderer> readSkeleton(const std::string& file,std::string* root=nullptr,unsigned expectedId=0,std::string* build=nullptr){auto b=read(file,64*1024*1024);auto j=JsonParser(std::string(b.begin(),b.end())).parse();
+ if(build)*build=j.at("build").string;
+ if(expectedId)require(juint(j,"id",10000000,10001999)==expectedId,"骨骼库角色不一致");
  if(root){*root=j.at("root").type==Json::String?j.at("root").string:"";}
  require(j.type==Json::Object&&j.at("format").type==Json::String&&j.at("format").string=="gibox-skeleton","skeleton.json：不是 GIBox 骨骼库");std::vector<SkeletonRenderer> out;
  for(auto& r:jarr(j,"renderers",1,64)){SkeletonRenderer x;x.name=jstr(r,"name",256);x.target=fingerprintOf(jfield(r,"target"));
   for(auto& n:jarr(r,"bones",1,512)){require(n.type==Json::String,"skeleton.json：骨骼名称无效");x.bones.push_back(n.string);}
+  if(expectedId)for(const auto& parent:jarr(r,"parents",x.bones.size(),x.bones.size())){
+   require(parent.type==Json::Number&&parent.number>=-1&&parent.number<double(x.bones.size())&&
+           parent.number==std::floor(parent.number),"骨骼库父骨骼编号无效");
+   x.parents.push_back(int(parent.number));
+  }
   for(auto& p:jarr(r,"bindposes",16*x.bones.size(),16*x.bones.size())){require(p.type==Json::Number,"skeleton.json：绑定姿势无效");float f=float(p.number);auto at=x.bindposes.size();x.bindposes.resize(at+4);std::memcpy(x.bindposes.data()+at,&f,4);}
   out.push_back(std::move(x));}
+ if(expectedId)validateSkeleton(expectedId,out);
  return out;}
 // Exact, bounded comparison of successive engine captures; matrix bytes are kept out of JSON work on the Tick.
 inline std::string skeletonStamp(const std::string& root,const std::vector<SkeletonRenderer>& renderers){std::string out=quote(root);

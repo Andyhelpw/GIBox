@@ -1143,6 +1143,11 @@ struct TextureProgram {
   std::map<std::string,std::string> copies;
   struct DiffuseAlias {uint32_t hash,count;std::string section;};
   std::map<uint32_t,DiffuseAlias> diffuseAliases;
+  // Sibling IBs are candidates only. They must bind a texture observed
+  // on the verified main material before this rule can run.
+  std::map<uint32_t,uint32_t> diffusePeers;
+  struct HideAlias {uint32_t hash,count;std::string section;};
+  std::map<uint32_t,HideAlias> hideAliases;
   std::map<uint32_t,unsigned> staticTextures;
   struct MaterialWrite {std::string section,slot,resource;int64_t first,count;unsigned role;};
   std::map<uint32_t,std::vector<MaterialWrite>> materialWrites;
@@ -2192,6 +2197,21 @@ struct TintDevice {
   std::set<std::string> reported;
   std::set<std::tuple<uint32_t,uint32_t,uint32_t,uint64_t>> indexPlans;
   unsigned diffuseNotes=0;
+  struct ObservedImage {
+   uint32_t hash=0;uint64_t image=0,generation=0;unsigned mip=0,layer=0;
+   bool matches(const ms::vkcap::ObservationIdentity& id)const{
+    return generation&&generation==id.generation&&hash==id.resource.hash&&image==id.handle&&mip==id.mip&&layer==id.layer;
+   }
+  };
+  std::array<ObservedImage,4> diffuseImages{};
+  size_t nextDiffuse=0;
+  bool sharedDiffuse(const ms::vkcap::ObservationIdentity& id)const{
+   return std::any_of(diffuseImages.begin(),diffuseImages.end(),[&](const auto& old){return old.matches(id);});
+  }
+  void rememberDiffuse(const ms::vkcap::ObservationIdentity& id){
+   if(!id.generation||!id.handle||sharedDiffuse(id))return;
+   diffuseImages[nextDiffuse++%diffuseImages.size()]={id.resource.hash,id.handle,id.generation,id.mip,id.layer};
+  }
  };
  std::map<std::pair<uint64_t,bool>,TextureLogic> textureLogic;
  std::shared_ptr<const PublicIni> publicIni;
@@ -2395,6 +2415,8 @@ void indexTextureHashes(){
    if(stage!=route.terms.end()){computeIniPrograms[stage->hash].emplace_back(profile,i);}
   }
   for(const auto& alias:original.diffuseAliases){textureIBPrograms[alias.first].insert(profile);}
+  for(const auto& peer:original.diffusePeers){textureIBPrograms[peer.first].insert(profile);}
+  for(const auto& alias:original.hideAliases){textureIBPrograms[alias.first].insert(profile);}
   for(auto hash:original.hashes){
    if(!original.controls.count(hash))textureHashPrograms[hash].insert(profile);
    textureIBPrograms[hash].insert(profile);
@@ -2531,6 +2553,8 @@ void selectSkinFrames(TintDevice* device,bool advance=false){
  }
 }
 struct Catalog : ms::vkcap::Registration {
+ // Evidence for companion INIs during preparation only, never a condition for normal IB matching.
+ std::set<std::pair<unsigned,std::string>> rigTargets;
  std::vector<SharedSkin> skins;
  std::vector<SkinAnimation> animations;
  std::vector<SkinImage> images;
@@ -12939,6 +12963,19 @@ const TextureProgram::Original::DiffuseAlias* diffuseForDraw(const TextureProgra
  }
  return candidate;
 }
+const ms::vkcap::IndexIdentity* companionHide(const TextureProgram::Original& original,const ms::vkcap::RenderDraw& draw){
+ if(!draw.indexed||draw.opaque()||draw.baseVertex||!draw.hasWork())return nullptr;
+ const ms::vkcap::IndexIdentity* candidate=nullptr;
+ for(const auto& index:draw.indices){
+  if(original.hashes.count(index.hash))return nullptr;
+  const auto it=original.hideAliases.find(index.hash);
+  if(it==original.hideAliases.end())continue;
+  if(!index.observable||index.first||index.total!=draw.count||it->second.count!=draw.count)return nullptr;
+  if(candidate&&original.hideAliases.at(candidate->hash).hash!=it->second.hash)return nullptr;
+  candidate=&index;
+ }
+ return candidate;
+}
 std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,
         TintDevice& device,const TintCmd& bind,unsigned profile,const std::array<TintSet*,8>& sets,TextureTargets& targets,
         DescriptorSources& sources,VertexSources& vertices,migoto::DrawUndo& undo,
@@ -13012,7 +13049,25 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   else diagnoseDiffuse(2,"索引范围或上传身份未确认");
  }
  if(diffuse&&(!explicitMatches.empty()||textureHashBound(diffuse->hash)))diffuse=nullptr;
- if(!diffuse&&!sampleShapes&&!bufferShapes&&observed.shaderLists.empty()&&explicitMatches.empty()&&(!nativeIndex||!original.hashes.count(*nativeIndex))&&
+ const TextureProgram::Original::DiffuseAlias* peer=nullptr;
+ if(!diffuse&&!original.diffusePeers.empty()&&!original.diffuseAliases.empty()&&explicitMatches.empty()&&
+    draw.indexed&&!draw.opaque()&&!draw.baseVertex){
+  const auto& rule=original.diffuseAliases.begin()->second;
+  const auto sameOwner=std::find_if(draw.indices.begin(),draw.indices.end(),[&](const auto& index){
+   const auto row=original.diffusePeers.find(index.hash);
+   return index.observable&&!index.first&&index.total==draw.count&&row!=original.diffusePeers.end()&&row->second==draw.count;
+  });
+  if(sameOwner!=draw.indices.end()&&!textureHashBound(rule.hash)){
+   const auto state=device.textureLogic.find({textureKey(profile),true});
+   if(state!=device.textureLogic.end()){
+    for(const auto& image:state->second.diffuseImages){
+     if(image.generation&&textureHashBound(image.hash)){peer=&rule;break;}
+    }
+   }
+  }
+ }
+ const auto* hidden=(!original.hideAliases.empty()&&explicitMatches.empty())?companionHide(original,draw):nullptr;
+ if(!hidden&&!peer&&!diffuse&&!sampleShapes&&!bufferShapes&&observed.shaderLists.empty()&&explicitMatches.empty()&&(!nativeIndex||!original.hashes.count(*nativeIndex))&&
     std::none_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return original.hashes.count(index.hash)!=0;})&&
     std::none_of(resources.begin(),resources.end(),[&](const auto& resource){return original.hashes.count(resource.hash)!=0;}))return {};
  auto add=[&](const std::string& key,std::optional<uint32_t> hash,std::string identity={},bool check=true){
@@ -13023,6 +13078,12 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  uint32_t first=draw.first;
  for(const auto& index:draw.indices){
   if(original.hashes.count(index.hash)){first=index.first;add("ib",index.hash);break;}
+ }
+ if(hidden){
+  const auto& rule=original.hideAliases.at(hidden->hash);
+  first=hidden->first;add("ib",hidden->hash);
+  observed.vulkanSlotMatches["ib"].emplace_back(rule.hash,rule.section);
+  observed.checks.push_back("ib");
  }
  if(!observed.bindings.count("ib")&&draw.indexed){
   if(const auto hash=T().boundResource(gpuHandle(command),{ResourceKind::Index},!draw.opaque())){add("ib",*hash);}
@@ -13060,11 +13121,24 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
     targets.emplace(key,std::make_pair(set,binding));
     if(captured||found!=resources.end()){
      add(key,found==resources.end()?std::nullopt:std::optional<uint32_t>(found->hash),identity,check);
-     if(diffuse&&check&&sampled&&captured&&captured->generation&&slot==*(*material)[0]&&
+     if((diffuse||peer)&&check&&sampled&&captured&&captured->generation&&
         captured->handle==gpuHandle(sets[set]->images[binding].imageView)&&
         migoto::startsWith(key,"ps-t")&&(found==resources.end()||!original.hashes.count(found->hash))){
-      observed.vulkanSlotMatches[key].emplace_back(diffuse->hash,diffuse->section);
-      observed.checks.push_back(key);
+      auto& state=device.textureLogic[{textureKey(profile),true}];
+      const bool primary=diffuse&&slot==*(*material)[0];
+      bool sameImage=false;
+      if((primary||peer)&&found!=resources.end()){
+       if(const auto id=T().observationIdentity(gpuHandle(command),*found);
+          id&&id->view==captured->handle&&id->viewGeneration==captured->generation){
+        if(primary)state.rememberDiffuse(*id);
+        else sameImage=state.sharedDiffuse(*id);
+       }
+      }
+      if(primary||sameImage){
+       const auto& rule=primary?*diffuse:*peer;
+       observed.vulkanSlotMatches[key].emplace_back(rule.hash,rule.section);
+       observed.checks.push_back(key);
+      }
      }
      if(!sampled&&captured){observed.bindings.at(key).buffer=storeBufferRef(*captured);}
      if(shape!=device.drawShapes.end()){
@@ -13183,6 +13257,11 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   }
  };
  changed(selected.bindings);
+ if(peer&&T().inspectShaders&&!(logic.diffuseNotes&32)&&!observed.vulkanSlotMatches.empty()&&
+    selected.bindings.count(observed.vulkanSlotMatches.begin()->first)){
+  logic.diffuseNotes|=32;
+  T().noteTextureEvent("vulkan-material-alias",T().renderMods.at(profile)+" 同一主贴图的附属绘制已选图");
+ }
  if(diffuse&&T().inspectShaders&&!observed.vulkanSlotMatches.empty()){
   const auto& slot=observed.vulkanSlotMatches.begin()->first;
   if(selected.bindings.count(slot))diagnoseDiffuse(8,"原始 INI 已选图，实际换绑见 vulkan-texture-first-bind");
@@ -14032,7 +14111,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    undo.commit();
    if(T().inspectShaders&&original&&execution.skip&&draw.indexed&&!draw.opaque()&&logic.indexPlans.size()<64){
     for(const auto& index:draw.indices){
-     if(!program.original->hashes.count(index.hash))continue;
+     if(!program.original->hashes.count(index.hash)&&!program.original->hideAliases.count(index.hash))continue;
      uint64_t indices=0;
      for(const auto* phase:{&execution.before,&execution.after})for(const auto& step:*phase){
       if(const auto* pass=std::get_if<TextureExecution::Graphics>(&step);pass&&pass->bindings.index){
@@ -14043,7 +14122,8 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
       char hash[12];std::snprintf(hash,sizeof hash,"%08x",index.hash);
       T().noteTextureEvent("vulkan-ini-range",T().renderMods.at(profile)+" 已规划 ib="+hash+
        " native="+std::to_string(index.first)+"+"+std::to_string(draw.count)+
-       " skip=1 mod_ib_indices="+std::to_string(indices));
+       " skip=1 mod_ib_indices="+std::to_string(indices)+
+       (program.original->hideAliases.count(index.hash)?" rig_companion=1":""));
      }
      break;
     }
@@ -17614,6 +17694,83 @@ void indexFaceDiffuse(TextureProgram::Original& original,const texdiag::Doc& doc
   original.diffuseAliases.emplace(*ib,TextureProgram::Original::DiffuseAlias{*hash,mesh.subs[0].second,entry.name});
  });
  if(conflict)original.diffuseAliases.clear();
+ if(original.diffuseAliases.empty())return;
+ for(const auto& [key,mesh]:table.byIb){
+  if(mesh.avatar!=owner->avatar||mesh.build!=owner->build||mesh.subs.size()!=1||mesh.subs[0].first||
+     !mesh.subs[0].second||lowerLod(mesh.mesh)||packed.count(key))continue;
+  const auto ib=vkcap::drawHash(key);
+  if(!ib||original.hashes.count(*ib)||original.diffuseAliases.count(*ib))continue;
+  original.diffusePeers.emplace(*ib,mesh.subs[0].second);
+ }
+}
+// A PC hide rule may target a different mesh of the same skinned garment.
+// Neither a similar label nor an equal vertex/bone count proves equivalence.
+bool namedCompanion(const std::string& part,const std::string& name){
+ if(name.size()<3||!migoto::istarts(part,"hide"))return false;
+ size_t start=4;
+ while(start<part.size()&&(part[start]=='_'||part[start]=='-'))++start;
+ if(pcdb::lower(part.substr(start,name.size()))!=pcdb::lower(name))return false;
+ const size_t end=start+name.size();
+ return end==part.size()||part[end]=='_'||part[end]=='-'||(part[end]>='A'&&part[end]<='Z');
+}
+void indexCompanionHides(TextureProgram::Original& original,const texdiag::Doc& doc,const migoto::Engine& verifier,
+                         const std::set<std::string>& packed,const pcdb::DeviceMap& table,
+                         const std::vector<SkeletonRenderer>& rig,const std::string& root,const std::string& build){
+ if(packed.empty()||rig.empty()||build.empty())return;
+ std::string avatar;
+ for(const auto& hash:packed){
+  const auto* anchor=table.find(hash);
+  if(!anchor||anchor->build!=build||anchor->avatar.empty()||(!avatar.empty()&&anchor->avatar!=avatar))return;
+  avatar=anchor->avatar;
+ }
+ const auto path="/"+pcdb::lower(root)+"/";
+ if(path.find("/"+avatar+"/")==path.npos&&path.find("/"+avatar+"(clone)/")==path.npos&&
+    path.find("/"+avatar+"_manekin(clone)/")==path.npos)return;
+ auto fits=[](const SkeletonRenderer& r,const pcdb::Mesh& mesh){
+  return !lowerLod(mesh.mesh)&&!lowerLod(r.target.mesh)&&r.target.vertices==mesh.vertices&&
+         r.target.submeshes==mesh.subs.size()&&r.target.submeshes==1&&(!mesh.bones||mesh.bones==r.bones.size())&&
+         meshName(r.target.mesh)==meshName(mesh.mesh)&&meshName(r.target.renderer)==meshName(mesh.renderer);
+ };
+ std::set<uint32_t> conflicts;
+ for(const auto& rule:doc.rules){
+  if(rule.kind!="control"||!rule.gpu.empty()||!migoto::istarts(rule.part,"hide")||rule.first>=0||rule.count>=0)continue;
+  const auto hash=vkcap::drawHash(rule.hash);
+  if(!hash||!original.hashes.count(*hash))continue;
+  const auto entries=verifier.overrides.find(*hash);
+  if(entries==verifier.overrides.end()||entries->second.size()!=1)continue;
+  const auto& entry=entries->second.front();
+  std::string qualified;
+  migoto::namespacedSection(rule.section,original.mainNs,qualified);
+  if((migoto::lower(entry.name)!=migoto::lower(rule.section)&&migoto::lower(entry.name)!=migoto::lower(qualified))||
+     entry.drawMatch||!entry.vulkanMatch.empty()||entry.filterIndex!=FLT_MAX||!entry.list||
+     !entry.list->pre.unavailable.empty()||!entry.list->post.unavailable.empty()||
+     !entry.list->post.commands.empty()||entry.list->pre.commands.size()!=1||
+     entry.list->pre.commands.front()->kind()!=migoto::Kind::Skip)continue;
+  const auto* source=table.find(rule.hash);
+  if(!source||source->avatar!=avatar)continue;
+  const SkeletonRenderer *from=nullptr,*to=nullptr;
+  bool ambiguous=false;
+  for(const auto& r:rig){
+   if(fits(r,*source)){if(from)ambiguous=true;from=&r;}
+   if(namedCompanion(rule.part,r.name)){if(to)ambiguous=true;to=&r;}
+  }
+  if(ambiguous||!to||!from||from==to||from->bones.size()<2||from->bones!=to->bones||
+     from->parents!=to->parents||from->bindposes.empty()||from->bindposes!=to->bindposes)continue;
+  for(const auto& [key,mesh]:table.byIb){
+   if(mesh.avatar!=avatar||mesh.build!=build||!fits(*to,mesh)||mesh.subs.front().first||
+      !mesh.subs.front().second||packed.count(key))continue;
+   if(table.base){
+    const auto* older=table.base->find(key);
+    if(older&&(older->avatar!=avatar||!fits(*to,*older)||older->subs!=mesh.subs))continue;
+   }
+   const auto ib=vkcap::drawHash(key);
+   if(!ib||original.hashes.count(*ib)||conflicts.count(*ib))continue;
+   const auto inserted=original.hideAliases.emplace(*ib,TextureProgram::Original::HideAlias{*hash,mesh.subs.front().second,entry.name});
+   if(!inserted.second&&inserted.first->second.hash!=*hash){
+    conflicts.insert(*ib);original.hideAliases.erase(*ib);
+   }
+  }
+ }
 }
 struct TextureImport {
  static int materialRole(const std::string& role){
@@ -17626,6 +17783,7 @@ struct TextureImport {
  std::vector<SkinImage> pending;
  std::shared_ptr<const SkinImageFile> file;
  std::string sharedDir;
+ unsigned rigId=0;std::string rigFile;
  std::map<std::tuple<std::string,std::string,bool>,std::string> resources;
  TextureImport(const std::string& shared,const std::string& name,const std::string& dir,const std::string& manifest,const Json& doc,unsigned base):
   imageBase(base),file(std::make_shared<SkinImageFile>(SkinImageFile{dir,jstr(doc,"generation",64),0,manifest})),sharedDir(shared){
@@ -18034,6 +18192,11 @@ struct TextureImport {
    };
    addResources(doc,parsed,file,nullptr);
    indexFaceDiffuse(original,parsed.doc,verifier,packedHashes,android);
+   if(rigId&&exists(rigFile))try{
+    std::string root,build;
+    const auto rig=readSkeleton(rigFile,&root,rigId,&build);
+    indexCompanionHides(original,parsed.doc,verifier,packedHashes,android,rig,root,build);
+   }catch(const std::exception& error){skipped.push_back("附属网格骨骼校验失败："+std::string(error.what()));}
    // Preserve the original INI slots for command evaluation. An IB draw identifies
    // the material, not the device's descriptor numbering.
    for(const auto& rule:parsed.doc.rules){
@@ -18951,9 +19114,18 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
     const bool legacy=doc.at("gpuIni").type==Json::Null&&std::any_of(rows.begin(),rows.end(),[](const auto& row){
      return !row.at("textures").array.empty()&&texdiag::str(row,"kind")=="hash-unknown"&&texdiag::str(row,"matchVulkan").empty();
     });
-    if(face||legacy){
+    const bool companions=!session.empty()&&catalog.rigTargets.size()==1&&doc.at("gpuIni").type!=Json::Null&&
+      !doc.at("diag").at("packedHashes").array.empty()&&std::any_of(rows.begin(),rows.end(),[](const auto& row){
+       return texdiag::str(row,"kind")=="control"&&migoto::istarts(texdiag::str(row,"part"),"hide");
+      });
+    if(companions){
+     const auto& [id,outfit]=*catalog.rigTargets.begin();
+     in.rigId=id;
+     in.rigFile=shared+"/skeletons/"+std::to_string(id)+(outfit.empty()?"":"/"+outfit)+"/skeleton.json";
+    }
+    if(face||legacy||companions){
      evidence.loadPc(shared);
-     const bool needsDeviceLayout=face||std::any_of(rows.begin(),rows.end(),[&](const auto& row){
+     const bool needsDeviceLayout=face||companions||std::any_of(rows.begin(),rows.end(),[&](const auto& row){
       if(texdiag::str(row,"kind")!="hash-unknown"||!texdiag::str(row,"matchVulkan").empty())return false;
       const auto uses=pc.byTexture.find(pcdb::lower(texdiag::str(row,"hash")));
       if(uses==pc.byTexture.end())return false;
@@ -18966,7 +19138,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
     }
     const pcdb::Db emptyPc;
     const pcdb::DeviceMap emptyDevice;
-    in.textureOnly(doc,face||legacy?pc:emptyPc,face||legacy?evidence.learned:emptyDevice,loadIniLibraries(shared,libraryStamp(shared)));
+    in.textureOnly(doc,face||legacy?pc:emptyPc,face||legacy||companions?evidence.learned:emptyDevice,loadIniLibraries(shared,libraryStamp(shared)));
     if(face&&T().inspectShaders&&in.program.original){
      notes.push_back(name+"：面部主贴图已验证的索引候选 "+std::to_string(in.program.original->diffuseAliases.size()));
     }
@@ -19044,6 +19216,12 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
     for(const auto& [ib,alias]:in.program.original->diffuseAliases){
      registerIndex(ib);catalog.renderIndexLengths[ib]=alias.count;
     }
+    for(const auto& [ib,alias]:in.program.original->hideAliases){
+     registerIndex(ib);catalog.renderIndexLengths[ib]=alias.count;
+    }
+    for(const auto& [ib,count]:in.program.original->diffusePeers){
+     registerIndex(ib);catalog.renderIndexLengths[ib]=count;
+    }
     for(const auto& stream:in.program.original->streams){registerIndex(stream.ib);}
     for(const auto& rule:in.program.original->overrides){
      for(const auto& term:rule.route.terms){if(term.slot.kind==vkcap::ResourceKind::Index){registerIndex(term.hash);}}
@@ -19106,6 +19284,10 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
   bool needsLive=false;
   if(std::find(compatibility.begin(),compatibility.end(),name)==compatibility.end())try{
    const auto summary=readSummary(dir);
+   if(!session.empty()){
+    catalog.rigTargets.insert(summary.lodTargets.begin(),summary.lodTargets.end());
+    if(summary.id>=10000000&&summary.id<=10001999&&summary.outfit.empty())catalog.rigTargets.emplace(summary.id,"");
+   }
    auto m=loadModelFile(dir,false,true,-1,summary.generation,true,!summary.animated||summary.animationEffects);
    needsLive=m->logic.driven||bool(m->logic.geometrySelector);
    const auto persistFile=logicPersistFile(shared,name);

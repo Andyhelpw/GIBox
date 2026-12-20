@@ -930,6 +930,16 @@ endif
  table.byIb.at("11112222").build="version";
  rule.gpu="explicit";assert(index({"01020304"})==0);rule.gpu.clear();
  assert(index({"01020304"})==1);
+ assert(original.diffusePeers.count(0x11223344)&&!original.diffusePeers.count(0x11221122));
+ TintDevice::TextureLogic state;
+ vkcap::ObservationIdentity image{{{vkcap::ResourceKind::Texture},7},2,3,0,4,5};
+ state.rememberDiffuse(image);
+ image.view++;image.viewGeneration++; // a new view of the same image
+ assert(state.sharedDiffuse(image));
+ image.layer++;assert(!state.sharedDiffuse(image));image.layer--;
+ image.mip++;assert(!state.sharedDiffuse(image));image.mip--;
+ image.generation++;assert(!state.sharedDiffuse(image));image.generation--;
+ image.resource.hash++;assert(!state.sharedDiffuse(image));
  vkcap::MaterialTextureSlots slots{};
  vkcap::RenderDraw draw;draw.indexed=true;draw.instances=1;draw.count=30;
  draw.indices.push_back({0x11112222,0,30});
@@ -953,6 +963,45 @@ endif
  draw.indices.front().hash=0x11223344;assert(!diffuseForDraw(original,draw,&slots));
  mesh("12121212","face","a");table.byIb.at("12121212").vertices++;
  assert(index({"01020304"})==0);
+}
+static void companionHideTrial(){
+ using namespace ms;
+ TextureProgram::Original original;
+ original.hashes={0xaabbccdd};
+ texdiag::Doc doc;
+ auto& rule=doc.rules.emplace_back();
+ rule.section="TextureOverrideHideTrimOuter";rule.part="HideTrimOuter";rule.kind="control";rule.hash="aabbccdd";
+ pcdb::DeviceMap table;
+ auto mesh=[&](std::string ib,std::string name,unsigned vertices){
+  auto& row=table.byIb[ib];row.ib=ib;row.mesh=row.renderer=name;row.avatar="avatar_test";
+  row.build="test";row.vertices=vertices;row.bones=2;row.subs={{0,18}};
+ };
+ mesh("12345678","base",30);mesh("aabbccdd","outer",10);mesh("ccbbaadd","trim",12);
+ SkeletonRenderer source{"Outer",{"Outer","Outer",10,1,2},{"root","bone"},{-1,0},Bytes(128)};
+ auto other=source;other.name="Trim";other.target={"Trim","Trim",12,1,2};
+ auto check=[&](const std::string& ini){
+  migoto::Engine engine;
+  engine.load({{"","[TextureOverrideHideTrimOuter]\nhash = aabbccdd\n"+ini}},true);
+  engine.start();original.hideAliases.clear();
+  vkhook::indexCompanionHides(original,doc,engine,{"12345678"},table,{source,other},"Root/Avatar_Test(Clone)/Rig","test");
+  return original.hideAliases.size();
+ };
+ const std::string skip="handling = skip\n";
+ assert(!check("if 1\n"+skip+"endif\n"));
+ assert(!check("match_first_index = 0\n"+skip));
+ assert(!check(skip+"draw = 3, 0\n"));
+ other.bindposes[0]++;assert(!check(skip));other.bindposes[0]--;
+ std::swap(other.bones[0],other.bones[1]);assert(!check(skip));other.bones=source.bones;
+ other.parents[1]=-1;assert(!check(skip));other.parents=source.parents;
+ table.byIb["ccbbaadd"].avatar="other";assert(!check(skip));table.byIb["ccbbaadd"].avatar="avatar_test";
+ rule.part="HideTrimmer";assert(!check(skip));rule.part="HideTrimOuter";
+ assert(check(skip)==1);
+ vkcap::RenderDraw draw{true,18,1,0,0,0};
+ draw.indices.push_back({0xccbbaadd,0,18});
+ assert(companionHide(original,draw)==&draw.indices[0]);
+ draw.count=9;assert(!companionHide(original,draw));draw.count=18;
+ draw.indices[0].observable=false;assert(!companionHide(original,draw));draw.indices[0].observable=true;
+ draw.indices.push_back({0xaabbccdd,0,18});assert(!companionHide(original,draw));
 }
 static void livePixelBindingTrial(){
  ms::LogicSpec spec;
@@ -4570,9 +4619,25 @@ static void ordinaryTextureTrial(){
  auto whole=[&](){calls.clear();onCmdDrawIndexed(command,uint32_t(index.size()/2),1,0,0,0);};
  whole();
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),index.size()/2,gpuHandle(original)}));
+ ini.diffusePeers[0x12345321]=30;indexTextureHashes();
+ ms::vkcap::RenderDraw peer{true,30,1,0,0,0};
+ peer.indices.push_back({0x12345321,0,30});
+ const auto primarySlot=dev.textureSlots[ui][0];dev.textureSlots[ui][0].reset();
+ const auto peerPlan=planTextureDraw(command,peer);
+ assert(peerPlan&&peerPlan->originalIni&&!peerPlan->bindings.empty());
+ peer.indices.front().observable=false;
+ const auto stalePlan=planTextureDraw(command,peer);
+ assert(!stalePlan||stalePlan->bindings.empty());
+ ini.diffusePeers.clear();dev.textureSlots[ui][0]=primarySlot;
  ini.hashes.insert(hash);indexTextureHashes();whole();
  assert((calls==std::vector<uintptr_t>{index.size()/2}));
  ini.diffuseAliases.clear();dev.textureLogic.clear();
+ ini.hashes={0x88881111};
+ ini.files={{"","[TextureOverrideHideTrim]\nhash = 88881111\nhandling = skip\n"}};
+ ini.hideAliases[paimonBodyHash]={0x88881111,uint32_t(index.size()/2),"TextureOverrideHideTrim"};
+ indexTextureHashes();whole();assert(calls.empty());
+ calls.clear();onCmdDrawIndexed(command,6,1,0,0,0);assert((calls==std::vector<uintptr_t>{6}));
+ ini.hideAliases.clear();dev.textureLogic.clear();
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
@@ -6795,6 +6860,7 @@ int main(){
  texFxTransparencySpanTrial();
  shaderCaptureTrial();
  diffuseAliasTrial();
+ companionHideTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
