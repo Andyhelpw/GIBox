@@ -1481,25 +1481,48 @@ width = 256
 height = 128
 format = R16G16B16A16_FLOAT
 )ini";
- for(const auto& ns:std::array<std::string,2>{"","Mods\\layers\\panel.ini"})for(int mode=0;mode<4;mode++){
+ for(const auto& ns:std::array<std::string,2>{"","Mods\\layers\\panel.ini"})for(int mode=0;mode<5;mode++){
   auto source=effect;
   if(mode==3)source+="filename = image.dds\n";
   if(mode==2)source.insert(source.find("run = CustomShaderCombine"),"ResourceSaved = copy ResourceField\n");
   Engine anim;anim.load({{ns,source}},true);anim.start();
   info.isolateComposites=mode!=0;
+  info.presentTarget={};
+  if(mode==4){
+   info.describeAttachment=[&](const AttachmentRef& ref)->std::optional<ImageDimensions>{
+    if(ref==back.attachment)return ImageDimensions{1200,600,1,1};
+    if(ref.view==41)return ImageDimensions{256,128,1,1};
+    return {};
+   };
+   info.presentTarget=[](uint64_t,const ResourceDef& def){
+    CHECK_EQ(def.values.at("width"),"256");
+    auto field=Ref::attached({41,2});
+    field.attachmentLease=std::make_shared<int>(1);
+    return AttachmentAllocation{field};
+   };
+  }
   for(int frame=1;frame<=12;++frame){
    {
     DrawUndo undo;
     const auto draw=anim.planPresentPre(info,undo);
-    if(mode!=1&&frame>=2){CHECK(draw.unsupported);}
+    if(mode!=1&&mode!=4&&frame>=2){CHECK(draw.unsupported);}
     else{
      CHECK(!draw.unsupported&&draw.draws.size()==1&&draw.clears.empty());
-     CHECK_EQ(draw.omittedComposites.size(),size_t(frame%4==2));
+     CHECK_EQ(draw.omittedComposites.size(),size_t(mode==1&&frame%4==2));
+     CHECK_EQ(draw.composites.size(),size_t(mode==4&&frame%4==2));
+     if(!draw.composites.empty()){
+      const auto& layer=*draw.composites[0].plan;
+      CHECK(layer.clears.size()==1&&layer.preDraws==2&&layer.draws.size()==2);
+      const auto& field=layer.draws.at(0).outputs.at(0);
+      CHECK(field.attachmentLease&&field.attachment.view==41&&layer.draws.at(1).bindings.at("ps-t6")==field);
+      CHECK(layer.draws.at(1).outputs.at(0)==back&&layer.draws.at(0).viewport.value()[0]==256);
+      CHECK(draw.draws.at(0).outputs.at(0)==back);
+     }
      undo.commit();
     }
    }
    anim.frame(frame,true);
-   CHECK_EQ(anim.privateGlobal("$phase",ns)->value,float(mode==1?frame%4:1));
+   CHECK_EQ(anim.privateGlobal("$phase",ns)->value,float((mode==1||mode==4)?frame%4:1));
   }
  }
 }

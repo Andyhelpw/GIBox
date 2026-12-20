@@ -1573,6 +1573,39 @@ static void temporaryAttachmentFormatTrial(){
  gpuCmdCopyImage=copier;
  upCmdPipelineBarrier=barrier;gpuCmdResolveImage=resolve;
 }
+static void presentLayerTrial(){
+ migoto::ResourceDef def;
+ def.values={{"width","640"},{"height","360"},{"type","Texture2D"},{"format","DXGI_FORMAT_R16G16B16A16_FLOAT"},
+             {"mode","mono"},{"msaa","1"},{"msaa_quality","0"},{"mips","1"},{"array","1"},{"bind_flags","render_target shader_resource"}};
+ const auto spec=fixedColorSpec(def);
+ assert(spec&&spec->format==VK_FORMAT_R16G16B16A16_SFLOAT&&spec->size.width==640&&spec->size.height==360);
+ for(const auto& bad:std::map<std::string,std::string>{{"width","640px"},{"height","0"},{"msaa","4"},{"format","D32_FLOAT"},
+     {"array","2"},{"mips","3"},{"filename","source.dds"},{"bind_flags","unordered_access"},{"type","Buffer"}}){
+  auto other=def;other.values[bad.first]=bad.second;assert(!fixedColorSpec(other));
+ }
+ PresentBatch outer,left,right;
+ auto draw=[](PresentBatch& batch,unsigned count){
+  TextureExecution::Graphics pass{};pass.draw.count=count;
+  batch.draws.emplace_back(std::move(pass));
+ };
+ draw(outer,1);draw(outer,6);
+ draw(left,2);draw(left,3);
+ draw(right,4);draw(right,5);
+ outer.attachments.before={{1,1,RecordedBufferClear{}},{1,2,RecordedBufferClear{}},{2,3,RecordedBufferClear{}}};
+ left.attachments.before={{0,0,RecordedTemporaryClear{}},{0,0,RecordedOutputBinding{}},{1,0,RecordedOutputBinding{}}};
+ right.attachments.before=left.attachments.before;
+ auto lease=std::make_shared<int>(9);
+ left.pins.attachmentPins.insert(lease);
+ splicePresent(outer,left,1,2);
+ splicePresent(outer,right,3,3);
+ assert(outer.pins.attachmentPins.count(lease)&&outer.draws.size()==6);
+ for(size_t i=0;i<6;++i)assert(std::get<TextureExecution::Graphics>(outer.draws[i]).draw.count==i+1);
+ const std::vector<size_t> order{1,1,1,2,3,3,3,4,6};
+ assert(outer.attachments.before.size()==order.size());
+ for(size_t i=0;i<order.size();++i)assert(outer.attachments.before[i].beforeDraw==order[i]);
+ assert(std::holds_alternative<RecordedBufferClear>(outer.attachments.before[4].action));
+ std::cout<<"Vulkan Present layer PASS (declared format and extent, child transfer ordering, retained lease)\n";
+}
 static void temporaryGroupBudgetTrial(){
  static uint64_t serial=10000,created=0,allocated=0,submits=0;
  const auto device=fake<VkDevice>(9910);
@@ -6696,6 +6729,7 @@ int main(){
  sharedAnimationTrial();
  animationFrameTrial();
  sharedBundleIniTrial();
+ presentLayerTrial();
  temporaryGroupBudgetTrial();
  publicUniformTrial();publicMaskTrial();publicResourcesTrial();
  publicRegionTrial();

@@ -16,7 +16,11 @@ struct ResumeTrial {
  std::shared_ptr<ResumedPass> resumed=std::make_shared<ResumedPass>();
  SkinBuffer readback{};
  void* bytes=nullptr;
- void record(VkDevice device,const TextureUpload& upload,VkCommandBuffer cb,VkPipeline pipeline,uint32_t groups){
+ VkImage layer{};
+ VkImageView layerView{};
+ VkDeviceMemory layerMemory{};
+ std::unique_ptr<TintDevice> screen;
+ void record(VkDevice device,VkPhysicalDevice physical,const TextureUpload& upload,VkCommandBuffer cb,VkPipeline pipeline,uint32_t groups){
   constexpr VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_D32_SFLOAT};
   constexpr VkImageAspectFlags aspects[]={VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT};
   VkAttachmentDescription attachments[2]{};
@@ -46,12 +50,60 @@ struct ResumeTrial {
   assert(vkCreateFramebuffer(device,&frame,nullptr,&framebuffer)==VK_SUCCESS);
   VkClearValue clear[2]{};clear[0].color.float32[0]=1;clear[1].depthStencil.depth=0.75f;
   const VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,nullptr,initial,framebuffer,{{0,0},{4,4}},2,clear};
+  // The auxiliary color target intentionally has a different aspect and
+  // extent from the parent. Check real writes at the far edge, plus LOAD
+  // preservation of both parent attachments after the round trip.
+  screen=std::make_unique<TintDevice>();
+  auto& dev=*screen;
+  dev.shaders.physical=physical;
+  dev.targets.pass(initial,info);
+  dev.targets.framebuffer(framebuffer,frame);
+  const auto rec=dev.targets.begin(begin,VK_SUBPASS_CONTENTS_INLINE);
+  migoto::ResourceDef def;
+  def.values={{"type","Texture2D"},{"width","7"},{"height","3"},{"format","DXGI_FORMAT_R16G16B16A16_FLOAT"},
+              {"mode","mono"},{"bind_flags","render_target shader_resource"}};
+  const auto spec=fixedColorSpec(def);
+  assert(spec&&spec->size.width==7&&spec->size.height==3&&spec->format==VK_FORMAT_R16G16B16A16_SFLOAT);
+  const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,spec->format,
+   {7,3,1},1,1,spec->samples,VK_IMAGE_TILING_OPTIMAL,spec->usage|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
+  assert(vkCreateImage(device,&ci,nullptr,&layer)==VK_SUCCESS);
+  VkMemoryRequirements req{};vkGetImageMemoryRequirements(device,layer,&req);
+  const VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,req.size,uint32_t(__builtin_ctz(req.memoryTypeBits))};
+  assert(vkAllocateMemory(device,&alloc,nullptr,&layerMemory)==VK_SUCCESS&&vkBindImageMemory(device,layer,layerMemory,0)==VK_SUCCESS);
+  const VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,layer,spec->type,spec->format,{},spec->range};
+  assert(vkCreateImageView(device,&vi,nullptr,&layerView)==VK_SUCCESS);
+  dev.targets.image(layer,ci);dev.targets.view(layerView,vi);
+  auto ref=migoto::Ref::attached({gpuHandle(layerView),dev.targets.views.at(layerView).generation});
+  ref.attachmentLease=std::make_shared<int>(1);
+  dev.temporaryImageLeases[layerView]=ref.attachmentLease;
+  auto request=[&]{return presentLayerFramebuffer(dev,rec,ref);};
+  assert(!request().pass);
+  serviceResumedPasses(device,dev);
+  const auto output=request();
+  assert(output.pass&&output.pass->independent&&output.pass->independent->layout.standaloneExtent[0]==7);
+  assert(request().pass==output.pass&&dev.outputFramebufferRequests.empty());
+  const VkImageMemoryBarrier init{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+   VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,layer,spec->range};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,0,nullptr,0,nullptr,1,&init);
   vkCmdBeginRenderPass(cb,&begin,VK_SUBPASS_CONTENTS_INLINE);
   TextureExecution::Dispatch job{};job.pipeline=pipeline;job.groups={groups,1,1};
   job.scope={framebuffer,begin.renderArea,resumed};
   recordComputeDispatch(cb,job,{});
+  const VkRect2D area{{0,0},spec->size};
+  const std::vector<TimedAttachmentOperation> ops{
+   {0,0,RecordedOutputBinding{{output.pass->framebuffer,area,output.pass}}},
+   {1,0,RecordedOutputBinding{job.scope}}};
+  size_t next=0;
+  recordAttachmentOperations(cb,ops,next,0);
+  VkClearAttachment colorWrite{};colorWrite.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
+  colorWrite.clearValue.color.float32[1]=1.0f;
+  const VkClearRect rect{area,0,1};
+  vkCmdClearAttachments(cb,1,&colorWrite,1,&rect);
+  recordAttachmentOperations(cb,ops,next,1);
+  assert(next==2);
   vkCmdEndRenderPass(cb);
-  std::array<uint32_t,32> zero{};
+  std::array<uint32_t,32+42> zero{};
   assert(makeSkinBuffer(device,upload,readback,sizeof(zero),VK_BUFFER_USAGE_TRANSFER_DST_BIT,zero.data(),VK_WHOLE_SIZE,nullptr,&bytes));
   const VkMemoryBarrier sync{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&sync,0,nullptr,0,nullptr);
@@ -59,6 +111,8 @@ struct ResumeTrial {
    const VkBufferImageCopy region{i*64,0,0,{aspects[i],0,0,1},{0,0,0},{4,4,1}};
    vkCmdCopyImageToBuffer(cb,images[i],VK_IMAGE_LAYOUT_GENERAL,readback.buffer,1,&region);
   }
+  const VkBufferImageCopy region{128,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{0,0,0},{7,3,1}};
+  vkCmdCopyImageToBuffer(cb,layer,VK_IMAGE_LAYOUT_GENERAL,readback.buffer,1,&region);
   const VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
  }
@@ -67,6 +121,11 @@ struct ResumeTrial {
    assert(static_cast<uint32_t*>(bytes)[i]==255);
    assert(static_cast<float*>(bytes)[16+i]==0.75f);
   }
+  for(int i=0;i<21*4;++i)assert(static_cast<uint16_t*>(bytes)[64+i]==(i%4==1?0x3c00:0));
+  forgetOutputFramebuffers(device,*screen,[](const auto&){return true;});
+  screen.reset();
+  vkDestroyImageView(device,layerView,nullptr);vkDestroyImage(device,layer,nullptr);vkFreeMemory(device,layerMemory,nullptr);
+  std::cout<<"Vulkan fixed color layer PASS: 7x3 RGBA16F and parent 4x4 color/depth readback\n";
   vkUnmapMemory(device,readback.memory);releaseSkinBuffer(device,readback);
   vkDestroyFramebuffer(device,framebuffer,nullptr);
   vkDestroyRenderPass(device,initial,nullptr);vkDestroyRenderPass(device,resumed->handle,nullptr);
@@ -223,7 +282,7 @@ vb1 = ResourceWeights
   // Only change set 0. Set 1 and the native compute pipeline must have been restored.
   vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&referenceSet,0,nullptr);
   ResumeTrial resume;
-  if(live)resume.record(device,dev.upload,cb,pipeline,groups);
+  if(live)resume.record(device,physical,dev.upload,cb,pipeline,groups);
   else vkCmdDispatch(cb,groups,1,1);
   const auto& gpu=skin.profiles[profile];
   const VkDescriptorSet expected[]={writeSkinSet(device,skin,gpu.input,v[2],buffers[6]),gpu.count};
@@ -292,6 +351,8 @@ int main(){
  void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  load(cmdCopyBuffer,"vkCmdCopyBuffer");
+ load(gpuCreateFramebuffer,"vkCreateFramebuffer");load(gpuDestroyFramebuffer,"vkDestroyFramebuffer");
+ load(gpuCreateRenderPass,"vkCreateRenderPass");load(gpuDestroyRenderPass,"vkDestroyRenderPass");
  load(gpuCmdBeginRenderPass,"vkCmdBeginRenderPass");load(gpuCmdEndRenderPass,"vkCmdEndRenderPass");
  #define UP(F) load(up##F,"vk" #F)
  UP(GetPhysicalDeviceProperties);

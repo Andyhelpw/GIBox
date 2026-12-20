@@ -224,6 +224,7 @@ struct DrawInfo {
  bool live=false;
  bool presentGraphics=false;
  bool isolateComposites=false;
+ std::function<AttachmentAllocation(uint64_t,const ResourceDef&)> presentTarget{};
  bool shaderParams=false;
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
@@ -384,6 +385,12 @@ struct DrawResult {
  bool pointerRead=false;
  std::vector<std::string> unsupportedCommands;
  std::vector<std::string> omittedComposites{};
+ struct Composite {
+  size_t beforeDraw,order;
+  std::shared_ptr<DrawResult> plan;
+  std::string where;
+ };
+ std::vector<Composite> composites{};
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
@@ -579,6 +586,8 @@ struct RunState:Context {
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
  bool captureTexFxDraw=false;
+ const std::string* localTarget=nullptr;
+ const Ref* localImage=nullptr;
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
@@ -1208,7 +1217,7 @@ struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}voi
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
   CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);s.e.runList(l,s,false);}};
-inline bool omitUnavailableComposite(RunState& s,const ListSection& list);
+inline bool planIndependentComposite(RunState& s,ListSection& list);
 struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection* target=nullptr;bool together=false;std::string where;
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   auto* list=target;
@@ -1216,7 +1225,7 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
    const auto at=s.draw->nativeLists->find(target);
    if(at!=s.draw->nativeLists->end())list=at->second;
   }
-  if(s.draw&&s.draw->isolateComposites&&!together&&omitUnavailableComposite(s,*list))return;
+  if(s.draw&&s.draw->isolateComposites&&!together&&planIndependentComposite(s,*list))return;
   if(together){bool saved=s.post;s.post=false;s.e.runList(list->pre,s);s.post=true;s.e.runList(list->post,s);s.post=saved;}
   else s.e.runList(s.post?list->post:list->pre,s);}};
 inline void resourceUnsupported(RunState& s,const std::string& line,const char* why){
@@ -1540,6 +1549,7 @@ struct PoolCopy:Command {
  }
 };
 inline Ref resolveResource(RunState& s,const std::string& source){
+ if(s.localTarget&&source==*s.localTarget)return *s.localImage;
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
   const auto& slot=source=="this"?s.thisSlot:source;
@@ -1805,7 +1815,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    const bool setViewport=has(CopySetViewport);
    const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&setViewport;
    if(setViewport&&!presentViewport){
-    if(s.shaderStack.empty()||s.draw->presentGraphics||r.kind!=Ref::Attachment||!s.draw->describeAttachment){
+    if(s.shaderStack.empty()||(s.draw->presentGraphics&&!s.localTarget)||r.kind!=Ref::Attachment||!s.draw->describeAttachment){
      resourceUnsupported(s,where,"set_viewport 需要可恢复的 CustomShader 和已跟踪附件");return;
     }
     const auto extent=s.draw->describeAttachment(r.attachment);
@@ -2015,10 +2025,9 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
 // Present can contain an independent offscreen composite next to CPU
-// animation, Compute and menus. An unallocated fixed-size render target
-// cannot be cleared or sampled. Omit the complete graphics group only
-// when its intermediate never escapes as a resource or a UAV write.
-inline bool omitUnavailableComposite(RunState& s,const ListSection& list){
+// animation, Compute and menus. Plan its clear, graphics and final blend
+// as a unit. Reject a group with escaping resources or external writes.
+inline bool planIndependentComposite(RunState& s,ListSection& list){
  if(!s.draw->presentGraphics||!s.result||s.post||
     !s.shaderStack.empty()||!list.pre.unavailable.empty())return false;
  const ClearAttachment* clear=nullptr;
@@ -2060,9 +2069,29 @@ inline bool omitUnavailableComposite(RunState& s,const ListSection& list){
   if(!draw)return false;
  }
  if(!composited)return false;
- // Preserve local saves, parameter updates and their matching post list.
- for(const auto& command:list.pre.commands)if(command->kind()==Kind::Assign)command->run(s);
- s.result->omittedComposites.push_back(clear->request.where+"：独立离屏附件尚不支持，跳过该组合绘制");
+ const auto& name=clear->target;
+ auto& owner=&s.e.resourceBindings(name)==&s.e.customResources?s.e:*s.e.publicScope;
+ const auto allocation=s.draw->presentTarget?s.draw->presentTarget(owner.runtimeResourceScope(),*s.e.resourceDefinition(name)):
+   AttachmentAllocation{{},"未提供独立离屏附件"};
+ if(allocation.error||allocation.ref.kind!=Ref::Attachment||!allocation.ref.attachmentLease){
+  // Save locals for the paired post list without touching the GPU.
+  for(const auto& command:list.pre.commands)if(command->kind()==Kind::Assign)command->run(s);
+  s.result->omittedComposites.push_back(clear->request.where+"："+(allocation.error?allocation.error:"无效的离屏附件"));
+  return true;
+ }
+ auto plan=std::make_shared<DrawResult>();
+ plan->bindings=*s.bindings;
+ RunState child(s.e);
+ child.draw=s.draw;child.undo=s.undo;child.bindings=&plan->bindings;child.result=plan.get();
+ child.recursion=s.recursion;child.localTarget=&name;child.localImage=&allocation.ref;
+ s.e.runList(list.pre,child);
+ plan->preDraws=plan->draws.size();
+ if(plan->unsupported||!plan->copies.empty()||!plan->customShaders.empty()){
+  s.result->omittedComposites.push_back(plan->unsupportedCommands.empty()?clear->request.where+"：离屏绘制依赖不完整":
+                                        plan->unsupportedCommands.front());
+ }else{
+  s.result->composites.push_back({s.result->draws.size(),s.result->nextAttachmentOrder(),std::move(plan),clear->request.where});
+ }
  return true;
 }
 

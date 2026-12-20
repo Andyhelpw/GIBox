@@ -3703,7 +3703,8 @@ void serviceResumedPasses(VkDevice device,TintDevice& dev){
  pass.clearSlots.resize(passInfo.attachmentCount);
  if(create(device,&passInfo,nullptr,&pass.handle)!=VK_SUCCESS){pass.handle={};pass.unavailable=true;return;}
  if(independent){independent->pass=pass.handle;pass.independent=std::move(independent);}
- const auto& size=parent->second.size;
+ const auto size=job.independent&&job.independent->standaloneExtent[0]?
+  VkExtent2D{job.independent->standaloneExtent[0],job.independent->standaloneExtent[1]}:parent->second.size;
  const VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,pass.handle,uint32_t(attachments.size()),
                                      attachments.data(),size.width,size.height,parent->second.layers};
  if(createFrame(device,&info,nullptr,&pass.framebuffer)!=VK_SUCCESS){
@@ -3800,13 +3801,7 @@ std::optional<attachments::ImageSpec> temporaryImageSpec(TintDevice& dev,const T
  }
  return spec;
 }
-migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
-                                                  const std::string& name,migoto::AttachmentRef source,
-                                                  std::string_view format,bool storage=false,bool resolve=false){
- const auto spec=temporaryImageSpec(dev,command,source,format,storage,resolve);
- if(!spec&&resolve)return {{},"resolve_msaa 需要同格式的多采样颜色附件和可用的 Vulkan resolve 命令"};
- if(!spec)return {{},"copy_desc 缺少可用的附件描述或绘制上下文"};
- const TemporaryImageKey key{scope,name,*spec};
+migoto::AttachmentAllocation queueTemporaryImage(TintDevice& dev,const TemporaryImageKey& key){
  auto it=dev.temporaryImages.find(key);
  if(it==dev.temporaryImages.end()){
   if(dev.temporaryRequests.size()>=32)return {{},"等待排队创建 Vulkan 临时附件"};
@@ -3818,6 +3813,41 @@ migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd
  if(entry.error)return {{},entry.error};
  if(entry.retryAt<=dev.upload.clock&&dev.temporaryRequests.size()<32){dev.temporaryRequests.insert(key);}
  return {{},entry.waiting};
+}
+// A declared render target has its own extent, independent of any swapchain.
+std::optional<attachments::ImageSpec> fixedColorSpec(const migoto::ResourceDef& def){
+ const auto& values=def.values;
+ if(!values.count("type")||!values.count("width")||!values.count("height")||!values.count("format"))return {};
+ for(const auto& [key,value]:values){
+  if(key=="width"||key=="height"||key=="format")continue;
+  const auto v=migoto::lower(migoto::trim(value));
+  if(key=="type"&&v=="texture2d")continue;
+  if((key=="mips"||key=="msaa"||key=="array")&&v=="1")continue;
+  if((key=="mode"&&v=="mono")||(key=="msaa_quality"&&v=="0"))continue;
+  if(key=="bind_flags"&&(v=="render_target shader_resource"||v=="shader_resource render_target"))continue;
+  return {};
+ }
+ const auto dimension=[&](const char* key){
+  const auto text=migoto::trim(values.at(key));uint32_t size=0;
+  const auto end=text.data()+text.size();
+  const auto parsed=std::from_chars(text.data(),end,size);
+  return parsed.ec==std::errc()&&parsed.ptr==end?size:0u;
+ };
+ const auto w=dimension("width"),h=dimension("height");
+ auto format=migoto::lower(migoto::trim(values.at("format")));
+ if(migoto::startsWith(format,"dxgi_format_"))format.erase(0,12);
+ const auto vk=iniTypedFormat(format);
+ if(!w||!h||!attachments::floatClearFormat(vk))return {};
+ constexpr auto usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+ return attachments::ImageSpec{vk,{w,h},VK_SAMPLE_COUNT_1_BIT,usage,1,1,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+}
+migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
+                                                  const std::string& name,migoto::AttachmentRef source,
+                                                  std::string_view format,bool storage=false,bool resolve=false){
+ const auto spec=temporaryImageSpec(dev,command,source,format,storage,resolve);
+ if(!spec&&resolve)return {{},"resolve_msaa 需要同格式的多采样颜色附件和可用的 Vulkan resolve 命令"};
+ if(!spec)return {{},"copy_desc 缺少可用的附件描述或绘制上下文"};
+ return queueTemporaryImage(dev,{scope,name,*spec});
 }
 bool describesTemporaryImage(VkPhysicalDevice physical,const VkImageCreateInfo& ci){
  const auto query=upGetPhysicalDeviceImageFormatProperties.load();
@@ -12263,9 +12293,23 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
 void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecution::Pass>& passes,
                          const std::vector<TimedAttachmentOperation>& operations,
                          const std::optional<TextureExecution::ComputeRestore>& native,bool standalone=false);
+OutputFramebuffer presentLayerFramebuffer(TintDevice& dev,attachments::Recording rec,const migoto::Ref& ref){
+ if(!managedAttachment(dev,ref))return {{},"离屏附件租约已失效"};
+ const auto parent=dev.targets.framebuffers.find(rec.framebuffer);
+ if(parent==dev.targets.framebuffers.end()||parent->second.generation!=rec.framebufferGeneration)
+  return {{},"交换链 framebuffer 已失效"};
+ auto frame=parent->second;
+ frame.size=dev.targets.describe(attachmentView(ref.attachment),ref.attachment.generation)->size;
+ rec.area={{0,0},frame.size};
+ OutputBindings outputs{};
+ for(auto& slot:outputs)slot.kind=migoto::Ref::Null;
+ outputs[0]=ref;
+ return requestOutputFramebuffer(dev,rec,frame,{},outputs,OutputChange::Composite,false);
+}
 std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentImage& target,const PresentAssets& assets,
                                 const migoto::DrawResult& planned,PresentBatch& batch,const customShader::Shader* uiElement,
-                                uint64_t owner,const PresentBufferLookup& lookup,const PresentTextSurface& textSurface){
+                                uint64_t owner,const PresentBufferLookup& lookup,const PresentTextSurface& textSurface,
+                                bool isolatedLayer=false){
  if(!gpuCmdDraw.load()||!tintCmdBindPipeline.load()||!assets.shader)return "Present 缺少独立图形绘制接口";
  const auto& state=target.state;
  batch.pins.pool=state.pool;
@@ -12275,6 +12319,8 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
  const auto backbuffer=dev.targets.target(state.targets,0);
  if(!backbuffer||!pass->independent)return "Present 交换链附件已失效";
  const migoto::AttachmentRef output{gpuHandle(backbuffer->view),backbuffer->viewGeneration};
+ const AttachmentTransferScope screen{state.targets.framebuffer,state.targets.area,pass};
+ auto current=screen;
  for(const auto& original:planned.draws){
   bool cpuText=false;
   for(auto it=original.shaderStack.rbegin();it!=original.shaderStack.rend();++it){
@@ -12324,9 +12370,24 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   }
   if(!args||args->indexed){return where+"Present 需要独立 VS 的非索引绘制及有效参数";}
   const auto color=call.outputs.find(0);
-  if(color==call.outputs.end()||color->second.kind!=migoto::Ref::Attachment||!(color->second.attachment==output)||
+  if(color==call.outputs.end()||color->second.kind!=migoto::Ref::Attachment||
      std::any_of(call.outputs.begin(),call.outputs.end(),[](const auto& item){return item.first&&item.second.kind!=migoto::Ref::Null;})){
-   return where+"Present 只可绘制到当前交换链颜色附件";
+   return where+"Present 需要单个颜色附件";
+  }
+  auto destination=screen;
+  if(!(color->second.attachment==output)){
+   const auto& ref=color->second;
+   if(!isolatedLayer||!managedAttachment(dev,ref)||!call.viewport||!upCmdPipelineBarrier.load())return where+"离屏附件缺少视口或有效租约";
+   const auto* desc=dev.targets.describe(attachmentView(ref.attachment),ref.attachment.generation);
+   if(!desc||desc->size.width!=(*call.viewport)[0]||desc->size.height!=(*call.viewport)[1]||
+      desc->samples!=VK_SAMPLE_COUNT_1_BIT)return where+"离屏附件尺寸或采样数不符";
+   const auto targetPass=presentLayerFramebuffer(dev,state.targets,ref);
+   if(targetPass.error)return where+targetPass.error;
+   destination={targetPass.pass->framebuffer,{{0,0},desc->size},targetPass.pass};
+  }
+  if(destination.resume!=current.resume){
+   batch.attachments.before.push_back({batch.draws.size(),0,RecordedOutputBinding{destination}});
+   current=destination;
   }
   std::vector<customShader::ShaderPtr> stack;
   customShader::StagePtr vertex,fragment;
@@ -12365,7 +12426,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   }
   ShaderPipelines::Cached* shader=nullptr;
   TextureDraw bindings;
-  bindings.pipeline=queueGraphicsPipeline(dev,{},{},std::move(stack),reason,shader,pass->independent);
+  bindings.pipeline=queueGraphicsPipeline(dev,{},{},std::move(stack),reason,shader,current.resume->independent);
   if(!bindings.pipeline){if(text){omitText();continue;}return where+reason;}
   if(!shader->variant.extra.empty()){
    if(!resources||!tintCmdBindDescriptorSets.load())return where+"Present 缺少 Shader 资源或绑定接口";
@@ -12381,7 +12442,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   batch.pins.pinPipeline(bindings.pipeline);
   if(indirect){batch.pins.pinBuffer(indirect->buffer);}
   std::optional<AttachmentTransferScope> params;
-  if(bindings.parameters){params=AttachmentTransferScope{state.targets.framebuffer,state.targets.area,pass};}
+  if(bindings.parameters||bindings.writesStorage){params=current;}
   if(uiElement&&vertex&&fragment&&vertex==uiElement->vertex&&fragment==uiElement->fragment&&args->first==0&&args->count==4){
    if(const auto region=presentUiRect(call,state.targets.area.extent)){batch.inputRegions.push_back(*region);}
   }
@@ -12389,7 +12450,25 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   batch.draws.emplace_back(TextureExecution::Graphics{
    {false,args->count,args->instances,args->first,args->firstInstance,0},std::move(bindings),std::move(params),indirect});
  }
+ if(current.resume!=pass)return "离屏合成结束时未恢复交换链";
  return {};
+}
+// Keep transfers and draws in INI order. Failed child plans never reach
+// the recorded command buffer and never suppress the rest of Present.
+void splicePresent(PresentBatch& batch,PresentBatch& layer,size_t at,size_t order){
+ const auto count=layer.draws.size();
+ auto& ops=batch.attachments.before;
+ auto insertion=std::find_if(ops.begin(),ops.end(),[&](const auto& op){
+  return op.beforeDraw>at||(op.beforeDraw==at&&op.order>=order);
+ });
+ for(auto it=insertion;it!=ops.end();++it)it->beforeDraw+=count;
+ for(auto& op:layer.attachments.before)op.beforeDraw+=at;
+ ops.insert(insertion,std::make_move_iterator(layer.attachments.before.begin()),std::make_move_iterator(layer.attachments.before.end()));
+ batch.draws.insert(batch.draws.begin()+at,std::make_move_iterator(layer.draws.begin()),std::make_move_iterator(layer.draws.end()));
+ batch.pins.attachmentPins.merge(layer.pins.attachmentPins);
+ batch.pins.gpuBuffers.merge(layer.pins.gpuBuffers);
+ batch.pins.gpuSets.merge(layer.pins.gpuSets);
+ batch.pins.gpuPipelines.merge(layer.pins.gpuPipelines);
 }
 ::VkResult submitPresent(VkQueue queue,VkDevice device,const VkPresentInfoKHR& info,PresentImage& target,
                           std::vector<PresentBatch>& batches){
@@ -12617,6 +12696,14 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      return bool(lookup(ref))||((!ref.owner||ref.owner==engine.resourceOwner)&&assets.image(ref.resource).has_value());
     };
    }
+   input.presentTarget=[&](uint64_t scope,const migoto::ResourceDef& def){
+    const auto spec=fixedColorSpec(def);
+    if(!spec)return migoto::AttachmentAllocation{{},"离屏附件格式、用途或尺寸无法验证"};
+    const auto* image=surface();
+    if(!image||!graphicsRecordingQueue(dev,image->state)||!dev.unprotectedPools.count(image->state.pool))
+     return migoto::AttachmentAllocation{{},"交换链尚未就绪或缺少图形队列"};
+    return queueTemporaryImage(dev,{scope,def.name,*spec});
+   };
    input.attachmentClears=true;
    input.attachmentAt=[](const std::string&){return migoto::Ref{migoto::Ref::Null,0,{}};};
    input.backBufferAt=[&]{
@@ -12682,8 +12769,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     reject("[Present] 必须恢复临时改绑的输出槽位");return;
    }
    // The virtual output bindings are already resolved in clear/copy and each draw.
-   // All graphics here use the owned swapchain pass.
-   if(!planned.clears.empty()||!planned.copies.empty()||!planned.draws.empty()){
+   if(!planned.clears.empty()||!planned.copies.empty()||!planned.draws.empty()||!planned.composites.empty()){
     const auto* image=surface();
     if(!image){reject("[Present] 无法准备交换链颜色附件");return;}
     PresentBatch batch;
@@ -12710,6 +12796,19 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      }))for(const auto& declared:planned.pointerRegions){
       if(const auto area=explicitUiRect(declared)){batch.inputRegions.push_back(*area);}
      }
+    }
+    size_t inserted=0;
+    for(const auto& group:planned.composites){
+     const auto& layer=*group.plan;
+     PresentBatch child;
+     auto error=prepareAttachmentOperations(dev,image->state,layer.clears,{},layer.preDraws,layer.draws.size(),child.attachments,{},false);
+     if(error.empty())error=planPresentGraphics(device,dev,*image,assets,layer,child,nullptr,engine.resourceOwner,lookup,textSurface,true);
+     if(!error.empty()||group.beforeDraw+inserted>batch.draws.size()){
+      warn(group.where+"："+(error.empty()?"离屏绘制顺序无法确认":error));continue;
+     }
+     const auto count=child.draws.size();
+     splicePresent(batch,child,group.beforeDraw+inserted,group.order);
+     inserted+=count;
     }
     const bool work=std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
      const auto* graphics=std::get_if<TextureExecution::Graphics>(&pass);
