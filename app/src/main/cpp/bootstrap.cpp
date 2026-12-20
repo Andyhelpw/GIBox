@@ -66,10 +66,17 @@ void onTextSet(uintptr_t text,uintptr_t value,uintptr_t method){
 void onPopulate(uintptr_t text,uintptr_t helper,uintptr_t method){
  if(text&&helper&&ms::uid::on.load(std::memory_order_relaxed)&&ms::uid::managedUid(*reinterpret_cast<const uintptr_t*>(text+ms::abi::uiTextString))){vertexClear(helper,0);uidHidden.fetch_add(1,std::memory_order_relaxed);return;}
  populateOriginal(text,helper,method);}
-using LayerLoadFn=float(*)(uintptr_t,int32_t,uintptr_t,uintptr_t);
-LayerLoadFn layerLoadOriginal=nullptr;
-float onLayerLoad(uintptr_t profile,int32_t type,uintptr_t layer,uintptr_t method){
- return ms::sceneDistance::loadRatio(type,layerLoadOriginal(profile,type,layer,method));
+// UnityEngine.Vector3 is passed as a homogeneous float aggregate on arm64.
+struct ScenePoint {float x,y,z;};
+using SectorUpdateFn=void(*)(uintptr_t,ScenePoint,uintptr_t,bool,uintptr_t,uintptr_t);
+using SectorDecisionFn=int32_t(*)(uintptr_t,ScenePoint,uintptr_t,uintptr_t,bool,bool,bool,uintptr_t);
+SectorUpdateFn sectorUpdateOriginal=nullptr;
+SectorDecisionFn sectorDecisionOriginal=nullptr;
+void onSectorUpdate(uintptr_t sector,ScenePoint point,uintptr_t context,bool flag,uintptr_t hotspots,uintptr_t method){
+ ms::sceneDistance::updateSector(sector,[&]{sectorUpdateOriginal(sector,point,context,flag,hotspots,method);});
+}
+int32_t onSectorDecision(uintptr_t sector,ScenePoint point,uintptr_t hotspots,uintptr_t context,bool a,bool b,bool c,uintptr_t method){
+ return ms::sceneDistance::decideSector(sector,[&]{return sectorDecisionOriginal(sector,point,hotspots,context,a,b,c,method);});
 }
 using CameraFadeFn=void(*)(uintptr_t,float,uintptr_t);
 CameraFadeFn cameraFadeOriginal=nullptr;
@@ -264,11 +271,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);
  if(result!=0){published.store(nullptr,std::memory_order_release);runtime.reset();throw std::runtime_error("DobbyInstrument 失败："+std::to_string(result));}bootStatus(pkg,"ready","模型运行时已就绪");
  if(ms::abi::streamingProfileSlot){
-  const ms::abi::CodeCheck entry{ms::abi::layerLoadRatio,"e923bc6dfe0b00f9f65702a9f44f03a9"};
-  if(!codeMatches(image.base,entry))bootLog(pkg,"scene-distance-disabled","场景加载入口校验失败");
-  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(entry.rva)),reinterpret_cast<dobby_dummy_func_t>(onLayerLoad),
-                    reinterpret_cast<dobby_dummy_func_t*>(&layerLoadOriginal))!=0||!layerLoadOriginal)
-   bootLog(pkg,"scene-distance-disabled","场景加载挂钩失败");
+  const ms::abi::CodeCheck update{ms::abi::sectorUpdate,"ff4305d1ef3b0b6ded330c6deb2b0d6d"};
+  const ms::abi::CodeCheck decision{ms::abi::sectorDecision,"ff4303d1ea2b00fde923066dfd7b07a9"};
+  if(!codeMatches(image.base,update)||!codeMatches(image.base,decision))bootLog(pkg,"scene-distance-disabled","区块距离入口校验失败");
+  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(update.rva)),reinterpret_cast<dobby_dummy_func_t>(onSectorUpdate),
+                    reinterpret_cast<dobby_dummy_func_t*>(&sectorUpdateOriginal))!=0||!sectorUpdateOriginal||
+          DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(decision.rva)),reinterpret_cast<dobby_dummy_func_t>(onSectorDecision),
+                    reinterpret_cast<dobby_dummy_func_t*>(&sectorDecisionOriginal))!=0||!sectorDecisionOriginal)
+   bootLog(pkg,"scene-distance-disabled","区块距离挂钩失败");
   else ms::sceneDistance::installed.store(true,std::memory_order_release);
  }
  if(vulkanInstalled&&ms::abi::found(ms::abi::at(ms::abi::avatarLodShift))){

@@ -255,7 +255,7 @@ private fun SceneDistanceRow(state: AppState, target: String?) {
                 Text(text = "1×", kind = CouiTextKind.ItemSummary, modifier = Modifier.weight(1f))
                 Text(text = "20×", kind = CouiTextKind.ItemSummary)
             }
-            Text(text = "让远处的建筑、岩石和树木提前加载。部分场景需传送后刷新。高倍率可能导致卡顿或内存不足而闪退，建议逐步调高。",
+            Text(text = "调整远景区块切换距离和场景模型细节。实际效果受场景限制，部分区域需传送后刷新。建议从 1.25× 试起，高倍率可能导致卡顿或闪退。",
                 kind = CouiTextKind.ItemSummary, color = CouiTheme.colorScheme.onSurfaceVariant)
         }
         ResetAction(

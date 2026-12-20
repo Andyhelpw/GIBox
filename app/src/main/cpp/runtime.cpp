@@ -2280,7 +2280,8 @@ struct Runtime::Impl {
    tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();
    tickPhase="场景渲染距离";
    if(distance.update(e,ctl.sceneDistancePercent))
-    log("scene-distance",ctl.sceneDistancePercent==100?"已恢复原版":"场景加载与远景切换倍率 "+std::to_string(ctl.sceneDistancePercent)+"%");
+    log("scene-distance",ctl.sceneDistancePercent==100?"已恢复原版":"区块距离与场景模型细节 "+std::to_string(ctl.sceneDistancePercent)+"%，图层预加载与激活保持原版");
+   if(distance.reportDue(now))log("scene-distance-stats",sceneDistance::counters.report());
    tickPhase="读取当前角色";
    const auto previous=ch;ch=current();
    if(previous.entity!=ch.entity||previous.config!=ch.config)lodPinAt=0;
