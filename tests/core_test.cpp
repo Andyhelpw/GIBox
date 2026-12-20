@@ -102,6 +102,59 @@ endif
  assert(plan.baseSkin&&plan.missingMaterial&&!plan.original&&plan.packed==2&&plan.slotMaterials.empty());
  assert(plan.dispatches.empty()&&plan.copies.empty()&&plan.shaderCalls.empty());
  {
+  const std::string extra=R"ini(
+[ResourceOutput]
+type = Texture2D
+width = 16
+height = 4
+format = R32G32B32A32_FLOAT
+[ResourceSample]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = 32
+[ResourceDepth]
+[CustomShaderProbe]
+run = BuiltInCommandListUnbindAllRenderTargets
+clear = ResourceOutput 0
+run = CustomShaderPoint
+[CustomShaderPoint]
+gs = probe.hlsl
+ps = probe.hlsl
+gs-t1 = ResourceIndices
+o0 = set_viewport ResourceOutput
+drawindexed = 1, 0, 0
+post gs-t1 = null
+[CustomShaderUpdate]
+cs = apply.hlsl
+cs-t0 = vb0
+cs-t1 = ResourceOutput
+cs-u0 = ResourceSample
+dispatch = 1,1,1
+)ini";
+  auto probe=spec;
+  auto& src=probe.files[0].text;
+  src.insert(src.find("run = CustomShaderStep"),R"ini(
+if $extra
+ ResourceDepth = ref oD
+ run = CustomShaderProbe
+ run = CustomShaderUpdate
+endif
+)ini");
+  src+=extra;
+  LogicDriver layered(probe,{},LogicDriver::Source::VulkanModel);
+  layered.useRelated("Skin",{{},{{"vb0",migoto::Ref::mod("resourceposition")}}});
+  auto fallback=layered.drawLive("Mesh",d);
+  assert(fallback.packed==2&&fallback.signature==plan.signature&&fallback.unsupported.size()==1);
+  assert(fallback.unsupported.front().find("Geometry Shader")!=std::string::npos);
+  assert(fallback.dispatches.empty()&&fallback.clears.empty()&&fallback.outputs.empty());
+  assert(!layered.core().customResources.count("resourcedepth"));
+  assert(layered.set("$extra",0)&&layered.drawLive("Mesh",d).unsupported.empty());
+  // The same condition also controls a visible mesh. It cannot be isolated.
+  src.insert(src.find("run = CustomShaderUpdate"),"drawindexed = 3, 0, 0\n ");
+  LogicDriver mixed(probe,{},LogicDriver::Source::VulkanModel);
+  assert(mixed.drawLive("Mesh",d).signature.empty());
+ }
+ {
   auto live=d;live.deformSkin=true;
   migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
   input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;

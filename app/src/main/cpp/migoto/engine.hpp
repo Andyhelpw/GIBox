@@ -577,6 +577,7 @@ struct KeySection {
 
 struct PackedDrawPolicy {
  std::set<const Command*> omit,optionalFilters;
+ std::map<const CommandList*,std::string> unavailableProbes;
  std::map<const Command*,std::pair<unsigned,float>> materialSelectors;
 };
 struct RunState:Context {
@@ -1216,7 +1217,14 @@ struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=n
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
-  CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);s.e.runList(l,s,false);}};
+  CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);
+  if(s.packedPolicy&&!s.packedPolicy->unavailableProbes.empty()){
+   const auto probe=s.packedPolicy->unavailableProbes.find(&l);
+   if(probe!=s.packedPolicy->unavailableProbes.end()){
+    s.result->omittedComposites.push_back(probe->second);return;
+   }
+  }
+  s.e.runList(l,s,false);}};
 inline bool planIndependentComposite(RunState& s,ListSection& list);
 struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection* target=nullptr;bool together=false;std::string where;
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));

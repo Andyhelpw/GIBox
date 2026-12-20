@@ -174,7 +174,7 @@ public:
  }
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
-  const bool base=d.live&&d.packedMaterials&&(d.deformSkin||!d.bindings.count("vb0"))&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty());
+  const bool base=d.live&&d.packedMaterials&&(d.deformSkin||!d.bindings.count("vb0"))&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty()||!skinPolicy.unavailableProbes.empty());
   auto result=engine.draw(d,undo?undo:&local,base?&skinPolicy:nullptr);
   if(result.unsupported){
    LiveDraw fallback;
@@ -403,6 +403,7 @@ public:
    if(!plan.packed||!result.skip||emptySegmentOnly)return {};
    plan.baseSkin=result.baseSkin;
   }
+  plan.unsupported=std::move(result.omittedComposites);
   plan.callerEffect=std::move(result.shaderRegex);
   plan.signature=signature(part,&result,&d.bindings,plan.packed?&plan.packedSignatureEnds:nullptr,
                            d.live&&d.packedMaterials?&plan.baseSkin:nullptr);
@@ -662,6 +663,85 @@ private:
   if(size_t(std::count_if(locals.begin(),locals.end(),[](auto p){return p!=nullptr;}))!=selectors.size())return;
   for(const auto& [role,tag]:selectors)skinPolicy.materialSelectors.emplace(locals[role],std::make_pair(role,tag));
  }
+ // Some effects first bake a private image with a GS, then read it
+ // in a simulation. A PS without that GS cannot produce the same data.
+ // Identify this dependency once, and decline the entire auxiliary branch
+ // before publishing a depth ref, advancing its flags or running Compute.
+ void indexAuxiliaryProbe(const migoto::If& branch){
+  using namespace migoto;
+  const auto& list=branch.truePre;
+  if(!list.unavailable.empty()||!branch.truePost.commands.empty()||!branch.falsePre.commands.empty()||
+     !branch.falsePost.commands.empty())return;
+  const ListSection *producer=nullptr,*consumer=nullptr;
+  for(const auto& c:list.commands){
+   if(c->kind()==Kind::Assign){
+    const auto& a=static_cast<const Assign&>(*c);
+    if(a.param||!a.var||(a.var->flags&VarPersist))return;
+   }else if(c->kind()==Kind::Bind){
+    const auto& b=static_cast<const Bind&>(*c);
+    if(!b.dstResource||b.src!="od"||b.copies()||b.dstPool||b.srcPool||!engine.resources.count(b.dst))return;
+   }else if(c->kind()==Kind::CustomShader){
+    const auto* shader=static_cast<const CustomShaderRun&>(*c).target;
+    if(!shader||shader->limit.maximum||consumer)return;
+    (producer?consumer:producer)=shader;
+   }else return;
+  }
+  if(!consumer)return;
+  auto sim=skinCompute(*consumer);
+  if(!sim||sim->writes.empty())return;
+  for(const auto& name:sim->writes){
+   const auto r=engine.resources.find(name);
+   if(r==engine.resources.end()||!r->second.buffer||r->second.values.count("filename")||r->second.values.count("data"))return;
+  }
+  std::string image;
+  bool sampled=false;
+  const auto local=[](const Command& c){
+   if(c.kind()!=Kind::Assign)return false;
+   const auto& a=static_cast<const Assign&>(c);
+   return a.param||(a.var&&!(a.var->flags&VarGlobal));
+  };
+  for(const auto* stage:{&producer->pre,&producer->post}){
+   if(!stage->unavailable.empty())return;
+   for(const auto& cmd:stage->commands){
+    if(local(*cmd))continue;
+    if(stage->post)return;
+    if(cmd->kind()==Kind::Unbind)continue;
+    if(cmd->kind()==Kind::Clear&&image.empty()){
+     image=static_cast<const ClearAttachment&>(*cmd).target;
+     const auto def=engine.resources.find(image);
+     if(def==engine.resources.end()||!sim->reads.count(image))return;
+     const auto& values=def->second.values;
+     if(values.count("filename")||values.count("data")||!values.count("type")||
+        lower(trim(values.at("type")))!="texture2d"||!values.count("width")||!values.count("height"))return;
+     continue;
+    }
+    if(image.empty()||cmd->kind()!=Kind::CustomShader)return;
+    const auto* probe=static_cast<const CustomShaderRun&>(*cmd).target;
+    if(!probe||probe->limit.maximum)return;
+    const auto* ini=engine.ini.find(probe->name);
+    if(!ini||std::none_of(ini->lines.begin(),ini->lines.end(),[](const auto& line){
+     return lower(line.key)=="gs"&&!line.val.empty()&&lower(trim(line.val))!="null";
+    }))return;
+    bool bound=false,drawn=false;
+    for(const auto* pass:{&probe->pre,&probe->post}){
+     if(!pass->unavailable.empty())return;
+     for(const auto& op:pass->commands){
+      if(local(*op))continue;
+      if(op->kind()==Kind::Bind){
+       const auto& b=static_cast<const Bind&>(*op);
+       if(b.copies()||b.dstPool||b.srcPool||b.dstResource)return;
+       if(!pass->post&&b.dst=="o0"&&b.src==image)bound=true;
+       else if(!startsWith(b.dst,"gs-t"))return;
+      }else if(!pass->post&&bound&&op->kind()==Kind::Draw&&static_cast<const DrawCmd&>(*op).type=="drawindexed")drawn=true;
+      else return;
+     }
+    }
+    if(!drawn)return;
+    sampled=true;
+   }
+  }
+  if(sampled)skinPolicy.unavailableProbes.emplace(&list,producer->name+"：离屏采样依赖未支持的 Geometry Shader，保留模型主绘制，跳过依赖该附件的模拟");
+ }
  void indexSkinEffects(){
   using namespace migoto;
   std::set<float> tags;
@@ -682,6 +762,7 @@ private:
      commands.push_back(c.get());
      if(c->kind()==Kind::If){
       const auto& branch=static_cast<const If&>(*c);
+      indexAuxiliaryProbe(branch);
       self(self,branch.truePre);self(self,branch.falsePre);
      }
     }
