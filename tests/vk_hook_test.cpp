@@ -883,6 +883,77 @@ static void shaderCaptureTrial(){
  tracker.skinMods.pop_back();
  std::cout<<"Vulkan shader capture: PASS (matched draw, retained SPIR-V, bounded duplicate reports)\n";
 }
+static void diffuseAliasTrial(){
+ using namespace ms;
+ migoto::Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $value = 0
+[ResourceOne]
+filename = a.dds
+[ResourceTwo]
+filename = b.dds
+[TextureOverrideFaceHeadDiffuse]
+hash = 87654321
+match_priority = 5
+if $value > 0
+ if $value < 2
+  this = ResourceOne
+ else
+  this = ResourceTwo
+ endif
+endif
+)ini"}},true);
+ engine.start();
+ TextureProgram::Original original;
+ original.images={{"resourceone","first"},{"resourcetwo","second"}};
+ original.hashes.insert(0x87654321);
+ texdiag::Doc doc;
+ auto& rule=doc.rules.emplace_back();
+ rule.section="TextureOverrideFaceHeadDiffuse";rule.hint="faceheaddiffuse";rule.kind="hash-unknown";rule.hash="87654321";
+ rule.textures.push_back({"this","resourceone","","",""});
+ rule.textures.push_back({"this","resourcetwo","","",""});
+ pcdb::DeviceMap table;
+ auto mesh=[&](std::string ib,std::string part,std::string owner){
+  auto& row=table.byIb[ib];row.ib=ib;row.avatar=owner;row.build="version";row.mesh=row.renderer=part;
+  row.vertices=22;row.subs={{0,30}};
+ };
+ mesh("01020304","body","a");mesh("11112222","face","a");
+ mesh("11221122","face","b");mesh("11223344","face_eye","a");
+ auto index=[&](std::set<std::string> packed){
+  original.diffuseAliases.clear();
+  vkhook::indexFaceDiffuse(original,doc,engine,packed,table);
+  return original.diffuseAliases.size();
+ };
+ assert(index({})==0&&index({"01020304","11221122"})==0);
+ table.byIb.at("11112222").build="other";assert(index({"01020304"})==0);
+ table.byIb.at("11112222").build="version";
+ rule.gpu="explicit";assert(index({"01020304"})==0);rule.gpu.clear();
+ assert(index({"01020304"})==1);
+ vkcap::MaterialTextureSlots slots{};
+ vkcap::RenderDraw draw;draw.indexed=true;draw.instances=1;draw.count=30;
+ draw.indices.push_back({0x11112222,0,30});
+ assert(!diffuseForDraw(original,draw,&slots));
+ slots[0]=vkcap::ResourceSlot{vkcap::ResourceKind::Texture,1,2};
+ auto* alias=diffuseForDraw(original,draw,&slots);
+ assert(alias&&alias->hash==0x87654321);
+ migoto::DrawInfo observed;observed.live=true;observed.checks={"ps-t46"};
+ auto& source=observed.bindings["ps-t46"];source=migoto::Ref::game(0);source.hashKnown=false;
+ observed.vulkanSlotMatches["ps-t46"].emplace_back(alias->hash,alias->section);
+ for(int i=0;i<3;++i){
+  engine.globals.at("$value").value=float(i);
+  const auto result=engine.draw(observed);
+  assert(!result.unsupported);
+  const auto& ref=result.bindings.at("ps-t46");
+  assert(i?ref.resource==(i==1?"resourceone":"resourcetwo"):ref==source);
+ }
+ draw.indices.front().observable=false;assert(!diffuseForDraw(original,draw,&slots));
+ draw.indices.front().observable=true;draw.count=29;assert(!diffuseForDraw(original,draw,&slots));
+ draw.count=30;draw.indices.front().hash=0x11221122;assert(!diffuseForDraw(original,draw,&slots));
+ draw.indices.front().hash=0x11223344;assert(!diffuseForDraw(original,draw,&slots));
+ mesh("12121212","face","a");table.byIb.at("12121212").vertices++;
+ assert(index({"01020304"})==0);
+}
 static void livePixelBindingTrial(){
  ms::LogicSpec spec;
  spec.files.push_back({"","",R"ini(
@@ -4489,6 +4560,19 @@ static void ordinaryTextureTrial(){
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),6,gpuHandle(original)}));
  assert(dev.textureLogic.empty()&&set.images[3].imageView==gameView);
  ini.staticTextures.clear();
+ // A different PC image hash can target only the reflected descriptor on
+ // a whole, identified mesh. A raw match on the same descriptor wins.
+ ini.hashes={0x87654321};ini.images={{"resourcecolor","resourcecolor"}};
+ ini.files={{"","[ResourceColor]\nfilename = a.dds\n[TextureOverrideDiffuse]\nhash = 87654321\nthis = ResourceColor\n"
+                "[TextureOverrideDirect]\nhash = "+rawHash(hash)+"\nif 0\nthis = ResourceColor\nendif\n"}};
+ ini.diffuseAliases[paimonBodyHash]={0x87654321,uint32_t(index.size()/2),"TextureOverrideDiffuse"};
+ indexTextureHashes();
+ auto whole=[&](){calls.clear();onCmdDrawIndexed(command,uint32_t(index.size()/2),1,0,0,0);};
+ whole();
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),index.size()/2,gpuHandle(original)}));
+ ini.hashes.insert(hash);indexTextureHashes();whole();
+ assert((calls==std::vector<uintptr_t>{index.size()/2}));
+ ini.diffuseAliases.clear();dev.textureLogic.clear();
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
@@ -6710,6 +6794,7 @@ int main(){
  texFxCompositionRecordingTrial();
  texFxTransparencySpanTrial();
  shaderCaptureTrial();
+ diffuseAliasTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
