@@ -2187,6 +2187,7 @@ struct TintDevice {
   uint64_t lastSeen=0;
   unsigned slide=0;
   std::set<std::string> reported;
+  std::set<std::tuple<uint32_t,uint32_t,uint32_t,uint64_t>> indexPlans;
  };
  std::map<std::pair<uint64_t,bool>,TextureLogic> textureLogic;
  std::shared_ptr<const PublicIni> publicIni;
@@ -13859,6 +13860,24 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     logic.engine().persistDirty=false;
    }
    undo.commit();
+   if(T().inspectShaders&&original&&execution.skip&&draw.indexed&&!draw.opaque()&&logic.indexPlans.size()<64){
+    for(const auto& index:draw.indices){
+     if(!program.original->hashes.count(index.hash))continue;
+     uint64_t indices=0;
+     for(const auto* phase:{&execution.before,&execution.after})for(const auto& step:*phase){
+      if(const auto* pass=std::get_if<TextureExecution::Graphics>(&step);pass&&pass->bindings.index){
+       indices+=pass->draw.count;
+      }
+     }
+     if(logic.indexPlans.emplace(index.hash,index.first,draw.count,indices).second){
+      char hash[12];std::snprintf(hash,sizeof hash,"%08x",index.hash);
+      T().noteTextureEvent("vulkan-ini-range",T().renderMods.at(profile)+" 已规划 ib="+hash+
+       " native="+std::to_string(index.first)+"+"+std::to_string(draw.count)+
+       " skip=1 mod_ib_indices="+std::to_string(indices));
+     }
+     break;
+    }
+   }
    auto pinGeometry=[&](const TextureDraw& pass){
     for(const auto& vertex:pass.vertices){bind.pinBuffer(vertex.replacement);}
     if(pass.index){bind.pinBuffer(pass.index->replacement);}
