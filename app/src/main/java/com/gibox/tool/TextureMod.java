@@ -67,6 +67,7 @@ final class TextureMod {
         check(id == 0 || Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 的角色 ID 越界");
         log.append(ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini)?
             "Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
+        ini.pcTextures=o.pcTextures;
         Map<String, Object> doc = TextureDiag.analyze(src, ini, id, dest.getName(), log);
         if(!o.packedHashes.isEmpty())doc.put("packedHashes",new ArrayList<>(o.packedHashes));
         if(!o.packedInputs.isEmpty())doc.put("packedInputs",new ArrayList<>(o.packedInputs));

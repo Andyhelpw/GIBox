@@ -78,6 +78,8 @@ public final class ModelConverter {
         Set<File> bundleMeshes=Collections.emptySet();
         boolean resourceOnly,localConditions;
         int sampledSlots;
+        Map<String,Integer> materialSlots;
+        boolean runtimeTextureOverrides;
         boolean packingAlternates;
         final Map<String,Integer> liveTextures=new LinkedHashMap<>(),filterChannels=new LinkedHashMap<>();
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
@@ -507,36 +509,50 @@ public final class ModelConverter {
             declaresDraw=declaresDraw(ini,s,new HashSet<>());commands(ini,s,vars,rs,bindings,draws,name,0);
         }
     }
-    private static int scopeScore(String scope,Draw d,Map<String,Resource> rs){
-        if(scope.isEmpty())return 0;
-        // A section's own vertex streams take priority over a reused IB's filename.
-        if(lower(d.part).startsWith(scope))return (Integer.MAX_VALUE/2)+scope.length();
-        String ib=d.bindings.get("ib");if(!unbound(ib)){
-            String r=lower(ib.replaceFirst("(?i)^ref\\s+","").replaceFirst("(?i)^resource", ""));
-            if(r.startsWith(scope)||lower(resource(rs,ib).file.getName()).startsWith(scope))return scope.length();
-        }
-        return -1;
+    private static String inputHash(Ini ini,Draw draw,int kind){
+        String[] inputs=ini.pcSkin.get(draw.hash);
+        return inputs!=null&&kind<inputs.length?inputs[kind]:"";
     }
-    private static void resolveStreams(Draw d,List<Evaluated> providers,Map<String,Resource> rs,boolean rigid){
-        Set<String> scopes=new HashSet<>();for(Evaluated p:providers)if(!p.scope.isEmpty())scopes.add(p.scope);
-        if(rigid){
-            if(localStream(rs,d.bindings,3)!=null)return;
-            int best=-1;LinkedHashMap<String,String> packed=new LinkedHashMap<>();
-            for(Evaluated p:providers){String value=p.bindings.get(streamKey(3));if(value==null)continue;int score=scopeScore(p.scope,d,rs);if(score<0&&scopes.size()<=1)score=0;if(score<0)continue;if(score>best){packed.clear();best=score;}if(score==best)packed.put(identity(resource(rs,value)),value);}
-            check(packed.size()<=1,"部件 "+d.part+" 的 Packed28 顶点流有歧义");
-            if(!packed.isEmpty()){d.bindings.put(streamKey(3),packed.values().iterator().next());return;}
+    // A draw-local VB wins. Otherwise select the override on the corresponding
+    // original VB, or the single distinct file view bound to this stream. Only
+    // older INIs with competing providers and no hash link need section scopes.
+    private static List<Evaluated> streamProviders(Ini ini,Draw draw,int kind,List<Evaluated> providers,Map<String,Resource> rs){
+        String wanted=inputHash(ini,draw,kind),key=streamKey(kind);
+        List<Evaluated> all=new ArrayList<>(),matched=new ArrayList<>();
+        Set<String> views=new HashSet<>();
+        for(Evaluated p:providers){
+            String source=p.bindings.get(key);
+            if(unbound(source))continue;
+            all.add(p);
+            if(!wanted.isEmpty()&&wanted.equals(p.hash))matched.add(p);
+            views.add(identity(resource(rs,source)));
         }
-        for(int kind=0;kind<3;kind++){
-            if(rigid&&kind==1)continue;
-            // Explicit draw/CommandList bindings take precedence over defaults.
-            if(localStream(rs,d.bindings,kind)!=null)continue;
-            int best=-1;List<Evaluated> candidates=new ArrayList<>();
-            for(Evaluated p:providers){if(!p.bindings.containsKey(streamKey(kind)))continue;int score=scopeScore(p.scope,d,rs);if(score<0)continue;if(score>best){candidates.clear();best=score;}if(score==best)candidates.add(p);}
-            if(candidates.isEmpty()&&scopes.size()<=1)for(Evaluated p:providers)if(p.bindings.containsKey(streamKey(kind)))candidates.add(p);
-            LinkedHashMap<String,String> unique=new LinkedHashMap<>();List<String> details=new ArrayList<>();
-            for(Evaluated p:candidates){String value=p.bindings.get(streamKey(kind));Resource r=resource(rs,value);unique.put(identity(r),value);details.add("TextureOverride"+p.name+" -> "+value);}
+        if(!matched.isEmpty())return matched;
+        if(views.size()<=1)return all;
+        String part=lower(draw.part);
+        int best=-1;
+        for(Evaluated p:all){
+            if(!part.startsWith(p.scope))continue;
+            if(p.scope.length()>best){best=p.scope.length();matched.clear();}
+            if(p.scope.length()==best)matched.add(p);
+        }
+        return matched.isEmpty()?all:matched;
+    }
+    private static final int[] SKIN_STREAMS={0,1,2},RIGID_STREAMS={3,0,2};
+    private static void resolveStreams(Ini ini,Draw d,List<Evaluated> providers,Map<String,Resource> rs,boolean rigid){
+        for(int kind:rigid?RIGID_STREAMS:SKIN_STREAMS){
+            if(localStream(rs,d.bindings,kind)!=null){if(kind==3)return;continue;}
+            LinkedHashMap<String,String> unique=new LinkedHashMap<>();
+            List<String> details=new ArrayList<>();
+            for(Evaluated p:streamProviders(ini,d,kind,providers,rs)){
+                String value=p.bindings.get(streamKey(kind));
+                unique.put(identity(resource(rs,value)),value);
+                details.add("TextureOverride"+p.name+" -> "+value);
+            }
+            if(kind==3&&unique.isEmpty())continue;
             check(unique.size()==1,"部件 "+d.part+" 的 "+streamName(kind)+" 顶点流"+(unique.isEmpty()?"缺失":"有歧义")+"："+details);
             d.bindings.put(streamKey(kind),unique.values().iterator().next());
+            if(kind==3)return;
         }
     }
     private static List<Draw> drawCalls(Ini ini,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> mapping){
@@ -556,7 +572,7 @@ public final class ModelConverter {
         // drawindexed = auto under a hash no section gives a mod IB: 3DMigoto draws the game's own geometry there, which
         // is nothing to convert (ModFix deleted such sections by hand).
         for(String hash:autoHashes)if(!usedHashes.contains(hash))ini.compatibility.add("hash "+hash+" 上的 drawindexed = auto 没有 MOD 自己的索引缓冲：在游戏里画的是游戏原有的几何，不转换");
-        for(Draw d:draws)if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part))))resolveStreams(d,providers,rs,ini.rigidHashes.contains(d.hash));
+        for(Draw d:draws)if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part))))resolveStreams(ini,d,providers,rs,ini.rigidHashes.contains(d.hash));
         if(ini.packingAlternates&&!ini.providerChoices.isEmpty()){
             List<Draw> extra=new ArrayList<>();
             for(Draw draw:draws){
@@ -606,7 +622,10 @@ public final class ModelConverter {
     /** The face texture of every assignment converted (variants or frames), each also with every listed value of the
      *  variables the texture-only sections read themselves (they need not be variants of the geometry): kept only when it
      *  is one file in all of them. */
-    private static Resource faceTexture(Ini ini,File src,List<Map<String,Integer>> converted,StringBuilder log)throws Exception{Resource face=null;boolean varies=false;
+    private static Resource faceTexture(Ini ini,File src,List<Map<String,Integer>> converted,StringBuilder log)throws Exception{
+        // The companion texture package runs the original hash overrides, including conditional faces.
+        if(ini.runtimeTextureOverrides)return null;
+        Resource face=null;boolean varies=false;
         Set<String> own=new TreeSet<>();for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")&&faceSection(ini,s,new HashSet<>()))own.addAll(sectionVars(ini,s,new HashSet<>()));
         List<Map<String,Integer>> assignments=new ArrayList<>(converted);
         for(String k:own){TreeSet<Integer> values=ini.choices.get(k);if(values==null)continue;List<Map<String,Integer>> more=new ArrayList<>();
@@ -630,14 +649,17 @@ public final class ModelConverter {
     static boolean textureOnly(Ini ini){boolean textures=false,forwarded=false,draws=false;
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride")&&!lower(s.name).startsWith("shaderoverride")&&!lower(s.name).startsWith("commandlist"))continue;
             for(String l:s.lines){String[] a=kv(l);if(a==null)continue;
-                if((a[0].equals("ib")||a[0].matches("vb[0-9]+"))&&!unbound(a[1])&&lower(a[1]).replaceFirst("^ref\\s+","").startsWith("resource"))return false;
+                a[0]=a[0].replaceFirst("^(?:pre|post)\\s+","");
+                if((a[0].equals("ib")||a[0].matches("vb[0-9]+"))&&bindingSource(a[1]).startsWith("resource"))return false;
                 if(a[0].equals("this")||a[0].matches("(ps|vs)-t[0-9]+")||a[0].startsWith("resource\\gimi\\")||(a[0].equals("run")&&lower(a[1]).contains("settextures")))textures=true;
                 if(a[0].equals("checktextureoverride")||(a[0].equals("run")&&lower(a[1]).startsWith("commandlist")))forwarded=true;
                 if(a[0].startsWith("draw"))draws=true;}}
         return textures||(forwarded&&!draws);}
     static boolean independentGeometry(Ini ini){
-        boolean vertex=false,typedVertex=false,draw=false,ordinaryIndexed=false,splitSkin=false;
-        Set<String> typedByDeclaration=new HashSet<>(),boundVertices=new HashSet<>();
+        boolean vertex=false,typedVertex=false,draw=false,ordinaryIndexed=false;
+        Set<String> typedByDeclaration=new HashSet<>(),rawVertices=new HashSet<>(),boundVertices=new HashSet<>();
+        Map<String,Integer> strides=new HashMap<>();
+        Map<String,Set<String>> aliases=new HashMap<>();
         for(Section section:ini.sections.values()){
             String name=lower(section.name);
             if(name.startsWith("resource")){
@@ -648,19 +670,22 @@ public final class ModelConverter {
                     if(field[0].equals("filename"))filename=lower(field[1].replace("\"",""));
                     if(field[0].equals("format"))format=lower(field[1]).replaceFirst("^dxgi_format_","");
                     if(field[0].equals("type"))type=lower(field[1]);
+                    if(field[0].equals("stride"))try{strides.put(name,Integer.parseInt(field[1]));}
+                    catch(NumberFormatException ignored){}
                 }
-                splitSkin|=filename.contains("position.buf")||filename.contains("blend.buf")||filename.contains("texcoord.buf");
                 boolean typed=type.equals("buffer")&&!filename.isEmpty()&&
                     format.matches("r[0-9]+g[0-9]+[a-z0-9]*_[a-z0-9]+");
-                if(typed){typedVertex|=TextureIni.geometryAsset(filename);typedByDeclaration.add(name);}
-                vertex|=filename.matches(".*\\.vb[0-9]*");
+                if(typed)typedByDeclaration.add(name);
+                if(filename.matches(".*\\.vb[0-9]*"))rawVertices.add(name);
             }else if(name.startsWith("textureoverride")||name.startsWith("shaderoverride")||name.startsWith("commandlist")){
                 for(String line:section.lines){
                     String[] field=kv(line);
                     if(field!=null){
                         String key=field[0].replaceFirst("^(pre|post)\\s+","");
                         if(key.matches("vb[0-9]+")){
-                            boundVertices.add(lower(field[1]).replaceFirst("^(ref|reference)\\s+",""));
+                            boundVertices.add(bindingSource(field[1]));
+                        }else if(key.startsWith("resource")){
+                            aliases.computeIfAbsent(key,x->new HashSet<>()).add(bindingSource(field[1]));
                         }
                         draw|=key.equals("draw")||key.equals("drawinstanced")||key.equals("drawindexedinstanced");
                         if(key.equals("drawindexed")){
@@ -672,8 +697,21 @@ public final class ModelConverter {
                 }
             }
         }
-        typedVertex|=typedByDeclaration.stream().anyMatch(boundVertices::contains);
-        return (vertex||typedVertex)&&!splitSkin&&(draw||typedVertex&&ordinaryIndexed);
+        // Only files reachable from an actual VB assignment participate in routing.
+        Deque<String> pending=new ArrayDeque<>(boundVertices);
+        while(!pending.isEmpty()){
+            for(String src:aliases.getOrDefault(pending.pop(),Collections.emptySet()))
+                if(boundVertices.add(src))pending.add(src);
+        }
+        boolean position=false,blend=false;
+        for(String key:boundVertices){
+            int stride=strides.getOrDefault(key,0);
+            position|=stride>=40;
+            blend|=stride==32;
+            vertex|=rawVertices.contains(key);
+            typedVertex|=typedByDeclaration.contains(key);
+        }
+        return (vertex||typedVertex)&&!(position&&blend)&&(draw||typedVertex&&ordinaryIndexed);
     }
     static boolean standaloneShader(Ini ini){
         boolean shader=false;
@@ -1236,14 +1274,9 @@ public final class ModelConverter {
             out[k]=resource(rs,bindings.get(viaThis[k]));
         }
         return out;}
-    /**
-     * Textures given as 3DMigoto texture replacements ("[TextureOverrideXBodyDiffuse] hash = <the game's texture>
-     * this = ResourceXBodyDiffuse"): on PC the game's draw of that part binds the game texture, and the override puts
-     * the mod's in its place. A part's draw takes such a texture in a role it does not bind itself (ps-t, GIMI) when
-     *  - the PC database names the texture hash as that role of this IB at this match_first_index, or
-     *  - the override's section is the part's section name plus Diffuse / LightMap / NormalMap.
-     * A face texture (Face has no IB of its own) stays the face texture swap.
-     */
+    // A hash override only fills an inherited view. The shared Vulkan INI resolves
+    // unknown or ambiguous views on the real draw. Standalone legacy conversions
+    // without that companion can still use a section hint if no hash data exists.
     private static void thisTextures(Ini ini,Map<String,Integer> vars,List<Draw> draws,Map<String,Resource> rs){
         List<String[]> ov=new ArrayList<>();   // {texture hash, section name, resource}
         for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;Evaluated e=new Evaluated(ini,s,vars,rs);String t=e.bindings.get("this");
@@ -1252,26 +1285,75 @@ public final class ModelConverter {
         if(ov.isEmpty())return;
         for(Draw d:draws){Section s=ini.sections.get("textureoverride"+lower(d.part));if(s==null)continue;String first="";
             for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("match_first_index"))first=a[1].trim();}
-            String stem=lower(d.part).replaceAll("[^a-z0-9]","");
-            for(String[] o:ov){String role=null,why=null;
-                List<String[]> hits=ini.pcTextures.get(o[0]);if(hits!=null&&!first.isEmpty())for(String[] h:hits)if(h[0].equals(lower(d.hash))&&h[1].equals(first)){role=h[2];why="PC 数据库";}
-                if(role==null){String on=lower(o[1].substring("textureoverride".length())).replaceAll("[^a-z0-9]","");for(String r:new String[]{"diffuse","lightmap","normalmap"})if(on.equals(stem+r)){role=r;why="段名";}}
-                if(role==null||d.bindings.containsKey("this:"+role))continue;
-                d.bindings.put("this:"+role,o[2]);ini.compatibility.add("贴图替换 ["+o[1]+"]（this =）→ "+d.part+" 的"+(role.equals("diffuse")?"颜色贴图":role.equals("lightmap")?"光照贴图":"法线贴图")+"（依据"+why+"）");}}}
+            Map<String,String[]> selected=new LinkedHashMap<>();
+            Set<String> ambiguous=new HashSet<>();
+            for(String[] o:ov){
+                List<String[]> hits=ini.pcTextures.get(o[0]);
+                String role=null,why=null;
+                if(hits!=null&&!hits.isEmpty()){
+                    Set<String> roles=new HashSet<>();
+                    for(String[] hit:hits)if(hit[0].equals(lower(d.hash))&&hit[1].equals(first))roles.add(hit[2]);
+                    if(roles.size()!=1)continue;
+                    role=roles.iterator().next();why="PC 数据库";
+                }else if(!ini.runtimeTextureOverrides){
+                    String stem=lower(d.part).replaceAll("[^a-z0-9]","");
+                    String name=lower(o[1].substring(15)).replaceAll("[^a-z0-9]","");
+                    for(String channel:new String[]{"diffuse","lightmap","normalmap"}){
+                        if(name.equals(stem+channel)){role=channel;why="段名";break;}
+                    }
+                }
+                if(role==null)continue;
+                String[] previous=selected.putIfAbsent(role,new String[]{o[1],o[2],why});
+                if(previous!=null&&!previous[1].equals(o[2]))ambiguous.add(role);
+            }
+            for(Map.Entry<String,String[]> entry:selected.entrySet()){
+                String role=entry.getKey();String[] pick=entry.getValue();
+                if(ambiguous.contains(role)||d.bindings.containsKey("this:"+role))continue;
+                d.bindings.put("this:"+role,pick[1]);
+                ini.compatibility.add("贴图替换 ["+pick[0]+"]（this =）→ "+d.part+" 的"+
+                    (role.equals("diffuse")?"颜色贴图":role.equals("lightmap")?"光照贴图":"法线贴图")+"（依据"+pick[2]+"）");
+            }
+        }
+    }
     private static boolean rigid(Bones b){return b.rigid||(b.target!=null&&((Number)b.target.get("bones")).intValue()==0);}
     private static String path(Resource r){return r==null?"-":r.file.getPath();}
     private static String textureIdentity(Resource r){return r==null?"-":path(r)+"|"+r.colorSpace;}
-    /**
-     * The renderer material slot of a draw: a part name ending in a capital letter picks it (BodyA = 0, BodyB = 1 …);
-     * otherwise the part's place among the sections of its IB hash by match_first_index (on the PC the IB is split in
-     * the renderer's submesh order); otherwise 0. It never depends on which other draws are on.
-     */
-    private static int slot(Ini ini,Draw d){char last=d.part.charAt(d.part.length()-1);if(last>='A'&&last<='Z')return checkedSlot(last-'A');
-        if(d.hash.isEmpty())return 0;TreeMap<Long,String> parts=new TreeMap<>();
-        for(Section s:ini.sections.values()){if(!lower(s.name).startsWith("textureoverride"))continue;String h="";Long first=null;
-            for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if(a[0].equals("hash"))h=lower(a[1]);if(a[0].equals("match_first_index"))try{first=Long.parseLong(a[1].trim());}catch(NumberFormatException e){}}
-            if(h.equals(d.hash)&&first!=null)parts.put(first,lower(s.name.substring(15)));}
-        int i=0;for(String n:parts.values()){if(n.equals(lower(d.part)))return checkedSlot(i);i++;}return 0;}
+    // All overrides of the same IB range share a slot, even if their names
+    // differ. Include inactive ranges so switching variants keeps the ordering.
+    private static int slot(Ini ini,Draw draw){
+        if(ini.materialSlots==null){
+            ini.materialSlots=new HashMap<>();
+            int unindexed=0;
+            Map<String,TreeMap<Long,List<String>>> ranges=new HashMap<>();
+            for(Section section:ini.sections.values()){
+                if(!lower(section.name).startsWith("textureoverride"))continue;
+                String hash="";long first=-1;
+                for(String line:section.lines){
+                    String[] pair=kv(line);if(pair==null)continue;
+                    if(pair[0].equals("hash"))hash=lower(pair[1]);
+                    if(pair[0].equals("match_first_index"))try{first=Long.parseLong(pair[1]);}
+                    catch(NumberFormatException ignored){}
+                }
+                if(hash.isEmpty()){
+                    // Legacy unindexed sections must still identify distinct conditional draws.
+                    if(declaresDraw(ini,section,new HashSet<>()))
+                        ini.materialSlots.put("|"+lower(section.name.substring(15)),unindexed++);
+                    continue;
+                }
+                if(first<0)continue;
+                ranges.computeIfAbsent(hash,k->new TreeMap<>()).computeIfAbsent(first,k->new ArrayList<>())
+                    .add(hash+"|"+lower(section.name.substring(15)));
+            }
+            for(TreeMap<Long,List<String>> parts:ranges.values()){
+                int index=0;
+                for(List<String> aliases:parts.values()){
+                    for(String key:aliases)ini.materialSlots.put(key,index);
+                    index++;
+                }
+            }
+        }
+        return checkedSlot(ini.materialSlots.getOrDefault(draw.hash+"|"+lower(draw.part),0));
+    }
     private static int checkedSlot(int s){check(s<64,"材质槽越界");return s;}
     /** Draw conditions refer to the original draw, never to drawindexed's replacement range. Keep only exact rules. */
     private static int sourceDraw(Ini ini,Group g,Draw draw){
@@ -1346,6 +1428,10 @@ public final class ModelConverter {
             if(providerSource(ini,resources,weight,blend))blends.add(provider.hash);
         }
         String[] stock=ini.pcSkin.get(draw.hash);
+        if(stock!=null){
+            if(positions.contains(stock[0]))positions.retainAll(Collections.singleton(stock[0]));
+            if(blends.contains(stock[1]))blends.retainAll(Collections.singleton(stock[1]));
+        }
         int view=!ini.pcMatrixViews.isEmpty()&&stock!=null&&positions.equals(Collections.singleton(stock[0]))&&blends.equals(Collections.singleton(stock[1]))
             ?ini.pcMatrixViews.getOrDefault(draw.hash,0):0;
         if(group.pcMatrixView==null)group.pcMatrixView=view;
@@ -2512,7 +2598,7 @@ public final class ModelConverter {
                 for(int k=0;k<3;k++){
                     String target=d.bindings.get(streamKey(k));
                     if(unbound(target))continue;
-                    for(Evaluated provider:providers){
+                    for(Evaluated provider:streamProviders(ini,d,k,providers,rs0)){
                         String bound=provider.bindings.get(streamKey(k));
                         if(unbound(bound)||!identity(resource(rs0,target)).equals(identity(resource(rs0,bound))))continue;
                         for(Map.Entry<String,String> entry:provider.bindings.entrySet()){
@@ -3163,8 +3249,8 @@ public final class ModelConverter {
             Evaluated e=new Evaluated(ini,s,ini.vars,files);
             if(e.draws.isEmpty())continue;
             Draw d=e.draws.get(0);
-            if(localStream(files,d.bindings,0)==null&&providers.stream().noneMatch(p->p.bindings.containsKey(streamKey(0))&&scopeScore(p.scope,d,files)>=0)
-               &&providers.stream().map(p->p.scope).distinct().count()>1){
+            if(localStream(files,d.bindings,0)==null&&streamProviders(ini,d,0,providers,files).stream()
+                .map(p->identity(resource(files,p.bindings.get(streamKey(0))))).distinct().count()>1){
                 log.append("[").append(s.name).append("] 仅匹配到 IB，无法确认配套蒙皮输入，保留游戏绘制\n");
                 s.lines.removeIf(l->{String[] a=kv(l);return a!=null&&(a[0].startsWith("draw")||a[0].equals("ib"));});
             }
@@ -3335,7 +3421,7 @@ public final class ModelConverter {
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
         File chosen=o.ini==null?null:new File(src,checkedRelative(src,o.ini.getCanonicalFile(),o.ini.getPath()));
-        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.review=o.review;ini.deviceBones=o.deviceBones;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.runtimeTextureOverrides=o.resourceOnly&&o.indexedVulkan&&o.sharedIni&&ModConfig.standaloneTextures(ini);ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.review=o.review;ini.deviceBones=o.deviceBones;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());

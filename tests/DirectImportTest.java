@@ -197,6 +197,22 @@ public final class DirectImportTest {
             require(Arrays.equals(packed,Files.readAllBytes(new File(relabelled.model,"model.bin").toPath())),
                 "manual classification altered Vulkan geometry");
 
+            // A nested this assignment is executed by the texture companion. The
+            // misleading section name must not bake a texture onto the skinned draw.
+            String nestedCfg=GimiPatternsTest.ini("","","","")
+                .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","")
+                +"\n[TextureOverrideCitlaliHeadDiffuse]\nhash=abcd9988\nrun=CommandListA\n"
+                +"[CommandListA]\npre run=CommandListB\n[CommandListB]\nthis=ref ResourceCitlaliHeadDiffuse\n";
+            File nestedThis=GimiPatternsTest.mod(root,"Nested texture",nestedCfg);
+            File nestedResult=Importer.convertAuto(nestedThis,models,emptyBones,decoder,new StringBuilder(),false).model;
+            List<File> nestedParts=ModelManifest.bundleParts(nestedResult);
+            require(nestedParts.size()==2,"nested this missing from model bundle");
+            File mesh=nestedParts.get(0),images=nestedParts.get(1);
+            Map<String,Object> meta=Json.obj(Json.read(new File(images,"texture.json"),4L<<20),"manifest");
+            require(meta.containsKey("gpuIni")&&meta.get("textures").toString().contains("citlaliheaddiffuse"),
+                "nested override resource absent from companion "+meta.keySet());
+            require(!Fixtures.material(mesh,"Material0").containsKey("main"),"name-based texture baked into model");
+
             File library=new File(root,"android/data/library");
             File nestedMod=new File(library,"Aliased import (2)");
             File nestedIni=new File(nestedMod,"Merged");

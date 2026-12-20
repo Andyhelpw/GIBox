@@ -234,6 +234,20 @@ public final class ConverterTest {
   put(src,"mod.ini",scoped);File scopedOut=new File(root,"scoped");outputs.addAll(ModelConverter.convert(src,bones2,scopedOut,10000107,"",false,dds->rgba,new StringBuilder()));
   ByteBuffer sg=Fixtures.data(scopedOut,0,"positions");ok(Fixtures.number(Fixtures.part(scopedOut,0),"vertices")==6&&sg.getFloat(0)==2&&sg.getFloat(3*12)==102,"component Position streams stay separate");
   ok(Fixtures.data(scopedOut,0,"weights").getFloat(32*3)==.5f,"component Blend selection");ok(Fixtures.data(scopedOut,0,"uv").getFloat(3*8)==.5f,"component Texcoord selection");
+  // The section stems suggest exactly the wrong meshes. Both IBs use the same file.
+  String linked=scoped;
+  String[] providerNames={"HeroPosition","HeroBlend","HeroTexcoord","HeroHairPosition","HeroHairBlend","HeroHairTexcoord","HeroBodyA","HeroHairA"};
+  String[] ids={"11111111","22222222","33333333","11111112","22222223","33333334","44444444","44444445"};
+  for(int i=0;i<ids.length;i++)linked=linked.replace("[TextureOverride"+providerNames[i]+"]","[TextureOverride"+providerNames[i]+"]\nhash="+ids[i]);
+  put(src,"mod.ini",linked);
+  File linkedOut=new File(root,"linked");
+  Map<String,String[]> links=new HashMap<>();
+  links.put(ids[6],new String[]{ids[3],ids[4],ids[5]});
+  links.put(ids[7],new String[]{ids[0],ids[1],ids[2]});
+  ModelConverter.Options linkedOpt=new ModelConverter.Options();linkedOpt.pcSkin=links;
+  ModelConverter.convert(src,bones2,linkedOut,10000107,linkedOpt,dds->rgba,new StringBuilder());
+  ok(Fixtures.data(linkedOut,0,"positions").getFloat(0)==102&&Fixtures.data(linkedOut,0,"positions").getFloat(36)==2,"IB to Position hash precedence");
+  ok(Fixtures.data(linkedOut,0,"weights").getFloat(0)==.5f&&Fixtures.data(linkedOut,0,"uv").getFloat(0)==.5f,"IB to Blend and Texcoord hash precedence");
   put(src,"mod.ini",scoped+"\n[TextureOverrideUnrelated]\nib=ResourceIndex\ndrawindexed=3,0,0\n");outputs.addAll(ModelConverter.convert(src,bones2,new File(root,"skip"),10000107,"Unrelated=skip",false,dds->rgba,new StringBuilder()));
   // Unused ambiguous defaults must not override explicit per-draw bindings.
   String conflicting="[TextureOverrideBlend1]\nvb1=ResourceBlend\n[TextureOverrideBlend2]\nvb1=ResourceHairBlend\n";

@@ -10,10 +10,8 @@ import java.util.regex.Pattern;
 /** Select geometry by its statements, not by an INI's name or the number of INIs in a directory. */
 final class ModConfig {
     private ModConfig() {}
-    private static final Pattern INDEX = Pattern.compile("(?i)^ib\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
     private static final Pattern OVERRIDE = Pattern.compile("(?im)^\\s*\\[(?:textureoverride|shaderoverride)");
-    private static final Pattern VERTEX = Pattern.compile("(?i)^vb[0-9]+\\s*=\\s*(?:ref\\s+)?resource\\S+.*");
-    private static final Pattern DRAW = Pattern.compile("(?i)^(?:drawindexed\\s*=|run\\s*=\\s*commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?\\s*$).*");
+    private static final Pattern DRAW = Pattern.compile("(?i)^(?:drawindexed(?:instanced)?\\s*=|run\\s*=\\s*commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?\\s*$).*");
     static List<File> inis(File dir) {
         File[] files = dir.listFiles(f -> f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".ini")
             && !f.getName().toLowerCase(Locale.ROOT).startsWith("disabled"));
@@ -32,8 +30,15 @@ final class ModConfig {
             int comment = raw.indexOf(';'); String l = (comment < 0 ? raw : raw.substring(0, comment)).trim();
             if (l.startsWith("[") && l.endsWith("]")) section = l.substring(1, l.length() - 1).toLowerCase(Locale.ROOT);
             else if (section.startsWith("textureoverride") || section.startsWith("commandlist")) {
-                if (INDEX.matcher(l).matches()) return true;
-                vertex |= VERTEX.matcher(l).matches(); draw |= DRAW.matcher(l).matches();
+                l=l.replaceFirst("(?i)^(?:pre|post)\\s+","");
+                int equals=l.indexOf('=');
+                if(equals<0)continue;
+                String key=l.substring(0,equals).trim().toLowerCase(Locale.ROOT);
+                if((key.equals("ib")||key.matches("vb[0-9]+"))&&ModelConverter.bindingSource(l.substring(equals+1)).startsWith("resource")){
+                    if(key.equals("ib"))return true;
+                    vertex=true;
+                }
+                draw |= DRAW.matcher(l).matches();
             }
         }
         return vertex && draw;
@@ -119,12 +124,27 @@ final class ModConfig {
         if(!files.contains(selected))files.add(selected);
         return files;
     }
-    static boolean standaloneTextures(File ini) {
-        boolean textureOverride=false;
-        for(String raw:source(ini).split("\\R")){
-            String line=ModelConverter.clean(raw).toLowerCase(Locale.ROOT);
-            if(line.startsWith("["))textureOverride=line.startsWith("[textureoverride");
-            else if(textureOverride&&line.matches("(?:(?:pre|post)\\s+)?this\\s*=.*"))return true;
+    // A model may bind the matching texture view inside a local CommandList.
+    // Walk reachable lists once without evaluating the author's conditions.
+    static boolean standaloneTextures(ModelConverter.Ini ini) {
+        Deque<String> pending=new ArrayDeque<>();
+        Set<String> visited=new HashSet<>();
+        for(String section:ini.sections.keySet())if(section.startsWith("textureoverride"))pending.add(section);
+        while(!pending.isEmpty()){
+            String name=pending.removeFirst();
+            if(!visited.add(name))continue;
+            ModelConverter.Section section=ini.sections.get(name);
+            if(section==null)continue;
+            for(String line:section.lines){
+                int equals=line.indexOf('=');
+                if(equals<0)continue;
+                String key=line.substring(0,equals).trim().toLowerCase(Locale.ROOT).replaceFirst("^(?:pre|post)\\s+","");
+                if(key.equals("this"))return true;
+                if(key.equals("run")){
+                    String target=line.substring(equals+1).trim().toLowerCase(Locale.ROOT);
+                    if(target.startsWith("commandlist"))pending.add(target);
+                }
+            }
         }
         return false;
     }

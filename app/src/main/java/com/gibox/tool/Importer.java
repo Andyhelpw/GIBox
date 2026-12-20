@@ -169,11 +169,14 @@ public final class Importer {
             return LoadingImages.Profile.install(mod,profile,dest,decoder,log);
         }
         Json.check(!entries.isEmpty()||dedicated!=0,"未找到可执行的 MOD INI");
-        List<File> meshes=new ArrayList<>();
+        List<File> meshes=new ArrayList<>(),textureOwners=new ArrayList<>();
         for(File ini:entries){
             if(!ModConfig.geometry(ini))continue;
             ModelConverter.Ini parsed=new ModelConverter.Ini(ini.getParentFile(),ini);
-            if(!ModelConverter.independentGeometry(parsed))meshes.add(ini);
+            if(!ModelConverter.independentGeometry(parsed)){
+                meshes.add(ini);
+                if(ModConfig.standaloneTextures(parsed))textureOwners.add(ini);
+            }
         }
         File main=meshes.isEmpty()?(entries.isEmpty()?null:entries.get(0)):meshes.get(0);
         if(meshes.isEmpty()&&dedicated==0){
@@ -185,7 +188,7 @@ public final class Importer {
             result.summary="已安装 MOD，按 INI 匹配资源";
             return result;
         }
-        if(meshes.size()==1&&entries.size()==1&&dedicated==0&&!ModConfig.standaloneTextures(main)){
+        if(meshes.size()==1&&entries.size()==1&&dedicated==0&&textureOwners.isEmpty()){
             File src=ModConfig.switchedOn(mod,main);
             if(SceneModels.otherHashes(ModelConverter.overrideHashes(src,main))){
                 return SceneModels.convert(mod,src,main,dest,shared,decoder,log,review);
@@ -218,7 +221,7 @@ public final class Importer {
                 break;
             }
             File companion=main!=null&&!dedicatedInis.contains(main)&&!meshes.contains(main)?main:
-                meshes.stream().filter(ModConfig::standaloneTextures).findFirst().orElse(null);
+                textureOwners.stream().findFirst().orElse(null);
             if(companion!=null){
                 String path=Integer.toString(parts.size());
                 File src=ModConfig.switchedOn(mod,companion);

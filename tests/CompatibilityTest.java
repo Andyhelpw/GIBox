@@ -87,6 +87,31 @@ public final class CompatibilityTest {
             ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
         }
     }
+    private static void geometryRouting(File base)throws Exception{
+        String standalone="[TextureOverrideA]\nhash=12345678\npre vb0=reference no_view_cache ResourceLink\n"
+            +"draw=3,0\n[ResourceActual]\ntype=Buffer\nformat=R32G32B32_FLOAT\nfilename=Position.buf\n"
+            +"[ResourceOther]\ntype=Buffer\nstride=32\nfilename=Blend.buf\n";
+        File src=GimiPatternsTest.mod(base,"raw-vertex",standalone.replace("pre vb0","ResourceLink=ref ResourceActual\npre vb0"));
+        ok(ModelConverter.independentGeometry(new ModelConverter.Ini(src)),"unbound Blend or filenames routed an independent VB to skin");
+        String cfg=GimiPatternsTest.ini("","","","")
+            .replace("TextureOverrideCitlaliHead]","TextureOverrideRangeZ]")
+            .replace("TextureOverrideCitlaliBody]","TextureOverrideRangeA]")
+            .replace("TextureOverrideCitlaliPosition]","TextureOverrideOpaqueX]")
+            .replace("TextureOverrideCitlaliBlend]","TextureOverrideOpaqueY]")
+            .replace("TextureOverrideCitlaliTexcoord]","TextureOverrideOpaqueZ]")
+            .replace("vb0 = ResourceCitlaliPosition","pre vb0 = ref no_view_cache ResourceCitlaliPosition")
+            .replace("CitlaliPosition.buf","raw.vb0").replace("CitlaliBlend.buf","weights.data")
+            .replace("CitlaliTexcoord.buf","attributes.data");
+        src=GimiPatternsTest.mod(base,"geometry-slots",cfg);
+        for(String[] rename:new String[][]{{"CitlaliPosition.buf","raw.vb0"},{"CitlaliBlend.buf","weights.data"},{"CitlaliTexcoord.buf","attributes.data"}})
+            Files.move(new File(src,rename[0]).toPath(),new File(src,rename[1]).toPath());
+        ok(!ModelConverter.independentGeometry(new ModelConverter.Ini(src)),"VB layout lost to filename extension");
+        File out=new File(base,"geometry-slots-out");
+        ModelConverter.convert(src,null,out,10000107,new ModelConverter.Options().fallback("Body"),DECODE,new StringBuilder());
+        List<Object> draws=Fixtures.draws(out,0,Collections.emptyMap());
+        ok(draws.size()==2&&Fixtures.number(Json.obj(draws.get(0),"first"),"slot")==0
+           &&Fixtures.number(Json.obj(draws.get(1),"second"),"slot")==1,"material order changed by section suffixes "+draws);
+    }
     private static void slotRouting(File base)throws Exception{
         String statements="ps-t0 = ResourceCitlaliHeadDiffuse\nrun = CommandListSave\n"
             +"ps-t0 = ResourceCitlaliBodyDiffuse\nps-t1 = ref ResourceSaved\n"
@@ -1278,7 +1303,7 @@ public final class CompatibilityTest {
     public static void main(String[] args)throws Exception{
         computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{geometryRouting(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

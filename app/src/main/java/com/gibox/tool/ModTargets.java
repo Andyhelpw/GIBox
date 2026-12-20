@@ -106,8 +106,13 @@ public final class ModTargets {
                         if(!(elements instanceof Number)||((Number)elements).doubleValue()!=count||count<1||count>512||
                             !(view.get("stride") instanceof Number)||((Number)view.get("stride")).doubleValue()!=64)count=0;
                         pcMatrixViews.merge(ib,count,(a,b)->a.equals(b)?a:0);
-                        String[] pair={pos,blend};String[] old=skin.putIfAbsent(ib,pair);
-                        if(old!=null&&!Arrays.equals(old,pair))ambiguousSkin.add(ib);
+                        String[] streams={pos,blend,hash(part.get("texcoord_vb"))};
+                        String[] old=skin.putIfAbsent(ib,streams);
+                        if(old!=null){
+                            if(!old[0].equals(pos)||!old[1].equals(blend))ambiguousSkin.add(ib);
+                            // A conflicting UV provider does not invalidate the skin or matrix view.
+                            if(!old[2].equals(streams[2]))old[2]="";
+                        }
                     }
                     for(Object slots:array(part.get("textures")))for(Object texture:array(slots)){
                         List<?> pair=array(texture);
