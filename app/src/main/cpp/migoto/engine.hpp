@@ -2028,7 +2028,8 @@ inline bool omitUnavailableComposite(RunState& s,const ListSection& list){
   if(command->kind()==Kind::Clear&&!clear){
    clear=static_cast<const ClearAttachment*>(command.get());
    const auto* def=s.e.resourceDefinition(clear->target);
-   if(!def||!def->path.empty()||!def->values.count("width")||!def->values.count("height")||
+   // ResourceDef::path identifies the declaring INI, including namespaced packages.
+   if(!def||def->values.count("filename")||def->values.count("data")||!def->values.count("width")||!def->values.count("height")||
       !def->values.count("type")||lower(trim(def->values.at("type")))!="texture2d"||
       s.e.resourceBindings(clear->target).count(clear->target))return false;
    continue;

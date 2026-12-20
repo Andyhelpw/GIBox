@@ -1481,10 +1481,11 @@ width = 256
 height = 128
 format = R16G16B16A16_FLOAT
 )ini";
- for(int mode=0;mode<3;mode++){
+ for(const auto& ns:std::array<std::string,2>{"","Mods\\layers\\panel.ini"})for(int mode=0;mode<4;mode++){
   auto source=effect;
+  if(mode==3)source+="filename = image.dds\n";
   if(mode==2)source.insert(source.find("run = CustomShaderCombine"),"ResourceSaved = copy ResourceField\n");
-  Engine anim;anim.load({{"",source}},true);anim.start();
+  Engine anim;anim.load({{ns,source}},true);anim.start();
   info.isolateComposites=mode!=0;
   for(int frame=1;frame<=12;++frame){
    {
@@ -1498,7 +1499,7 @@ format = R16G16B16A16_FLOAT
     }
    }
    anim.frame(frame,true);
-   CHECK_EQ(var(anim,"$phase"),float(mode==1?frame%4:1));
+   CHECK_EQ(anim.privateGlobal("$phase",ns)->value,float(mode==1?frame%4:1));
   }
  }
 }
