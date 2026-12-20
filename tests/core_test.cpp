@@ -739,6 +739,8 @@ int main(int argc,char**argv){
    assert(abi::at(abi::tick)==(global?0x939cc10:0x8c6bb04));
    assert(abi::at(abi::manager)==(global?0x15d04f28:0x15cce5e8));
    assert(abi::managerSlot==(global?0x93e0:0x9200)&&abi::entityVisual==(global?0x30:0x2f0));
+   assert(abi::streamingProfileSlot==(global?0xaae0:0xa9d0));
+   assert(abi::at(abi::layerLoadRatio)==(global?0xaf69cb4:0xaf55e08));
    assert(abi::meshData==0x70&&abi::visualRenderers==0x68);
    assert(abi::managerLists.size()==12&&abi::managerIds.size()==5&&abi::entityIds.size()==12);
    assert(abi::at(abi::lodShiftGroup)==(global?0x10f87eec:0x10f325b0));
@@ -759,6 +761,7 @@ int main(int argc,char**argv){
    rejects([]{Engine(0).call<void>(abi::loadingStart);});
   }
   assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
+  assert(!abi::streamingProfileSlot&&!abi::found(abi::at(abi::layerLoadRatio)));
   assert(abi::meshData==0x48&&std::string(abi::synthesisChecks[2].hex)=="ff4305d1fd7b0fa9fc6f10a9fa6711a9");
   assert(!abi::found(abi::at(abi::avatarLodShift))&&!abi::found(abi::at(abi::lodSet)));
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);

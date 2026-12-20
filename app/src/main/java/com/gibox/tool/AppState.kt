@@ -773,6 +773,8 @@ class AppState private constructor(private val context: Context) {
     fun setSynthesisButton(on: Boolean) = savePreference("保存随身合成台设置") { pkg -> Control.setSynthesisButton(pkg, on) }
     fun cameraFade(): String = Control.cameraFade(currentControl)
     fun setCameraFade(value: String) = savePreference("保存角色渐隐设置") { pkg -> Control.setCameraFade(pkg, value) }
+    fun sceneDistance(): Int = Control.sceneDistance(currentControl)
+    fun setSceneDistance(percent: Int) = savePreference("保存场景渲染距离") { pkg -> Control.setSceneDistance(pkg, percent) }
     fun loadingFit(): String = Control.loadingFit(currentControl)
     fun setLoadingFit(value: String) = savePreference("保存加载图片比例") { pkg -> Control.setLoadingFit(pkg, value) }
     /** Material experiments (debug): read back on every recomposition through `revision`. */

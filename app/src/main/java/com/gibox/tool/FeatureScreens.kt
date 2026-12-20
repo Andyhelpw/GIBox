@@ -4,7 +4,17 @@ import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -173,6 +183,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
             Divider()
+            SceneDistanceRow(state, target)
+            Divider()
             TextureCompressionRow(state, target)
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
@@ -190,6 +202,67 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("在游戏中打开 GIMI 指南", "运行游戏并启用 MOD 后使用", click = state::openGimiGuide)
         }
+    }
+}
+
+@Composable
+private fun SceneDistanceRow(state: AppState, target: String?) {
+    val title = "场景渲染距离"
+    val saved = remember(state.game, state.revision) { state.sceneDistance() }
+    var open by rememberSaveable(state.game) { mutableStateOf(false) }
+    fun number(percent: Int) = (percent / 100.0).toString()
+    fun label(percent: Int) = if (percent == Control.DISTANCE_DEFAULT) "1.0×（原版）" else "${number(percent)}×"
+    var input by rememberSaveable(state.game) { mutableStateOf(number(saved)) }
+    val draft = remember(input) { Control.parseSceneDistance(input) }
+    ActionRow(title, label(saved), showNext = true, modifier = focusRow(title, target)) {
+        input = number(saved)
+        open = true
+    }
+    if (!hasBeenShown(open)) return
+    Dialog(
+        visible = open, title = title, placement = CouiDialogPlacement.Bottom, material = dialogMaterial(),
+        onDismissRequest = { open = false },
+        dismissAction = CouiDialogAction("取消", { open = false }),
+        confirmAction = primaryDialogAction("确定") {
+            if (draft != saved) state.setSceneDistance(draft)
+            open = false
+        }.copy(enabled = draft != 0),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.contentPadding)
+            .padding(bottom = CouiDialogDefaults.messageBottom)) {
+            val colors = CouiTheme.colorScheme
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(text = "自定义倍率", kind = CouiTextKind.ItemTitle, modifier = Modifier.weight(1f))
+                BasicTextField(
+                    value = input, onValueChange = { input = it }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    cursorBrush = SolidColor(colors.accent),
+                    textStyle = rememberCouiTextStyle(CouiTextKind.ItemTitle).copy(
+                        color = colors.onSurface, textAlign = TextAlign.Center),
+                    modifier = Modifier.width(96.dp).background(colors.onSurface.copy(alpha = .08f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 8.dp, vertical = 12.dp).semantics { contentDescription = "自定义倍率" },
+                )
+                Text(text = "×", kind = CouiTextKind.ItemTitle, modifier = Modifier.padding(start = 8.dp))
+            }
+            if (draft == 0) Text(text = "请输入 1 到 20 之间的数，最多两位小数", kind = CouiTextKind.ItemSummary)
+            val shown = if (draft == 0) saved else draft
+            Slider(modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = title
+                stateDescription = label(shown)
+            }, value = Control.distancePosition(shown), valueRange = 0f..1f, showTickMarks = false,
+                onValueChange = { input = number(Control.distanceAt(it)) })
+            Row(Modifier.fillMaxWidth()) {
+                Text(text = "1×", kind = CouiTextKind.ItemSummary, modifier = Modifier.weight(1f))
+                Text(text = "20×", kind = CouiTextKind.ItemSummary)
+            }
+            Text(text = "让远处的建筑、岩石和树木提前加载。部分场景需传送后刷新。高倍率可能导致卡顿或内存不足而闪退，建议逐步调高。",
+                kind = CouiTextKind.ItemSummary, color = CouiTheme.colorScheme.onSurfaceVariant)
+        }
+        ResetAction(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.buttonEdgePadding),
+            text = "恢复原版", surface = CouiTheme.colorScheme.onSurface.copy(alpha = .08f),
+            ink = CouiDialogDefaults.themeColors().action, enabled = open && draft != Control.DISTANCE_DEFAULT,
+        ) { input = number(Control.DISTANCE_DEFAULT) }
     }
 }
 

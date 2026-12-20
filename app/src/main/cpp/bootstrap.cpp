@@ -18,6 +18,7 @@
 #include "vk_capture.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "scene_distance.hpp"
 #include "ui_input.hpp"
 
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIEnv*,jclass,jint code,jboolean down){
@@ -65,6 +66,11 @@ void onTextSet(uintptr_t text,uintptr_t value,uintptr_t method){
 void onPopulate(uintptr_t text,uintptr_t helper,uintptr_t method){
  if(text&&helper&&ms::uid::on.load(std::memory_order_relaxed)&&ms::uid::managedUid(*reinterpret_cast<const uintptr_t*>(text+ms::abi::uiTextString))){vertexClear(helper,0);uidHidden.fetch_add(1,std::memory_order_relaxed);return;}
  populateOriginal(text,helper,method);}
+using LayerLoadFn=float(*)(uintptr_t,int32_t,uintptr_t,uintptr_t);
+LayerLoadFn layerLoadOriginal=nullptr;
+float onLayerLoad(uintptr_t profile,int32_t type,uintptr_t layer,uintptr_t method){
+ return ms::sceneDistance::loadRatio(type,layerLoadOriginal(profile,type,layer,method));
+}
 using CameraFadeFn=void(*)(uintptr_t,float,uintptr_t);
 CameraFadeFn cameraFadeOriginal=nullptr;
 void onCameraFade(uintptr_t self,float value,uintptr_t method){cameraFadeOriginal(self,ms::cameraFade::adjust(self,value),method);}
@@ -257,6 +263,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  runtime=std::move(rt);published.store(runtime.get(),std::memory_order_release);
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);
  if(result!=0){published.store(nullptr,std::memory_order_release);runtime.reset();throw std::runtime_error("DobbyInstrument 失败："+std::to_string(result));}bootStatus(pkg,"ready","模型运行时已就绪");
+ if(ms::abi::streamingProfileSlot){
+  const ms::abi::CodeCheck entry{ms::abi::layerLoadRatio,"e923bc6dfe0b00f9f65702a9f44f03a9"};
+  if(!codeMatches(image.base,entry))bootLog(pkg,"scene-distance-disabled","场景加载入口校验失败");
+  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(entry.rva)),reinterpret_cast<dobby_dummy_func_t>(onLayerLoad),
+                    reinterpret_cast<dobby_dummy_func_t*>(&layerLoadOriginal))!=0||!layerLoadOriginal)
+   bootLog(pkg,"scene-distance-disabled","场景加载挂钩失败");
+  else ms::sceneDistance::installed.store(true,std::memory_order_release);
+ }
  if(vulkanInstalled&&ms::abi::found(ms::abi::at(ms::abi::avatarLodShift))){
   const ms::abi::CodeCheck entry{ms::abi::avatarLodShift,"ff8300d1fe4f01a9e8bf05f0ff130039"};
   if(!codeMatches(image.base,entry))bootLog(pkg,"lod-source-disabled","角色降级入口校验失败，保留普通 LOD 固定");
