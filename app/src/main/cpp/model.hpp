@@ -313,6 +313,7 @@ inline MaterialCalls materialCallsOf(const Json& j){
 }
 struct LogicSpec {
  unsigned sampledSlots=0;
+ bool bindBySlot=false;
  std::map<std::string,std::string> slotMaterials;
  std::map<std::string,unsigned> slotRoles; // file identity -> unique packed material channel
  struct Selector {std::string variable;int value;};
@@ -349,6 +350,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
    l.slotMaterials.emplace(key,id.string);
   }
  }
+ l.bindBySlot=jbool(j,"bindBySlot",false);
  const auto& selector=j.at("geometrySelector");
  if(selector.type!=Json::Null){
   auto variable=jstr(selector,"variable",512);
@@ -552,6 +554,12 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
     const auto& mat=it->second;
     const unsigned channels=mat.mainRef.present()+2u*mat.lightRef.present()+4u*mat.normalRef.present();
     if(channels==1||channels==2||channels==4)out->logic.slotRoles.emplace(key,channels/2);
+   }
+   if(m.at("logic").at("unclassifiedSlots").type!=Json::Null){
+    for(const auto& key:jarr(m.at("logic"),"unclassifiedSlots",0,1024)){
+     require(key.type==Json::String&&out->logic.slotMaterials.count(key.string),"logic：未分类贴图资源无效");
+     out->logic.slotRoles.erase(key.string);
+    }
    }
   }
   catch(const std::exception& e){

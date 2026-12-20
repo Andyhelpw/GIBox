@@ -266,7 +266,14 @@ drawindexed = 3,3,0
  d.bindings["ps-t0"]=migoto::Ref::game(0xab);d.bindings["ps-t1"]=migoto::Ref::game(0xba);
  const auto direct=driver.drawLive("Mesh",d);
  assert(!direct.reflectedMaterial&&direct.slotMaterials.at(1)[0]=="light"&&direct.slotMaterials.at(1)[1]=="color");
+ spec.bindBySlot=true;
+ LogicDriver views(spec,{},LogicDriver::Source::VulkanModel);
+ d.sampledRoles={2,0,~0u};
+ const auto routed=views.drawLive("Mesh",d);
+ assert(routed.signature==direct.signature&&routed.slotMaterials==direct.slotMaterials&&routed.slotDestinations==d.sampledRoles);
  d.bindings.erase("ps-t0");d.bindings.erase("ps-t1");
+ const auto restored=views.drawLive("Mesh",d);
+ assert(restored.reflectedMaterial&&restored.slotMaterials==fallback.slotMaterials&&restored.slotDestinations[0]==0);
  auto& text=spec.files[0].text;
  text.replace(text.find("ps-t1 = ResourceB"),17,"ps-t1 = ResourceA");
  LogicDriver asymmetric(spec,{},LogicDriver::Source::VulkanModel);

@@ -14901,7 +14901,8 @@ void observeSkinSlots(migoto::DrawInfo& draw,uintptr_t command,unsigned mask,con
   if(!slots[i])continue;
   draw.bindings.emplace("ps-t"+std::to_string(i),migoto::Ref::game(*slots[i]));
  }
- if(matched||!reflected||!material)return;
+ if(!reflected||!material)return;
+ std::array<unsigned,3> roles{~0u,~0u,~0u};
  const auto sampled=imageMask(*material)&material->written;
  unsigned mapped=0,used=0;
  for(unsigned role=0;role<slots.size();++role){
@@ -14910,21 +14911,33 @@ void observeSkinSlots(migoto::DrawInfo& draw,uintptr_t command,unsigned mask,con
   const auto bit=1u<<binding->binding;
   if(used&bit)return;
   used|=bit;
-  if((sampled&bit)&&material->images[binding->binding].imageView)mapped|=1u<<role;
+  if((sampled&bit)&&material->images[binding->binding].imageView){
+   mapped|=1u<<role;
+   if(binding->binding<roles.size()&&slots[binding->binding])roles[binding->binding]=role;
+  }
  }
- draw.reflectedMaterials=mapped;
+ if(matched)draw.sampledRoles=roles;
+ else draw.reflectedMaterials=mapped;
 }
 bool bindSkinMaterials(const SharedSkin& skin,const ms::LogicDriver::LiveDraw& selection,std::vector<SharedSkinDraw>& rows){
  for(const auto& [row,slots]:selection.slotMaterials){
   if(row>=rows.size()||rows[row].flippedUv)return false;
-  for(const auto& name:slots){
+  for(size_t slot=0;slot<slots.size();slot++){
+   const auto& name=slots[slot];
    if(name.empty())continue;
    auto material=skin.slotMaterials.find(name);
    if(material==skin.slotMaterials.end())return false;
    for(size_t role=0;role<material->second.size();role++){
     const auto image=material->second[role];
     if(image==~0u)continue;
-    auto& destination=rows[row].images[role];
+    auto resolved=selection.slotDestinations[slot];
+    if(resolved>=3&&skin.logic&&skin.logic->bindBySlot&&!skin.logic->sampledSlots){
+     // Unfiltered GIMI bindings can change between draws in one list.
+     if(!slots[1].empty()&&!slots[2].empty())resolved=unsigned((slot+2)%3);
+     else if(slot<2)resolved=unsigned(slot);
+     else return false;
+    }
+    auto& destination=rows[row].images[resolved<3?resolved:role];
     if(destination!=~0u&&destination!=image)return false;
     destination=image;
    }

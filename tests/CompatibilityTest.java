@@ -79,10 +79,10 @@ public final class CompatibilityTest {
                 if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native NNFix material snapshots");}
             for(int state=0;state<5;state++)for(Object raw:Fixtures.draws(out,0,Fixtures.set("$swapvar",state))){
                 Map<String,Object> draw=Json.obj(raw,"draw"),m=Fixtures.material(out,(String)draw.get("material"));
-                if(mode==0){ok(pixel(out,m,"main")== (state==4?44:22),"legacy IB must select real color across variants");
+                if(mode!=1){ok(pixel(out,m,"main")== (state==4?44:22),"identical three-slot layouts must select the same color for any IB");
                     ok(pixel(out,m,"lightmap")==33&&pixel(out,m,"normalmap")==11,"legacy mask/normal roles");}
-                else {ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"explicit NNFix and unknown IB preserve their conventions");
-                    ok(!m.containsKey("normalmap"),"no inferred normal on NNFix or unknown layout");}
+                else {ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"explicit NNFix overrides the normal layout");
+                    ok(!m.containsKey("normalmap"),"no inferred normal on NNFix");}
             }
             ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
         }
@@ -248,6 +248,7 @@ public final class CompatibilityTest {
         opt.resourceOnly=true;opt.indexedVulkan=true;
         ModelConverter.convert(src,null,out,10000107,opt,DECODE,new StringBuilder());
         Map<String,Object> logic=Json.obj(Fixtures.manifest(out).get("logic"),"logic");
+        ok(Boolean.TRUE.equals(logic.get("bindBySlot")),"live material routing");
         ok(Json.obj(logic.get("slotMaterials"),"slots").size()==2&&((Number)logic.get("sampledSlots")).intValue()==1,"live slots");
         ok(Arrays.equals(Files.readAllBytes(new File(src,"Citlali.ini").toPath()),Files.readAllBytes(new File(out,"logic/0.ini").toPath())),"original logic");
         Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"rows",2,2);

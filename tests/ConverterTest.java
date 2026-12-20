@@ -71,7 +71,8 @@ public final class ConverterTest {
       int color=Fixtures.view(nnOut,Json.obj(m.get("main"),"main").get("data")).getInt(0);
       if(Fixtures.number(d,"slot")==0){ok(color==(variant==0?11:22),"NNFix ps-t0 is albedo, including variants");
        ok(Fixtures.view(nnOut,Json.obj(m.get("lightmap"),"lightmap").get("data")).getInt(0)==33&&!m.containsKey("normalmap"),"NNFix ps-t1 is the mask; no normalmap");}
-      else ok(color==33&&m.containsKey("normalmap")&&!m.containsKey("lightmap"),"NNFix must not leak into another draw");
+      else ok(color==33&&!m.containsKey("normalmap")&&Fixtures.view(nnOut,Json.obj(m.get("lightmap"),"mask").get("data")).getInt(0)==11,
+          "next draw uses its own ps-t0/1 even with reversed filenames");
      }
     }
     ok(nnLog.toString().contains("已按 NNFix 识别贴图")&&!nnLog.toString().contains("已忽略外部 CommandList"),"known texture convention is reported accurately");

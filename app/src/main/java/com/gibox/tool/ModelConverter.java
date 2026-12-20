@@ -1167,49 +1167,35 @@ public final class ModelConverter {
                 if(log!=null)log.append(draw.part).append("：复用同一索引流对应的完整浪船顶点\n");}
         }
     }
-    // Normal/diffuse/light, diffuse/light without a normal, and the four-slot ORFix layout.
-    // Without PC shader filters, use the default on a tie between supported input layouts.
-    private static final int[][] ORFIX_LAYOUTS={{1,2,0},{0,1,-1},{2,3,0}};
-    private static final String[] ORFIX_ROLES={"diffuse","lightmap","normal"};
-    private static int textureRole(Resource image,String reference){
-        String file=lower(image.file.getName());
-        String role=file.contains("lightmap")||file.contains("normal")||file.contains("diffuse")?file:lower(reference);
-        return role.contains("lightmap")?1:role.contains("normal")?2:role.contains("diffuse")?0:-1;
+    // Register layout at the call site. Public material calls snapshot their
+    // own arguments, so later PS rebinds must not overwrite the snapshot.
+    private static final int[] BASIC_SLOTS={0,1,-1}, NORMAL_SLOTS={1,2,0}, EXTENDED_SLOTS={2,3,0};
+    private static int[] materialSlots(int mask,boolean orfix){
+        if(orfix&&(mask&12)==12)return EXTENDED_SLOTS;
+        if((mask&6)==6||(orfix&&(mask&4)!=0))return NORMAL_SLOTS;
+        return BASIC_SLOTS;
     }
-    private static Resource[] textures(Draw d,Map<String,Resource> rs){Resource diffuse=null,light=null,normal=null;
-        if(d.bindings.containsKey("mat-nn-color")){
-            String color=d.bindings.get("mat-nn-color"),mask=d.bindings.get("mat-nn-light");
+    private static Resource[] textures(Draw d,Map<String,Resource> rs){
+        Map<String,String> bindings=d.bindings;
+        if(bindings.containsKey("mat-nn-color")){
+            String color=bindings.get("mat-nn-color"),mask=bindings.get("mat-nn-light");
             return new Resource[]{unbound(color)?null:resource(rs,color),unbound(mask)?null:resource(rs,mask),null};
         }
-        // GIMI's legacy Nahida IB identifies the normal/diffuse/lightmap layout even in older exports whose
-        // filenames misleadingly say Diffuse/LightMap/Shadow. Apply per draw, only with the full three-slot layout.
-        // Explicit NNFix above has priority, including on this IB. Unknown hashes keep the existing role resolver.
-        if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&!unbound(d.bindings.get("ps-t0"))&&!unbound(d.bindings.get("ps-t1"))&&!unbound(d.bindings.get("ps-t2")))
-            return new Resource[]{resource(rs,d.bindings.get("ps-t1")),resource(rs,d.bindings.get("ps-t2")),resource(rs,d.bindings.get("ps-t0"))};
-        for(Map.Entry<String,String> binding:d.bindings.entrySet())if(binding.getKey().startsWith("ps-t")&&!unbound(binding.getValue())){
-            if(binding.getKey().equals("ps-t69")||binding.getKey().equals("ps-t70"))continue;
-            Resource r=resource(rs,binding.getValue());
-            // Resource names often keep the semantic role when the file is called Skin.dds or has a typo (Ayaka's
-            // ResourceAyakaHeadDiffuse.hair_type_2.black points at HairDifuse_Type_2_black.dds). Preserve file hints first.
-            int role=textureRole(r,binding.getValue());
-            if(role==1)light=r;else if(role==2)normal=r;else if(role==0)diffuse=r;}
-        Resource[] out={diffuse,light,normal};String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
-        for(int k=0;k<3;k++)if(d.bindings.containsKey(gimi[k])){String v=d.bindings.get(gimi[k]);if(!unbound(v))out[k]=resource(rs,v);}
-        if(d.bindings.containsKey("mat-or0")){
-            // ORFix receives different slot layouts. Named inputs identify the alternate
-            // layouts even when a D3D shader filter is unavailable during conversion.
-            Resource[] inputs=new Resource[4];String[] roles=new String[4];
-            for(int i=0;i<4;i++){String name=d.bindings.get("mat-or"+i);
-                inputs[i]=unbound(name)?null:resource(rs,name);
-                roles[i]=inputs[i]==null?"":lower(name+" "+inputs[i].file.getName());}
-            int bestScore=-1;
-            for(int[] layout:ORFIX_LAYOUTS){
-                int score=0;
-                for(int k=0;k<3;k++)if(layout[k]>=0&&roles[layout[k]].contains(ORFIX_ROLES[k]))score++;
-                if(score<=bestScore)continue;
-                bestScore=score;
-                for(int k=0;k<3;k++)out[k]=layout[k]<0?null:inputs[layout[k]];
-            }
+        boolean orfix=bindings.containsKey("mat-or0");
+        String prefix=orfix?"mat-or":"ps-t";
+        String[] slots=new String[4];
+        int mask=0;
+        for(int slot=0;slot<slots.length;slot++){
+            String ref=bindings.get(prefix+slot);
+            if(!unbound(ref)){slots[slot]=ref;mask|=1<<slot;}
+        }
+        int[] layout=materialSlots(mask,orfix);
+        Resource[] out=new Resource[3];
+        String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
+        for(int k=0;k<out.length;k++){
+            String ref=bindings.get(gimi[k]);
+            if(unbound(ref)&&layout[k]>=0)ref=slots[layout[k]];
+            if(!unbound(ref))out[k]=resource(rs,ref);
         }
         String[] viaThis={"this:diffuse","this:lightmap","this:normalmap"};
         for(int k=0;k<3;k++)if(out[k]==null&&d.bindings.containsKey(viaThis[k]))out[k]=resource(rs,d.bindings.get(viaThis[k]));
@@ -1376,8 +1362,8 @@ public final class ModelConverter {
                 (sourceSlot<0||g.ambiguousSkin||!ordinarySkinCommands(ini,src)))
                 throw new IllegalArgumentException("蒙皮索引超过 PC 原版矩阵视图，存在未确认的额外绑定或绘制命令");
             ComboRows rows=g.combos.computeIfAbsent(combo,k->new ComboRows());
-            if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-nn-color")&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&tx[0]!=null&&tx[1]!=null&&tx[2]!=null)
-                ini.compatibility.add("已按纳西妲 IB 8b268d05 识别贴图：ps-t0 为法线，ps-t1 为颜色，ps-t2 为光照遮罩（优先于文件名）");
+            if(tx[0]!=null&&tx[1]!=null&&tx[2]!=null)
+                ini.compatibility.add("按绘制时的 GIMI 材质槽及公共命令快照绑定贴图，优先于文件名");
             MaterialDef m=packedMaterial(b,tx,flipV);
             int materialSlot=slot(ini,d);
             rows.rows.add(new String[]{m.name,Integer.toString(materialSlot),sourceSlot<0?"":Integer.toString(sourceSlot)});rows.subs.add(range);
@@ -2599,23 +2585,32 @@ public final class ModelConverter {
             if(!ini.liveTextures.isEmpty()){
                 Map<String,Object> dynamic=new LinkedHashMap<>();
                 Map<String,Resource> resources=resources(ini,src,ini.vars);
-                for(String resource:ini.liveTextures.keySet()){
-                    String key=logicRef(resource,table,mainNs);
+                Set<String> unclassified=new LinkedHashSet<>();
+                for(Map.Entry<String,Integer> assignment:ini.liveTextures.entrySet()){
+                    String resource=assignment.getKey(),key=logicRef(resource,table,mainNs);
                     check(key!=null,"实时材质缺少资源身份："+resource);
                     Resource image=resources.get(resource);
-                    int role=textureRole(image,resource);
-                    if(role<0){
-                        int slots=ini.liveTextures.get(resource);
-                        if(Integer.bitCount(slots)!=1){
-                            log.append("实时材质对应多个槽位且用途不明，相关绘制保留原版：").append(resource).append('\n');
-                            continue;
-                        }
+                    int slots=assignment.getValue();
+                    int role=Integer.numberOfTrailingZeros(slots);
+                    // Only used to recover symmetric filter tables when none of the
+                    // original PC texture hashes exists on the device. Actual writes
+                    // always select the destination view at draw time.
+                    if(Integer.bitCount(slots)>1&&ini.sampledSlots!=0){
+                        String hint=lower(resource);
+                        role=hint.contains("lightmap")?1:hint.contains("normalmap")?2:hint.contains("diffuse")?0:-1;
+                    }
+                    if(role<0||(slots&(1<<role))==0){
+                        unclassified.add(key);
                         role=Integer.numberOfTrailingZeros(slots);
                     }
+                    // The same SRV may be moved between registers. Its format,
+                    // transfer function and mip chain belong to the resource.
                     Resource[] channels=new Resource[3];channels[role]=image;
                     dynamic.put(key,packedMaterial(build,channels,false).name);
                 }
                 result.put("slotMaterials",dynamic);
+                result.put("bindBySlot",true);
+                if(!unclassified.isEmpty())result.put("unclassifiedSlots",new ArrayList<>(unclassified));
             }
         }
         TextureIni.writeModelStages(src,ini.shaderLibraryRoot,ini.managedShaderLibraryRoot,files,texts,L.namespaces,out,result,log,ini.bundleMeshes);return result;}
@@ -2964,6 +2959,8 @@ public final class ModelConverter {
             if(!geometryLines(ini,section,lines,new HashSet<>(),remaining))return null;
             boolean draws=lines.stream().map(ModelConverter::kv).anyMatch(a->a!=null&&a[0].startsWith("drawindexed"));
             Set<String> assigned=new HashSet<>();
+            Map<String,Integer> destinations=new LinkedHashMap<>();
+            int materialMask=0;
             Deque<String> path=new ArrayDeque<>();
             for(String line:lines){
                 String low=lower(line);
@@ -2997,8 +2994,17 @@ public final class ModelConverter {
                         if(choices.putIfAbsent(String.join(" && ",path),v)!=null)return null;
                     }
                 }else if(k.matches("ps-t[012]")&&files.containsKey(v)){
-                    ini.liveTextures.merge(v,1<<(k.charAt(4)-'0'),(previous,slot)->previous|slot);
+                    int bit=1<<(k.charAt(4)-'0');
+                    destinations.merge(v,bit,(previous,slot)->previous|slot);
+                    materialMask|=bit;
                 }else if(k.equals("run")&&MATERIAL_CALLS.containsKey(v))return null;
+            }
+            int[] layout=materialSlots(materialMask,false);
+            for(Map.Entry<String,Integer> destination:destinations.entrySet()){
+                int roles=0;
+                for(int i=0;i<3;i++)if(layout[i]>=0&&(destination.getValue()&(1<<layout[i]))!=0)roles|=1<<i;
+                if(roles==0)return null;
+                ini.liveTextures.merge(destination.getKey(),roles,(previous,next)->previous|next);
             }
             view.put(entry.getKey(),packed);
             if(draws){

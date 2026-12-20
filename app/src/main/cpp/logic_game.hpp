@@ -98,6 +98,7 @@ public:
                   std::map<size_t,ShaderDraw> shaderResources{};
                   std::map<size_t,migoto::IssuedDraw> dispatches{};
                   std::map<size_t,std::array<std::string,3>> slotMaterials{};
+                  std::array<unsigned,3> slotDestinations{~0u,~0u,~0u};
                   std::vector<size_t> packedSignatureEnds{};bool baseSkin=false,missingMaterial=false,reflectedMaterial=false;migoto::Ref deformed{};};
  using Bindings=std::map<std::string,migoto::Ref>;
  struct RelatedDraw {Bindings original;Bindings selected;std::vector<std::string> unsupported{};};
@@ -396,6 +397,12 @@ public:
    for(const auto& op:plan.copies)if(storage(op.destination)==storage(plan.deformed)&&
       (op.afterCaller||op.beforeDraw>=plan.total))return {};
    for(const auto& clear:plan.clears)if(storage(clear.buffer)==storage(plan.deformed))return {};
+  }
+  if(spec.bindBySlot&&!plan.slotMaterials.empty()){
+   // A hash hit uses the real descriptor. The symmetric fallback already
+   // associates each virtual slot with a reflected semantic channel.
+   if(result.reflectedMaterial)plan.slotDestinations={0,1,2};
+   else plan.slotDestinations=d.sampledRoles;
   }
   plan.missingMaterial=result.missingMaterial;
   plan.reflectedMaterial=result.reflectedMaterial;

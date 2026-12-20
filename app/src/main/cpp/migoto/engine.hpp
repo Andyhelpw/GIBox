@@ -235,6 +235,7 @@ struct DrawInfo {
  const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
  bool packedMaterials=false;
  unsigned reflectedMaterials=0;
+ std::array<unsigned,3> sampledRoles{~0u,~0u,~0u};
  bool packedSkinInputs=false;
  bool deformSkin=false;
  BufferRef priorDeformation{};

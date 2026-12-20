@@ -3104,6 +3104,20 @@ static void publicResourcesTrial(){
   migoto::DrawInfo direct,unmatched,ambiguous;
   observeSkinSlots(direct,id,1,driver.core(),&reflected,&set);
   assert(!direct.reflectedMaterials);
+  {
+   auto physical=reflected;physical[1]=ResourceSlot{ResourceKind::Texture,0,0};
+   auto table=set;table.written|=1;table.images[0]=table.images[5];
+   migoto::DrawInfo source;
+   observeSkinSlots(source,id,1,driver.core(),&physical,&table);
+   assert(source.sampledRoles[0]==1&&!source.reflectedMaterials);
+   spec.bindBySlot=true;
+   ms::LogicDriver mapped(spec,{},ms::LogicDriver::Source::VulkanModel);
+   source.live=true;source.checks={"ib"};source.bindings["ib"]=migoto::Ref::game(0x1111aaab);
+   const auto moved=mapped.drawLive("Part",source);
+   std::vector<SharedSkinDraw> outputs(2);
+   assert(bindSkinMaterials(skin,moved,outputs)&&outputs[0].images[1]==40&&outputs[1].images[1]==41);
+   assert(outputs[0].images[0]==~0u&&outputs[1].images[0]==~0u);
+  }
   migoto::Engine empty;
   observeSkinSlots(unmatched,id,1,empty,&reflected,&set);
   assert(unmatched.reflectedMaterials==1);
