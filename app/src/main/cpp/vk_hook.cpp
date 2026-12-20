@@ -12539,7 +12539,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     return {};
    };
    migoto::DrawInfo input;
-   input.live=true;input.presentGraphics=true;input.shaderParams=true;
+   input.live=true;input.presentGraphics=true;input.shaderParams=true;input.isolateComposites=true;
    input.validAttachment=[&dev](const migoto::Ref& r){return managedAttachment(dev,r);};
    input.foreignBuffer=[&](const auto& ref){return bool(foreignBuffer(ref));};
    if(assets.resources&&assets.image){
@@ -12590,7 +12590,8 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     return migoto::ResourceAllocation{{},"交换链渲染资源尚未就绪"};
    };}
    auto undo=std::make_unique<migoto::DrawUndo>();
-   const auto planned=engine.planPresentPre(input,*undo);
+   auto planned=engine.planPresentPre(input,*undo);
+   for(const auto& reason:planned.omittedComposites)warn(reason);
    const auto reject=[&](std::string reason){
     frame.planRejected=true;
     if(frame.result==PresentResult::Empty){frame.result=PresentResult::Plan;}

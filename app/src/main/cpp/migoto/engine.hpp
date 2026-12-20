@@ -223,6 +223,7 @@ struct DrawInfo {
  std::optional<DrawArguments> callerGeometry{};
  bool live=false;
  bool presentGraphics=false;
+ bool isolateComposites=false;
  bool shaderParams=false;
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
@@ -382,6 +383,7 @@ struct DrawResult {
  bool unsupported=false;
  bool pointerRead=false;
  std::vector<std::string> unsupportedCommands;
+ std::vector<std::string> omittedComposites{};
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
@@ -430,7 +432,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Check,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported};
+enum class Kind {Other,Check,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported,Unbind};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
@@ -1206,6 +1208,7 @@ struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}voi
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
   CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);s.e.runList(l,s,false);}};
+inline bool omitUnavailableComposite(RunState& s,const ListSection& list);
 struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection* target=nullptr;bool together=false;std::string where;
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   auto* list=target;
@@ -1213,6 +1216,7 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
    const auto at=s.draw->nativeLists->find(target);
    if(at!=s.draw->nativeLists->end())list=at->second;
   }
+  if(s.draw&&s.draw->isolateComposites&&!together&&omitUnavailableComposite(s,*list))return;
   if(together){bool saved=s.post;s.post=false;s.e.runList(list->pre,s);s.post=true;s.e.runList(list->post,s);s.post=saved;}
   else s.e.runList(s.post?list->post:list->pre,s);}};
 inline void resourceUnsupported(RunState& s,const std::string& line,const char* why){
@@ -1381,6 +1385,7 @@ inline void CustomShaderRun::run(RunState& s){
  s.outputs=std::move(savedOutputs);s.viewport=savedViewport;
 }
 struct UnbindOutputs:Command {
+ Kind kind()const override{return Kind::Unbind;}
  std::string where;
  void run(RunState& s)override{
   if(!s.draw||!s.result||!s.draw->attachmentAt){resourceUnsupported(s,where,"需要可跟踪的 Vulkan 附件绑定");return;}
@@ -2008,6 +2013,57 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
+
+// Present can contain an independent offscreen composite next to CPU
+// animation, Compute and menus. An unallocated fixed-size render target
+// cannot be cleared or sampled. Omit the complete graphics group only
+// when its intermediate never escapes as a resource or a UAV write.
+inline bool omitUnavailableComposite(RunState& s,const ListSection& list){
+ if(!s.draw->presentGraphics||!s.result||s.post||
+    !s.shaderStack.empty()||!list.pre.unavailable.empty())return false;
+ const ClearAttachment* clear=nullptr;
+ bool produced=false,composited=false;
+ for(const auto& command:list.pre.commands){
+  if(command->kind()==Kind::Assign||command->kind()==Kind::Unbind)continue;
+  if(command->kind()==Kind::Clear&&!clear){
+   clear=static_cast<const ClearAttachment*>(command.get());
+   const auto* def=s.e.resourceDefinition(clear->target);
+   if(!def||!def->path.empty()||!def->values.count("width")||!def->values.count("height")||
+      !def->values.count("type")||lower(trim(def->values.at("type")))!="texture2d"||
+      s.e.resourceBindings(clear->target).count(clear->target))return false;
+   continue;
+  }
+  if(!clear||command->kind()!=Kind::CustomShader)return false;
+  const auto* shader=static_cast<const CustomShaderRun&>(*command).target;
+  if(!shader||shader->limit.maximum||!shader->pre.unavailable.empty()||!shader->post.unavailable.empty())return false;
+  bool writes=false,reads=false,screen=false,draw=false;
+  for(const auto* part:{&shader->pre,&shader->post})for(const auto& op:part->commands){
+   if(op->kind()==Kind::Draw){
+    const auto& call=static_cast<const DrawCmd&>(*op);
+    if(part!=&shader->pre||call.type!="draw")return false;
+    if(writes&&!reads&&!screen&&!composited)produced=true;
+    else if(produced&&screen&&reads&&!writes)composited=true;
+    else return false;
+    draw=true;continue;
+   }
+   if(op->kind()!=Kind::Bind)return false;
+   const auto& b=static_cast<const Bind&>(*op);
+   if(b.dstResource||b.copies()||b.srcPool||b.dstPool)return false;
+   if(b.dst=="o0"&&!draw){
+    writes=b.src==clear->target;screen=backBufferSlot(b.src);
+    if(!writes&&!screen)return false;
+   }else if(startsWith(b.dst,"ps-t")||startsWith(b.dst,"vs-t")){
+    if(b.src==clear->target)reads=true;
+   }else return false;
+  }
+  if(!draw)return false;
+ }
+ if(!composited)return false;
+ // Preserve local saves, parameter updates and their matching post list.
+ for(const auto& command:list.pre.commands)if(command->kind()==Kind::Assign)command->run(s);
+ s.result->omittedComposites.push_back(clear->request.where+"：独立离屏附件尚不支持，跳过该组合绘制");
+ return true;
+}
 
 // Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
 inline bool observationCommands(const ListSection& section,bool nativeCompute=false,bool allowChecks=false){

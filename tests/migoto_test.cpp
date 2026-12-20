@@ -1444,6 +1444,63 @@ draw = 3, 0
  CHECK_EQ(shared.global("$written","SharedWriter")->value,0.f);
  CHECK_EQ(shared.global("$position","SharedPointer")->value,0.25f);
  CHECK_EQ(shared.global("$frames","SharedPointer")->value,1.f);
+ // A fixed offscreen composite must not freeze the time variable or
+ // discard other Present work. A dependent resource copy stays atomic.
+ const std::string effect=R"ini(
+[Constants]
+global $phase = 0
+[Present]
+$phase = $phase + 1
+if $phase >= 4
+ $phase = 0
+endif
+if $phase == 2
+ run = CommandListLayer
+endif
+run = CustomShaderOverlay
+[CommandListLayer]
+clear = ResourceField 0
+run = BuiltInCommandListUnbindAllRenderTargets
+run = CustomShaderLayer
+run = BuiltInCommandListUnbindAllRenderTargets
+run = CustomShaderCombine
+[CustomShaderLayer]
+o0 = set_viewport no_view_cache ResourceField
+draw = 6, 0
+[CustomShaderCombine]
+o0 = set_viewport bb
+ps-t6 = ResourceField
+draw = 3, 0
+post ps-t6 = null
+[CustomShaderOverlay]
+o0 = set_viewport bb
+draw = 4, 0
+[ResourceField]
+type = Texture2D
+width = 256
+height = 128
+format = R16G16B16A16_FLOAT
+)ini";
+ for(int mode=0;mode<3;mode++){
+  auto source=effect;
+  if(mode==2)source.insert(source.find("run = CustomShaderCombine"),"ResourceSaved = copy ResourceField\n");
+  Engine anim;anim.load({{"",source}},true);anim.start();
+  info.isolateComposites=mode!=0;
+  for(int frame=1;frame<=12;++frame){
+   {
+    DrawUndo undo;
+    const auto draw=anim.planPresentPre(info,undo);
+    if(mode!=1&&frame>=2){CHECK(draw.unsupported);}
+    else{
+     CHECK(!draw.unsupported&&draw.draws.size()==1&&draw.clears.empty());
+     CHECK_EQ(draw.omittedComposites.size(),size_t(frame%4==2));
+     undo.commit();
+    }
+   }
+   anim.frame(frame,true);
+   CHECK_EQ(var(anim,"$phase"),float(mode==1?frame%4:1));
+  }
+ }
 }
 
 static void timing(){
