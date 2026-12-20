@@ -17,6 +17,7 @@ internal val features = listOf(
     Feature("打开骨骼库文件夹","骨骼 目录",Screen.Settings,Glyph.Person),
     Feature("运行日志","日志 错误 分享 刷新",Screen.Log,Glyph.Log),
     Feature("LSPosed 服务","模块 激活检测 作用域 框架",Screen.Home,Glyph.Check),
+    Feature("场景渲染距离","自定义倍率 远景 加载距离 建筑 树木 视距 HLOD Render Distance",Screen.Settings,Glyph.Level),
     Feature("自定义贴图压缩率","ASTC 压缩 画质 显存 重置",Screen.Settings,Glyph.Level),
     Feature("hash 模式","匹配 采集 完整诊断",Screen.Settings,Glyph.Wrench),
     Feature("不使用 3DMigoto 转换","INI 逻辑 按键",Screen.Debug,Glyph.Wrench),

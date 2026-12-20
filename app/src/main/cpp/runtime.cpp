@@ -5,6 +5,7 @@
 #include "ui_input.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "scene_distance.hpp"
 #include "model.hpp"
 #include "logfmt.hpp"
 #include "texture_diag.hpp"
@@ -43,7 +44,7 @@ std::string hex(uint64_t v){char b[24];std::snprintf(b,sizeof(b),"0x%llx",static
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
 struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;uint64_t expires=0;bool operator==(const KeyPress& o)const{return expires==o.expires&&seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
 struct TexModControl {std::string paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;std::vector<std::string> vulkanCompatibility;};
-struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
+struct ControlState {int sceneDistancePercent=100;std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -51,6 +52,8 @@ ControlState parseControl(const std::string& raw){
  auto integerOf=[](const Json& j){if(j.type==Json::Null)return 0LL;require(j.type==Json::Number&&std::floor(j.number)==j.number&&std::abs(j.number)<=9007199254740991.,"control.json 计数值无效");return static_cast<long long>(j.number);};
  s.enabled=c.at("enabled").type==Json::Bool&&c.at("enabled").boolean;s.exportBones=integerOf(c.at("exportBones"));
  s.gimiGuideRequest=integerOf(c.at("gimiGuideRequest"));
+ const auto& distance=c.at("sceneDistancePercent");
+ if(distance.type==Json::Number)s.sceneDistancePercent=sceneDistance::percent(distance.number);
  if(c.at("cameraFade").type==Json::String)s.cameraFadeMode=cameraFade::fromName(c.at("cameraFade").string);
  const auto& synthesis=c.at("synthesisButton");s.synthesisButton=synthesis.type==Json::Bool&&synthesis.boolean;
  s.hideUid=c.at("hideUid").type==Json::Bool&&c.at("hideUid").boolean;
@@ -567,6 +570,7 @@ struct Runtime::Impl {
  // ---- game thread only
  struct Owned {std::vector<uint32_t> handles;};
  struct Character {Ptr entity=0;unsigned runtime=0,config=0;} ch;
+ sceneDistance::Override distance;
  ControlState ctl;std::vector<ModelInfo> models;long long exportSeen=0,boneRefreshDone=0;unsigned boneRefreshDoneId=0;
  Recent<std::pair<Ptr,uint32_t>,Fingerprint> fpCache{8192};
  Recent<std::pair<Ptr,Ptr>,std::string> rendererNames{2048};
@@ -2251,6 +2255,8 @@ struct Runtime::Impl {
   if(control){
    const bool choicesChanged=ctl.variables!=control->variables||ctl.variableEdits!=control->variableEdits;
    const bool finishLogic=(ctl.enabled&&!control->enabled)||ctl.selected!=control->selected;
+   if(!abi::streamingProfileSlot&&control->sceneDistancePercent!=100&&ctl.sceneDistancePercent!=control->sceneDistancePercent)
+    log("scene-distance-disabled","当前客户端不支持场景渲染距离");
    ctl=std::move(*control);synthesis.setEnabled(ctl.synthesisButton);
    if(!externalVulkan){
     vulkanSettings(ctl,openGuide,choicesChanged,finishLogic);
@@ -2272,6 +2278,11 @@ struct Runtime::Impl {
     perfReportAt=now+5000;
    }
    tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();
+   tickPhase="场景渲染距离";
+   if(distance.update(e,ctl.sceneDistancePercent))
+    log("scene-distance",ctl.sceneDistancePercent==100?"已恢复原版":"区块距离与场景模型细节 "+std::to_string(ctl.sceneDistancePercent)+"%，图层预加载与激活保持原版");
+   if(distance.reportDue(now))log("scene-distance-stats",sceneDistance::counters.report());
+   tickPhase="读取当前角色";
    const auto previous=ch;ch=current();
    if(previous.entity!=ch.entity||previous.config!=ch.config)lodPinAt=0;
    tickPhase="骨骼库与预览";
@@ -2316,6 +2327,7 @@ int32_t Runtime::beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept{
 }
 void Runtime::shutdown(){
  if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
+ p->distance.reset(p->e);
  p->synthesis.setEnabled(false);
  p->stopLodTrace();
  p->releaseDeferredLods(true);
