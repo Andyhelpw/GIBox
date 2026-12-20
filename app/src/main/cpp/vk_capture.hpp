@@ -1129,14 +1129,14 @@ private:
   }
   return ref;
  }
- std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot,bool useMapped=true){
+ std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot,bool useMapped=true,uint64_t* vertexBytes=nullptr){
   if(pendingOverflow.count(command))return {};
   if(slot.kind==ResourceKind::Index){auto i=drawBindings.find(command);if(compute||i==drawBindings.end())return {};
    auto b=buffers.find(i->second.buffer);if(b==buffers.end()||b->second.generation!=i->second.generation)return {};
    return bufferResource(command,{slot.kind,i->second.buffer,i->second.offset},false,useMapped);}
   auto cmd=commands.find(command);if(cmd==commands.end())return {};
   const auto& record=cmd->second;
-  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding],false,useMapped):std::nullopt;
+  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding],false,useMapped,vertexBytes):std::nullopt;
   const auto& bound=compute?record.compute:record.graphics;
   auto p=pipelines.find(bound.pipeline);if(p==pipelines.end())return {};
   if(slot.kind==ResourceKind::Shader){const auto stage=p->second.stages.find(slot.binding);
@@ -1277,8 +1277,8 @@ public:
   std::pair<Profiles,Profiles> result;
   result.first.swap(skinIndexUploads);result.second.swap(renderIndexUploads);return result;
  }
- std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true){
-  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped);
+ std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true,uint64_t* vertexBytes=nullptr){
+  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped,vertexBytes);
  }
  std::array<std::optional<uint32_t>,6> observationShaders(uintptr_t command,bool compute,uint32_t mask){
   std::lock_guard<std::mutex> lock(m);

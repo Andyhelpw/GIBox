@@ -464,6 +464,43 @@ public final class CompatibilityTest {
             ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
         }
     }
+    private static void liveProviderSlots(File base)throws Exception{
+        StringJoiner flags=new StringJoiner(" || ");
+        for(int i=0;i<18;i++)flags.add("$v"+i+" == 1");
+        String text=GimiPatternsTest.ini(GimiPatternsTest.varDecls(20),"","","")
+            .replace("vb0 = ResourceCitlaliPosition","if "+flags+"\nvb0 = ResourceA\nelse\nvb0 = ResourceCitlaliPosition\nendif")
+            .replace("vb1 = ResourceCitlaliBlend","if $v18 == 0\nvb1 = ResourceCitlaliBlend\nelse\nvb1 = ResourceB\nendif")
+            .replace("vb1 = ResourceCitlaliTexcoord","if $v19 == 1\nResourceView = ref ResourceC\nvb1 = ref ResourceView\nelse\nvb1 = ResourceCitlaliTexcoord\nendif")
+            +"\n[ResourceView]\n[ResourceA]\ntype = Buffer\nstride = 40\nfilename = first.buf\n"
+            +"[ResourceB]\ntype = Buffer\nstride = 32\nfilename = second.buf\n"
+            +"[ResourceC]\ntype = Buffer\nstride = 20\nfilename = third.buf\n";
+        File src=GimiPatternsTest.mod(base,"live-providers",text),out=new File(base,"live-providers-out");
+        String[] inputs={"CitlaliPosition","CitlaliBlend","CitlaliTexcoord"},outputs={"first","second","third"};
+        for(int i=0;i<3;i++){
+            byte[] data=Files.readAllBytes(new File(src,inputs[i]+".buf").toPath());
+            if(i==1)ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putInt(16,1);
+            else data[0]^=1;
+            GimiPatternsTest.put(src,outputs[i]+".buf",data);
+        }
+        ModelConverter.Options options=new ModelConverter.Options().variants(true);
+        options.indexedVulkan=options.resourceOnly=true;
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,0,options,DECODE,log);
+        Map<String,Object> m=Fixtures.manifest(out);
+        ok(!m.containsKey("variants")&&m.containsKey("logic")&&Fixtures.part(out,0).containsKey("runtimeDraws"),"provider fallback "+log);
+        Map<String,Object> part=Fixtures.part(out,0);
+        ok(Boolean.TRUE.equals(part.get("splitAttributes")),"UVs must not multiply the four skin input pairs");
+        String rows=Json.arr(part.get("runtimeDraws"),"independent banks",10,10).toString().toLowerCase(Locale.ROOT);
+        for(String file:outputs)ok(rows.contains(file+".buf"),"missing file view "+file+" "+rows);
+        if(nativeChecker!=null){
+            Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
+            ok(check.waitFor()==0,"native provider layout");
+        }
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("vb0 = ResourceA","vb0 = null"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a null slot cannot be projected as a file view");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("vb0 = ResourceA","vb0 = ResourceB"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"do not join incompatible layouts");
+    }
     private static void nestedRuntimeDraws(File base)throws Exception{
         StringJoiner predicate=new StringJoiner(" || ");
         StringBuilder keys=new StringBuilder();
@@ -1303,7 +1340,7 @@ public final class CompatibilityTest {
     public static void main(String[] args)throws Exception{
         computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{geometryRouting(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{geometryRouting(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);liveProviderSlots(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

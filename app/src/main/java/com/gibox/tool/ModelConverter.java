@@ -83,6 +83,7 @@ public final class ModelConverter {
         boolean packingAlternates;
         final Map<String,Integer> liveTextures=new LinkedHashMap<>(),filterChannels=new LinkedHashMap<>();
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
+        boolean independentProviders,splitAttributes;
         String geometrySelector;
         int geometryValue;
         Boolean ordinarySkinCommands;
@@ -576,6 +577,25 @@ public final class ModelConverter {
         if(ini.packingAlternates&&!ini.providerChoices.isEmpty()){
             List<Draw> extra=new ArrayList<>();
             for(Draw draw:draws){
+                if(ini.independentProviders){
+                    // Only distinct file views used by this draw, never a product of Key/Present values.
+                    List<Draw> rows=new ArrayList<>();rows.add(draw);
+                    for(int k=0;k<3;k++){
+                        String field=streamKey(k),first=draw.bindings.get(field);
+                        if(unbound(first))continue;
+                        int bases=k==2&&ini.splitAttributes?1:rows.size();
+                        for(String next:new LinkedHashSet<>(ini.providerChoices.getOrDefault(lower(first),Collections.emptyMap()).values())){
+                            check(draws.size()+extra.size()+rows.size()-1+bases<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
+                            for(int i=0;i<bases;i++){
+                                Draw copy=new Draw(draw.part,rows.get(i).bindings,draw.count,draw.start);
+                                copy.base=draw.base;copy.hash=draw.hash;copy.issuer=draw.issuer;
+                                copy.bindings.put(field,next);rows.add(copy);
+                            }
+                        }
+                    }
+                    extra.addAll(rows.subList(1,rows.size()));
+                    continue;
+                }
                 Map<String,Draw> alternatives=new LinkedHashMap<>();
                 for(int k=0;k<3;k++){
                     String original=draw.bindings.get(streamKey(k));if(unbound(original))continue;
@@ -1087,7 +1107,7 @@ public final class ModelConverter {
     /** Submeshes and material rows of one renderer part in one variant combination. */
     static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
     /** One renderer: union of every combination's vertices and index ranges, plus per-combination submeshes. */
-    static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
+    static final class Group {boolean splitAttributes;Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
         Group transparency;boolean vulkanOnly;
         Map<String,Object> sourceSkin;boolean ambiguousSkin;Integer pcMatrixView;
@@ -1655,6 +1675,7 @@ public final class ModelConverter {
                 // A part not drawn at all with the initial values (only possible after falling back to them) shows nothing.
                 part.put("draws",g.draws!=null?g.draws:Collections.singletonList(Json.of("start",0,"count",0,"material",b.materials.values().iterator().next().name,"slot",0)));parts.add(part);
                 if(g.runtimeDraws!=null)part.put("runtimeDraws",g.runtimeDraws);
+                if(g.splitAttributes)part.put("splitAttributes",true);
             }
         return parts;
     }
@@ -2669,6 +2690,7 @@ public final class ModelConverter {
                 for(Object item:group.runtimeDraws){Map<String,Object> row=Json.obj(item,"runtimeDraw");
                     Set<String> choices=identities.get(packedRowKey(row));
                     check(choices!=null&&!choices.isEmpty(),"运行时几何缺少资源身份记录");
+                    check(!group.splitAttributes||choices.size()==1,"独立顶点属性存在多个资源别名，保留完整顶点流");
                     row.put("resourceKeys",new ArrayList<>(choices));
                 }
             }else for(Object item:group.draws){Map<String,Object> row=Json.obj(item,"draw");
@@ -3264,6 +3286,7 @@ public final class ModelConverter {
         Set<String> explicitGeometry=new HashSet<>(),inheritedAuto=new HashSet<>();
         Map<String,Resource> assets=null;
         boolean conditionalGeometry=false;
+        Map<String,Map<String,String>> providerViews=new LinkedHashMap<>();
         int[] remaining={MAX_PROJECTION_LINES};
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             String name=entry.getKey();Section section=entry.getValue();
@@ -3278,6 +3301,8 @@ public final class ModelConverter {
             for(String line:lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
             if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
+            boolean provider=!indexed&&lines.stream().anyMatch(l->lower(l).startsWith("if "))&&
+                commands.stream().anyMatch(a->a[0].matches("vb[0-9]+"));
             boolean explicitDraw=commands.stream().anyMatch(pair->pair[0].equals("drawindexed")||pair[0].equals("drawindexedinstanced"));
             String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
             if(explicitDraw&&!hash.isEmpty()){
@@ -3344,14 +3369,15 @@ public final class ModelConverter {
                     }
                     conditionalGeometry|=conditional;
                     continue;
-                }else if(explicitDraw&&(command.equals("ib")||command.startsWith("resource")||command.matches("ps-t(?:[0123]|69|70)|vb[0-9]+"))){
+                }else if((provider&&(command.startsWith("resource")||command.matches("vb[0-9]+")))||
+                         explicitDraw&&(command.equals("ib")||command.startsWith("resource")||command.matches("ps-t(?:[0123]|69|70)|vb[0-9]+"))){
                     String source=bindingSource(pair[1]);
                     if(!source.matches("resource[^\\s]+|null|ps-t[0-3]"))return null;
                     conditionalGeometry|=conditional;
                     // shaderAssets collects effect masks. The runtime binds them per issued
                     // draw, so they must not multiply the packed geometry alternatives.
                     if(command.equals("ps-t69")||command.equals("ps-t70"))continue;
-                    if(command.startsWith("vb")){
+                    if(!provider&&command.startsWith("vb")){
                         if(unbound(source)||!source.startsWith("resource"))return null;
                         if(assets==null)assets=resources(ini,src,ini.vars);
                         int kind=streamKind(resource(assets,source),command);
@@ -3374,6 +3400,32 @@ public final class ModelConverter {
                 projection.lines.add(line);
             }
             if(!branches.isEmpty())return null;
+            if(provider){
+                // Only project a standalone, single-slot provider with a file-backed
+                // binding on every exit. Keep all original conditions in logicData.
+                if(assets==null)assets=resources(ini,src,ini.vars);
+                Set<String> slots=new LinkedHashSet<>();
+                for(Map<String,String> state:bindings)for(String key:state.keySet())if(key.matches("vb[0-9]+"))slots.add(key);
+                if(slots.size()!=1)return null;
+                String slot=slots.iterator().next();
+                Set<String> files=new LinkedHashSet<>();
+                int kind=-1;
+                for(Map<String,String> state:bindings){
+                    String file=state.get(slot);
+                    if(unbound(file)||!assets.containsKey(file))return null;
+                    int next=streamKind(assets.get(file),slot);
+                    if(next<0||next>2||kind>=0&&kind!=next)return null;
+                    kind=next;files.add(file);
+                }
+                String first=new Evaluated(ini,section,ini.vars,assets).bindings.get(slot);
+                if(unbound(first)||!files.remove(lower(first)))return null;
+                first=lower(first);
+                projection.lines.add(slot+" = "+first);
+                Map<String,String> choices=new LinkedHashMap<>();
+                for(String file:files)choices.put(file,file);
+                Map<String,String> prior=providerViews.putIfAbsent(first,choices);
+                if(prior!=null&&!prior.equals(choices))return null;
+            }
             projected.put(name,projection);
         }
         if(!conditionalGeometry||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry))return null;
@@ -3387,6 +3439,22 @@ public final class ModelConverter {
                 if(caller==null||part.priority>caller.priority||
                     part.priority==caller.priority&&part.name.compareTo(caller.name)>=0)return null;
             }
+        }
+        if(!providerViews.isEmpty()){
+            // Keep the dedicated frame cache and per-frame matrix views of
+            // recognised Present loops. Other programs can still use live slots.
+            try{if(Animation.parse(ini)!=null)return null;}
+            catch(IllegalArgumentException ignored){/* not a fixed-frame loop */}
+            ini.providerChoices.putAll(providerViews);ini.independentProviders=true;
+            // Keep the complete rows for shaders/layers which address a packed
+            // vertex ID themselves. Ordinary indexed consumers can rebase VB1.
+            boolean uv=false;
+            for(Map.Entry<String,Map<String,String>> entry:providerViews.entrySet()){
+                if(!entry.getValue().isEmpty()&&texcoordStride(assets.get(entry.getKey()).stride)){uv=true;break;}
+            }
+            ini.splitAttributes=uv&&ini.rigidHashes.isEmpty()&&!usesCompute(ini)&&!callsShader(ini)&&ini.external.isEmpty()&&
+                ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
+                    .noneMatch(a->a!=null&&a[0].endsWith("run")&&(texFxComponent(a[1])||texFxTransparency(a[1])));
         }
         return projected;
     }
@@ -3411,6 +3479,8 @@ public final class ModelConverter {
             }
             check(!unique.isEmpty()&&unique.size()<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
             group.runtimeDraws=new ArrayList<>(unique.values());ini.runtimeDraws.addAll(rows.authored);
+            check(!ini.splitAttributes||!group.bones.rigid,"静态几何保留完整的顶点视图");
+            group.splitAttributes=ini.splitAttributes;
         }
         check(!ini.runtimeDraws.isEmpty(),"运行时几何没有可打包的源索引范围");
     }
@@ -3457,7 +3527,7 @@ public final class ModelConverter {
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
             catch(IllegalArgumentException ex){
                 if(o.review!=null)o.review.links=before;
-                ini.runtimeDraws.clear();ini.coreDraws=null;
+                ini.runtimeDraws.clear();ini.coreDraws=null;ini.providerChoices.clear();ini.independentProviders=false;ini.splitAttributes=false;
                 log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         }
         return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);
@@ -3526,7 +3596,7 @@ public final class ModelConverter {
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
             if(projected!=null)collectRuntimeDraws(ini,projected,src,bones,map,b,kept.size(),o.fallback,log);
             packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
-            if(b.indexedVulkan&&usesCompute(ini))for(Group group:b.groups.values())sourceOrder(group);
+            if(b.indexedVulkan&&(ini.splitAttributes||usesCompute(ini)))for(Group group:b.groups.values())sourceOrder(group);
             if(b.groups.isEmpty()&&textureOnly(ini))check(false,"所选 INI "+ini.file.getName()+" 是纯贴图 MOD：只把贴图换到游戏自己的模型上，没有自己的网格（IB 和顶点缓冲）。GIBox 还不支持纯贴图 MOD；脸部贴图（FaceHeadDiffuse）目前只在带网格的 MOD 里随网格一起替换"+textureDiag(src,ini,id,dest,o,log));
             check(!b.groups.isEmpty(),"所选 INI "+ini.file.getName()+" 没有可转换的模型绘制："+(o.variants?"已开启款式枚举；请检查是否为纯贴图配置、部件全部跳过或依赖未支持的外部绘制命令":"当前只转换默认款式；可在手动转换中开启‘转换全部款式’，并检查部件映射及外部绘制命令"));
             if(o.gpuScene||o.resourceOnly)for(Group g:b.groups.values()){

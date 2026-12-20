@@ -1520,7 +1520,7 @@ struct SkinGatePage {
  void* mapped=nullptr;
 };
 struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;
- std::vector<std::string> resourceKeys{};SkinVertices vertices{};};
+ std::vector<std::string> resourceKeys{};SkinVertices vertices{};uint32_t attributeShift=0;};
 struct SkinLogicPass {
  const ms::LogicSpec::Pass* pass=nullptr;
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
@@ -1534,7 +1534,80 @@ struct SkinLogicPass {
  std::map<std::string,std::vector<Slice>,std::less<>> drawSlices{};
  bool resourceRowsOnly=false;
  const ms::LogicSpec::Pass* inputPass=nullptr;
+ struct StreamRows {
+  std::map<std::string,size_t,std::less<>> inputs,attributes;
+  size_t base=0;
+ };
+ std::map<std::string,StreamRows> streams{};
 };
+// The file-backed provider projection stores one row per skin input pair
+// and one row per extra attribute stream. Keep IB, draw range and material
+// identity in the group key. No variable evaluation or mesh scans at draw time.
+struct PackedStreams {std::string group;std::string_view pair,attributes;};
+std::optional<PackedStreams> packedStreams(std::string_view key){
+ constexpr std::string_view position=";position=file:",blend=";blend=file:",uv=";texcoord=file:";
+ const auto p=key.find(position),b=key.find(blend),t=key.find(uv);
+ constexpr std::string_view prefix="kind=drawindexed;";
+ if(key.substr(0,prefix.size())!=prefix||key.find('|')!=key.size()-1||
+    p==key.npos||b==key.npos||t==key.npos||p>=b||b>=t||
+    key.find(';',p+1)!=b||key.find(';',b+1)!=t)return {};
+ const auto end=key.find(';',t+1);
+ if(end==key.npos)return {};
+ return PackedStreams{std::string(key.substr(0,p))+std::string(key.substr(end)),key.substr(p,t-p),key.substr(t,end-t)};
+}
+bool sameIndexLayout(const ms::VulkanSkinPayload& mesh,const SharedSkinDraw& a,const SharedSkinDraw& b){
+ const unsigned width=mesh.indexBytes;
+ if((width!=2&&width!=4)||!a.range.count||a.range.count!=b.range.count||
+    !a.vertices.count()||a.vertices.count()!=b.vertices.count()||a.images!=b.images||a.flippedUv!=b.flippedUv||
+    a.vertices.end>mesh.vertices||b.vertices.end>mesh.vertices||
+    uint64_t(std::max(a.range.start,b.range.start))+a.range.count>mesh.indices.size()/width)return false;
+ for(uint32_t i=0;i<a.range.count;++i){
+  uint32_t x=0,y=0;
+  std::memcpy(&x,mesh.indices.data()+(size_t(a.range.start)+i)*width,width);
+  std::memcpy(&y,mesh.indices.data()+(size_t(b.range.start)+i)*width,width);
+  if(x<a.vertices.first||x>=a.vertices.end||y<b.vertices.first||y>=b.vertices.end||
+     x-a.vertices.first!=y-b.vertices.first)return false;
+ }
+ return true;
+}
+bool indexIndependentAttributes(SkinLogicPass& route,std::vector<SharedSkinDraw>& rows,const ms::VulkanSkinPayload& mesh){
+ decltype(route.streams) groups;
+ std::vector<std::pair<size_t,size_t>> aliases;
+ for(size_t i=0;i<rows.size();++i){
+  const auto& row=rows[i];
+  if(row.resourceKeys.size()!=1)return false;
+  const auto parts=packedStreams(row.resourceKeys.front());
+  if(!parts)return false;
+  auto [at,first]=groups.try_emplace(parts->group);
+  auto& group=at->second;
+  if(first)group.base=i;
+  const auto& base=rows[group.base];
+  if(!first&&!sameIndexLayout(mesh,base,row))return false;
+  const auto [input,newInput]=group.inputs.try_emplace(std::string(parts->pair),i);
+  const auto [attr,newAttr]=group.attributes.try_emplace(std::string(parts->attributes),i);
+  if(first)continue;
+  if(newInput==newAttr)return false;
+  if(newAttr){
+   if(input->second!=group.base)return false;
+   aliases.emplace_back(i,group.base);
+  }else if(attr->second!=group.base)return false;
+ }
+ for(const auto& item:groups){
+  const auto& group=item.second;
+  uint32_t lastInput=0;
+  for(const auto& input:group.inputs)lastInput=std::max(lastInput,rows[input.second].vertices.first);
+  for(const auto& attr:group.attributes){
+   if(attr.second!=group.base&&rows[attr.second].vertices.first<lastInput)return false;
+  }
+ }
+ for(const auto& [i,base]:aliases){
+  auto& row=rows[i];
+  row.attributeShift=row.vertices.first-rows[base].vertices.first;
+  row.vertices=rows[base].vertices;row.range=rows[base].range;
+ }
+ route.streams=std::move(groups);
+ return true;
+}
 bool samePackedRange(const SharedSkinDraw& a,const SharedSkinDraw& b){
  return a.range.start==b.range.start&&a.range.count==b.range.count&&a.images==b.images&&a.flippedUv==b.flippedUv;
 }
@@ -1568,7 +1641,22 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  if(const auto exact=route.drawRows.find(key);exact!=route.drawRows.end()){
   if(!exact->second)return {};
   const auto& row=draws[*exact->second];
-  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices};
+  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
+ }
+ if(!route.streams.empty()){
+  if(const auto parts=packedStreams(key)){
+   const auto group=route.streams.find(parts->group);
+   if(group!=route.streams.end()){
+    const auto& streams=group->second;
+    const auto input=streams.inputs.find(parts->pair),attr=streams.attributes.find(parts->attributes);
+    if(input==streams.inputs.end()||attr==streams.attributes.end())return {};
+    const auto& row=draws[input->second];
+    const auto& uv=draws[attr->second];
+    const uint32_t first=uv.vertices.first+uv.attributeShift;
+    if(first<row.vertices.first)return {};
+    return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,first-row.vertices.first};
+   }
+  }
  }
  const auto slice=packedSlice(key);
  if(!slice)return {};
@@ -1579,8 +1667,8 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  for(const auto& entry:found->second){
   if(range.start<entry.source.start||uint64_t(range.start)+range.count>uint64_t(entry.source.start)+entry.source.count)continue;
   const auto& row=draws[entry.row];
-  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices};
-  if(selected&&!samePackedRange(*selected,candidate))return {};
+  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
+  if(selected&&(!samePackedRange(*selected,candidate)||selected->attributeShift!=candidate.attributeShift))return {};
   selected=std::move(candidate);
  }
  return selected;
@@ -1760,6 +1848,7 @@ struct SharedSkin {
  // All possible indexed consumers of a single INI Position/Blend pair.
  using InputPair=std::pair<std::string,std::string>;
  std::map<InputPair,SkinVertices> inputWindows{};
+ InputPair inputSlots{"vb0","vb1"};
  std::optional<SkinVertices> allLiveVertices{};
  std::shared_ptr<const ms::LogicSpec> logic;
  std::shared_ptr<const PublicIni> publicIni;
@@ -1811,6 +1900,7 @@ void indexSkinWindows(SharedSkin& skin){
   return std::string(key.substr(begin,end-begin));
  };
  std::map<SharedSkin::InputPair,SkinVertices> windows;
+ SharedSkin::InputPair slots;
  const ms::LogicSpec::Pass* input=nullptr;
  SkinVertices unconditional;
  size_t slot=0;
@@ -1825,13 +1915,16 @@ void indexSkinWindows(SharedSkin& skin){
   input=route.inputPass;slot=i;
   const auto fields=skin.logic->parts.find(route.pass->name);
   if(fields==skin.logic->parts.end())return;
-  unsigned mask=0;
+  SharedSkin::InputPair current;
   for(const auto& f:fields->second){
-   if(f.pass!=input->name)continue;
-   if(f.name=="position"&&f.slot=="vb0")mask|=1;
-   if(f.name=="blend"&&f.slot=="vb1")mask|=2;
+   if(f.pass!=input->name||(f.name!="position"&&f.name!="blend"))continue;
+   auto& slotName=f.name=="position"?current.first:current.second;
+   if(!slotName.empty()||!input->bindings.count(f.slot))return;
+   slotName=f.slot;
   }
-  if(mask!=3||!input->bindings.count("vb0")||!input->bindings.count("vb1"))return;
+  if(current.first.empty()||current.second.empty()||current.first==current.second)return;
+  if(!slots.first.empty()&&slots!=current)return;
+  slots=std::move(current);
   for(const auto& row:skin.iniDraws[i]){
    if(!row.vertices.count()||row.resourceKeys.empty())return;
    for(const auto& signature:row.resourceKeys){
@@ -1852,7 +1945,7 @@ void indexSkinWindows(SharedSkin& skin){
   if(span.end>skin.mesh->vertices)return;
   narrower|=span.processed()<skin.mesh->vertices;
  }
- if(narrower){skin.positionPass=slot;skin.inputWindows=std::move(windows);}
+ if(narrower){skin.inputSlots=std::move(slots);skin.positionPass=slot;skin.inputWindows=std::move(windows);}
 }
 // A matching filename or byte count alone cannot establish the numbering
 // used by a Compute shader. Prove the complete stream once at catalog load.
@@ -9028,21 +9121,30 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
  if(const auto set=bind({})){return PreparedSkinJob{profile,output,set,p.count,false,{0,mesh.vertices}};}
  T().noteSkinMiss(ms::vkcap::SkinMiss::SkinSet);return {};
 }
-migoto::DrawInfo skinInputDraw(const SharedSkin& profile,const SkinLogicPass& route,const SkinSource& source){
-   const auto& pass=*route.inputPass;
-   migoto::DrawInfo d;d.live=true;d.checks=pass.checks;d.call.emplace("vertex_count",float(source.vertices));
-   const auto pos=source.restIdentity.hash;
-   const auto blend=source.blendIdentity.hash;
-   for(const auto& entry:pass.bindings){
-    if(pos==entry.second||blend==entry.second){d.bindings.emplace(entry.first,migoto::Ref::game(entry.second));}
-   }
-   // Map the PC slot names to the corresponding real rest and weight streams of this confirmed IB draw.
-   for(const auto& field:profile.logic->parts.at(route.pass->name)){
-    if(field.pass!=pass.name||(field.name!="position"&&field.name!="blend"))continue;
-    const auto alias=pass.bindings.find(field.slot);
-    if(alias!=pass.bindings.end()){d.bindings.insert_or_assign(field.slot,migoto::Ref::game(alias->second));}
-   }
-   return d;
+// Prefer a hash declared by this INI for the actual bound range. Older
+// packs may only describe the PC stream of an IB-confirmed Android layout.
+uint32_t skinVertexHash(const migoto::Engine& engine,std::optional<uint32_t> raw,uint64_t bytes,uint32_t fallback){
+ if(!raw)return fallback;
+ if(bytes&&bytes<=UINT32_MAX){
+  const auto pc=ms::vkcap::pcVertexHash(*raw,uint32_t(bytes));
+  if(engine.overrides.count(pc))return pc;
+ }
+ return engine.overrides.count(*raw)?*raw:fallback;
+}
+migoto::DrawInfo skinInputDraw(const SharedSkin& profile,const SkinLogicPass& route,const SkinSource& source,const migoto::Engine& engine){
+ const auto& pass=*route.inputPass;
+ migoto::DrawInfo d;d.live=true;d.checks=pass.checks;d.call.emplace("vertex_count",float(source.vertices));
+ for(const auto& field:profile.logic->parts.at(route.pass->name)){
+  if(field.pass!=pass.name||(field.name!="position"&&field.name!="blend"))continue;
+  const auto alias=pass.bindings.find(field.slot);
+  if(alias==pass.bindings.end())continue;
+  const bool position=field.name=="position";
+  const auto& input=position?source.restIdentity:source.blendIdentity;
+  const uint64_t bytes=uint64_t(source.vertices)*(position?40:32);
+  const auto hash=input.bytes==bytes?skinVertexHash(engine,input.hash,bytes,alias->second):alias->second;
+  d.bindings.insert_or_assign(field.slot,migoto::Ref::game(hash));
+ }
+ return d;
 }
 void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const PreparedSkinJob& job,const SkinSource& source,PairedDispatch paired={}){
  auto& output=d.skin.sharedOutput.at(job.output);
@@ -10311,9 +10413,12 @@ void SkinMorph::copy(VkCommandBuffer cmd,bool restore)const{
 }
 std::optional<SkinMorph> prepareSkinMorph(TintDevice& device,TintCmd& state,unsigned id,const SkinSource& source,SkinVertices* demand){
  const auto& skin=sharedSkins[id];
- if(!T().hotReload||!liveLogic(skin)||skin.frameState||!device.singleSkinQueue||!cmdCopyBuffer.load()||
-    state.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||state.beginFlags!=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT||
-    state.conditionalRendering||!graphicsRecordingQueue(device,state))return {};
+ if(!T().hotReload||!liveLogic(skin)||skin.frameState)return {};
+ // Read-only INI selection needs no transfer commands. Keep all queue and
+ // recording restrictions for generated Position data and its restore.
+ const bool canMorph=device.singleSkinQueue&&cmdCopyBuffer.load()&&state.level==VK_COMMAND_BUFFER_LEVEL_PRIMARY&&
+    state.beginFlags==VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT&&!state.conditionalRendering&&graphicsRecordingQueue(device,state);
+ if(!canMorph&&(!demand||!skin.positionStreams.empty()))return {};
  const auto found=device.logic.find(skin.logic.get());
  if(found==device.logic.end()||!found->second.initialized)return {};
  auto& logic=found->second;
@@ -10321,14 +10426,14 @@ std::optional<SkinMorph> prepareSkinMorph(TintDevice& device,TintCmd& state,unsi
  // Speculate only the input selection. Roll back all variable changes; the
  // indexed draw still owns the normal execution of this pass.
  migoto::DrawUndo undo;undo.probing=true;
- auto related=logic.driver.observe(skinInputDraw(skin,route,source),&undo);
+ auto related=logic.driver.observe(skinInputDraw(skin,route,source,logic.driver.core()),&undo);
  if(undo.indeterminate||!related.unsupported.empty())return {};
- const auto selected=related.selected.find("vb0");
+ const auto selected=related.selected.find(skin.inputSlots.first);
  if(selected==related.selected.end())return {};
  const auto& ref=selected->second;
  if(demand){
   const auto select=[&]()->const SkinVertices*{
-   const auto weight=related.selected.find("vb1");
+   const auto weight=related.selected.find(skin.inputSlots.second);
    if(weight==related.selected.end()||weight->second.kind!=migoto::Ref::Mod||weight->second.owner)return nullptr;
    const auto* name=ref.kind==migoto::Ref::Mod&&!ref.owner?&ref.resource:
                     ref.kind==migoto::Ref::Buffer&&ref.liveOwner()&&ref.managed()?ref.fileSeed.get():nullptr;
@@ -10341,7 +10446,7 @@ std::optional<SkinMorph> prepareSkinMorph(TintDevice& device,TintCmd& state,unsi
   };
   if(const auto* span=select();span&&demand->covers(*span)&&span->processed()<demand->processed())*demand=*span;
  }
- if(skin.positionStreams.empty()||ref.kind!=migoto::Ref::Buffer||!ref.fileSeed||!ref.managed()||!ref.liveOwner()||
+ if(!canMorph||skin.positionStreams.empty()||ref.kind!=migoto::Ref::Buffer||!ref.fileSeed||!ref.managed()||!ref.liveOwner()||
     !ref.buffer||ref.buffer.offset||ref.buffer.stride!=40)return {};
  const auto key=skin.logic->resources.find(*ref.fileSeed);
  const auto asset=skin.shaderAssets->buffers.find(*ref.fileSeed);
@@ -15111,7 +15216,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   const auto key=std::make_tuple(source->revision,profile.animationFrame,match.inputPass);
   auto cached=logic.skinPasses.find(key);
   if(cached==logic.skinPasses.end()){
-   auto d=skinInputDraw(profile,match,*source);
+   auto d=skinInputDraw(profile,match,*source,driver.core());
    pendingRelated.emplace(key,driver.observe(std::move(d),&undo));
    if(!pendingRelated->second.unsupported.empty()){
     report(pendingRelated->second.unsupported);
@@ -15162,10 +15267,13 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   observeSkinSlots(draw,in,profile.logic->sampledSlots,driver.core(),
                    reflected==device.textureSlots.end()?nullptr:&reflected->second,boundTintSet(device,bind));
  }
+ uint64_t attributeBytes=0;
+ std::optional<uint32_t> attributeHash;
  for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
   // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
   if(source&&(binding==0||binding==2))continue;
-  if(auto vb=T().boundResource(in,{ResourceKind::Vertex,0,binding})){
+  if(auto vb=T().boundResource(in,{ResourceKind::Vertex,0,binding},true,binding==1?&attributeBytes:nullptr)){
+   if(binding==1)attributeHash=vb;
    draw.bindings.emplace("vb"+std::to_string(binding),migoto::Ref::game(*vb));
   }
  }
@@ -15185,7 +15293,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
    const auto alias=match.pass->bindings.find(field.slot);
    if(alias!=match.pass->bindings.end()){
     auto& ref=draw.bindings.try_emplace(field.slot,migoto::Ref::game(alias->second)).first->second;
-    ref.hash=alias->second;ref.hashKnown=true;
+    ref.hash=skinVertexHash(core,attributeHash,attributeBytes,alias->second);ref.hashKnown=true;
    }
   }
  }
@@ -15900,6 +16008,12 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       return;
      }
      std::vector<TextureDraw::VertexBinding> autoBindings;
+     if(row.attributeShift&&(plan.bindings&2)){
+      if(!upCmdBindVertexBuffers.load()||!plan.attributeStride||!plan.newVertex[1]||automaticVertices||
+         uint64_t(row.attributeShift)+row.vertices.end>profile.mesh->vertices)return;
+      const auto offset=plan.newOffsets[1]+VkDeviceSize(row.attributeShift)*plan.attributeStride;
+      autoBindings.push_back({1,plan.newVertex[1],plan.newVertex[1],plan.newOffsets[1],offset});
+     }
      if(automaticVertices){
       const auto& issued=snapshot->second.issued;
       std::string reason;
@@ -18890,9 +19004,18 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    row.resourceKeys=draw.resourceKeys;
    if(!skin.rigid){
     row.vertices=rowVertices(row.range);
-    skin.liveVertexBounds[size_t(slot)].include(row.vertices);
    }
    skin.iniDraws[size_t(slot)].push_back(std::move(row));
+  }
+  // Project VB1-only rows before building the live/previous-pose bounds.
+  // Their rest/weight copies are never consumed by the skin dispatch.
+  for(size_t slot=0;slot<skin.iniDraws.size();++slot){
+   auto& rows=skin.iniDraws[slot];
+   if(part.splitAttributes&&!rows.empty()){
+    require(!skin.rigid&&slot<skin.logicPasses.size()&&indexIndependentAttributes(skin.logicPasses[slot],rows,*skin.mesh),
+            "独立顶点属性与蒙皮索引布局无法确认，保留原版绘制");
+   }
+   for(const auto& row:rows)skin.liveVertexBounds[slot].include(row.vertices);
   }
   if(layers)for(const auto& layer:layers->draws){
    if(layer.extra&&!useLayerGeometry)continue;

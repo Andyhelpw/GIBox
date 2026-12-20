@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdlib>
+#include <cstdio>
 #include <cstdint>
 extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include "vk_hook.cpp"
@@ -206,14 +207,18 @@ static void pairedSkinTrial(VkDevice device,VkPhysicalDevice physical,VkQueue qu
    // Two mutually exclusive streams. The inactive half must retain
    // its sentinel even when the selected stream starts at an odd vertex.
    auto spec=std::make_shared<ms::LogicSpec>();part.logic=spec;
-   spec->files={{"","switch.ini",R"ini(
+   // Make the captured Position hash differ from the old package alias.
+   // Selecting the wrong override would skin both halves of this buffer.
+   char hash[9];
+   std::snprintf(hash,sizeof(hash),"%08x",ms::vkcap::pcVertexHash(ms::vkcap::crc32c(0,rest.data(),rest.size()),uint32_t(rest.size())));
+   spec->files={{"","switch.ini",std::string(R"ini(
 [Constants]
 global $mode = 0
 [ResourceA]
 [ResourceB]
 [ResourceWeights]
 [TextureOverrideSelect]
-hash = abcdabcd
+hash = )ini")+hash+R"ini(
 if $mode
  vb0 = ResourceB
 else

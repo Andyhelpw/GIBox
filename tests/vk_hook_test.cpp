@@ -1256,6 +1256,32 @@ static void packedResourceRowsTrial(){
   selected.clear();
   return selectPackedRows(passRoute,request,variants,selected,mask);
  };
+ // Two poses and two attribute files need only three packed rows.
+ for(const unsigned width:{2u,4u}){
+  ms::VulkanSkinPayload mesh;mesh.indexBytes=width;mesh.vertices=36;
+  mesh.indices.resize(36*width);
+  for(uint32_t i=0;i<36;++i)std::memcpy(mesh.indices.data()+i*width,&i,width);
+  const auto second=[&](std::string uv){
+   auto key=signature(uv);key.replace(key.find("file:p"),6,"file:q");return key;
+  };
+  std::vector<SharedSkinDraw> streams{
+   {{0,12},{},{},false,{signature("file:u")},{0,12}},
+   {{12,12},{},{},false,{second("file:u")},{12,24}},
+   {{24,12},{},{},false,{signature("file:v")},{24,36}}};
+  SkinLogicPass split;split.pass=&pass;split.inputPass=&input;split.resourceRowsOnly=true;
+  mesh.indices[25*width]=24;
+  assert(!indexIndependentAttributes(split,streams,mesh)&&split.streams.empty());
+  mesh.indices[25*width]=25;
+  assert(indexIndependentAttributes(split,streams,mesh));
+  indexLogicRows(split,logic,streams);
+  auto uvOnly=findPackedRow(split,signature("file:v"),streams);
+  assert(uvOnly&&uvOnly->range.start==0&&uvOnly->attributeShift==24);
+  auto both=findPackedRow(split,second("file:v"),streams);
+  assert(both&&both->range.start==12&&both->vertices.end==24&&both->attributeShift==12);
+  assert(!findPackedRow(split,second("file:unknown"),streams));
+  auto other=second("file:v");other.replace(other.find("file:a"),6,"file:k");
+  assert(!findPackedRow(split,other,streams));
+ }
  assert(matches(depth,1,signature("-"))&&samePackedRange(selected.at(0),variants[0]));
  assert(matches(depth,5,signature("-"))&&!matches(depth,3,signature("-"))&&!matches(depth,7,signature("-")));
  assert(!matches(depth,1,signature("file:unknown")));
@@ -5758,6 +5784,19 @@ static void selectedSkinVerticesTrial(){
   spec->parts["draw"]={{"position","input","vb0"},{"blend","input","vb1"}};
   pair.mesh->vertices=512;pair.iniDraws.resize(1);pair.logicPasses.resize(1);
   auto& route=pair.logicPasses[0];route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+  // The recorded PC aliases are fallbacks, never substitutes for a
+  // different live stream identified by a declared override on this slot.
+  migoto::Engine rules;
+  SkinSource input;input.vertices=32;
+  input.restIdentity={1,1,1280,13,48};input.blendIdentity={2,1,1024,17,0};
+  const auto pc=ms::vkcap::pcVertexHash(13,1280);
+  rules.overrides[pc];rules.overrides[17];
+  auto direct=skinInputDraw(pair,route,input,rules);
+  assert(direct.bindings.at("vb0").hash==pc&&direct.bindings.at("vb1").hash==17);
+  input.restIdentity.bytes-=40;input.blendIdentity.hash.reset();
+  auto older=skinInputDraw(pair,route,input,rules);
+  assert(older.bindings.at("vb0").hash==1&&older.bindings.at("vb1").hash==2);
+  assert(skinVertexHash(rules,13,1280,99)==pc&&skinVertexHash(rules,13,1281,99)==99);
   route.convertedLayers["layer"].vertices={240,256};
   auto& rows=pair.iniDraws[0];
   rows.push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:p;blend=file:a;|"},{0,64}});
@@ -5768,6 +5807,10 @@ static void selectedSkinVerticesTrial(){
   const auto a=pair.inputWindows.at({"file:p","file:a"}),b=pair.inputWindows.at({"file:p","file:b"});
   assert(a.covers({0,64})&&a.covers({240,256})&&!a.covers({400,512}));
   assert(b.covers({400,512})&&b.covers({240,256})&&!b.covers({0,64}));
+  spec->passes[0].bindings={{"vb3",1},{"vb5",2}};
+  spec->parts["draw"]={{"position","input","vb3"},{"blend","input","vb5"}};
+  pair.inputWindows.clear();indexSkinWindows(pair);
+  assert(pair.inputWindows.size()==2&&pair.inputSlots.first=="vb3"&&pair.inputSlots.second=="vb5");
  }
  assert(skinStorageWindow(live,512,0).end==512);
  for(unsigned width:{2u,4u}){

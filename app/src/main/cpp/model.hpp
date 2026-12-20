@@ -275,7 +275,7 @@ struct TransparencyFile : PartGeometry {
  std::vector<Draw> draws;
 };
 struct PartFile : PartGeometry {Part spec;std::vector<DrawSpec> draws,runtimeDraws;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
- std::shared_ptr<const TransparencyFile> transparency{};};
+ std::shared_ptr<const TransparencyFile> transparency{};bool splitAttributes=false;};
 // Where a texture sits in model.bin (checked against the file when the manifest is read); its pixels are read only for
 // the materials an assignment draws (readTextures), so a model with many variants does not hold every texture at once.
 struct TexRef {unsigned w=0,h=0;uint64_t off=0,len=0;unsigned mips=1;TextureColor color=TextureColor::Role;
@@ -628,6 +628,7 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    for(auto& d:f.draws)if(d.when.allow.size()==out->variants.combos.size()){d.when.vars.clear();d.when.allow.clear();}}
   else for(auto& dr:jarr(p,"draws",1,model::maxPartDraws)){auto d=drawOf(dr);d.when=whenOf(dr.at("when"),out->variants,ps.name);f.draws.push_back(d);}
   if(p.at("runtimeDraws").type!=Json::Null){
+   f.splitAttributes=jbool(p,"splitAttributes",false);
    for(const auto& row:jarr(p,"runtimeDraws",1,model::maxPartDraws)){
     auto draw=drawOf(row);
     require(!draw.resourceKeys.empty()&&row.at("when").type==Json::Null,ps.name+"：运行时几何缺少独立绘制记录");
