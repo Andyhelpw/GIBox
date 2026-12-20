@@ -222,10 +222,48 @@ struct Stage {
  std::vector<uint32_t> code;
  Interface bindings;
  bool positiveViewport=false;
+ std::optional<int> quadRow{};
  std::optional<uint32_t> capturedHash{};
  std::shared_ptr<std::atomic<size_t>> capturedBytes;
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };
+// Recognize procedural quads using offset.zw + uv * size.xy from the
+// same IniParams texel. Only inspect imported VS modules at load time.
+inline std::optional<int> quadParameterRow(const Stage& stage){
+ if(!stage.positiveViewport||!stage.bindings.input.empty())return {};
+ const auto binding=stage.bindings.resources.find({0,120});
+ if(binding==stage.bindings.resources.end()||!iniParamsBinding(binding->first.second,binding->second))return {};
+ try{
+  const regex::Module m(stage.code,"main",SpvExecutionModelVertex);
+  std::map<uint32_t,uint32_t> constants,loads,fetches,sizes,offsets,products;
+  uint32_t params=0;
+  bool vertexIndex=false;
+  std::optional<int> result;
+  for(const auto& x:m.instructions){
+   if(x.is(SpvOpDecorate,4)){
+    if(x[2]==SpvDecorationBuiltIn&&x[3]==SpvBuiltInVertexIndex)vertexIndex=true;
+    if(x[2]==SpvDecorationBinding&&x[3]==binding->first.second)params=x[1];
+   }else if(x.is(SpvOpConstant,4)){constants[x[2]]=x[3];}
+   else if(x.is(SpvOpLoad,4)&&x[3]==params){loads[x[2]]=x[3];}
+   else if((x[0]&65535)==SpvOpImageFetch&&loads.count(x[3])&&constants.count(x[4])){
+    fetches[x[2]]=constants.at(x[4]);
+   }else if(x.is(SpvOpVectorShuffle,7)&&x[3]==x[4]&&fetches.count(x[3])){
+    if(x[5]==0&&x[6]==1)sizes[x[2]]=fetches.at(x[3]);
+    if(x[5]==2&&x[6]==3)offsets[x[2]]=fetches.at(x[3]);
+   }else if(x.is(SpvOpFMul,5)){
+    for(unsigned k:{3u,4u})if(sizes.count(x[k]))products[x[2]]=sizes.at(x[k]);
+   }else if(x.is(SpvOpFAdd,5)){
+    for(unsigned k:{3u,4u}){
+     const auto a=offsets.find(x[k]),b=products.find(x[7-k]);
+     if(a==offsets.end()||b==products.end()||a->second!=b->second)continue;
+     if(a->second>INT32_MAX||(result&&unsigned(*result)!=a->second))return {};
+     result=int(a->second);
+    }
+   }
+  }
+  return vertexIndex?result:std::nullopt;
+ }catch(const std::runtime_error&){return {};}
+}
 using StagePtr=std::shared_ptr<const Stage>;
 inline void useTypedBufferViewFormats(std::vector<uint32_t>& code){
  for(size_t at=5;at<code.size();){

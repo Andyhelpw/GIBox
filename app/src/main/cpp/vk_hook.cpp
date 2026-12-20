@@ -2123,6 +2123,7 @@ struct TintDevice {
  uint32_t presentMenus=0,presentPartial=0,presentZeroWaits=0,presentMultiWaits=0;
  VkStructureType presentRejectedExtension=VK_STRUCTURE_TYPE_MAX_ENUM;
  std::chrono::steady_clock::time_point nextPresentReport{};
+ std::map<uint64_t,ms::UiCanvas> menuCanvases;
  uint64_t uiInputSeen=0;
  bool transformFeedback=false;
  bool conditionalExtension=false;
@@ -12161,6 +12162,72 @@ std::optional<PresentText> presentText(TintDevice& dev,const PresentAssets& sour
  }
  return result;
 }
+std::optional<ms::UiRect> proceduralRect(const migoto::IssuedDraw& call,int row){
+ const auto& p=call.shaderParams;
+ for(const auto lane:std::string_view("xyzw"))if(!p.count({row,lane})||!std::isfinite(p.at({row,lane})))return {};
+ const auto x=p.at({row,'z'}),y=p.at({row,'w'}),w=p.at({row,'x'}),h=p.at({row,'y'});
+ if(w<=0||h<=0||x<0||y<0||x+w>1||y+h>1||w*h>=.9f)return {};
+ return ms::UiRect{x,y,x+w,y+h};
+}
+// Infer a canvas only from a textured quad over an equal-sized backing
+// panel. An arbitrary full-screen blit or a standalone icon is not a menu.
+std::optional<ms::UiCanvas> fitPresentQuads(migoto::DrawResult& plan,const PresentAssets& assets,
+                                           VkExtent2D extent,std::vector<ms::UiRect>& regions){
+ if(!assets.shader||!assets.image||plan.draws.size()<2)return {};
+ struct Quad {migoto::IssuedDraw* draw;const customShader::Stage* vertex;int row;ms::UiRect bounds;};
+ std::vector<Quad> quads;
+ const Quad* panel=nullptr;
+ ms::UiCanvas canvas;
+ quads.reserve(plan.draws.size());
+ for(auto& call:plan.draws){
+  if(call.kind!="draw")continue;
+  const auto args=call.explicitArguments();
+  if(!args||args->first||args->count!=4||args->instances!=1)continue;
+  const customShader::Stage* vs=nullptr;
+  for(auto it=call.shaderStack.rbegin();it!=call.shaderStack.rend();++it){
+   const auto shader=assets.shader(*it);
+   if(!shader||shader->cpuText||(shader->disabledStages&VK_SHADER_STAGE_VERTEX_BIT))break;
+   if(shader->vertex){vs=shader->vertex.get();break;}
+  }
+  if(!vs||!vs->quadRow)continue;
+  const auto rect=proceduralRect(call,*vs->quadRow);
+  if(!rect)continue;
+  const auto& r=*rect;
+  if(!panel&&!quads.empty()){
+   const auto& last=quads.back();
+   const auto& b=last.bounds;
+   if(vs==last.vertex&&r.left==b.left&&r.right==b.right&&r.top==b.top&&r.bottom==b.bottom){
+    for(const auto& [slot,ref]:call.bindings){
+     if(slot.rfind("ps-t",0)||ref.kind!=migoto::Ref::Mod)continue;
+     const auto old=last.draw->bindings.find(slot);
+     if(old!=last.draw->bindings.end()&&old->second.kind!=migoto::Ref::Null)continue;
+     const auto id=assets.image(ref.resource);
+     if(!id||*id>=sharedImages.size())continue;
+     const auto& tex=sharedImages[*id].ref;
+     canvas=ms::UiCanvas::fit(r,extent.width,extent.height,tex.w,tex.h);
+     panel=&last;break;
+    }
+   }
+  }
+  quads.push_back({&call,vs,*vs->quadRow,r});
+ }
+ if(!panel)return {};
+ for(const auto& q:quads){
+  if(q.vertex!=panel->vertex)continue;
+  auto& p=q.draw->shaderParams;
+  auto& w=p.at({q.row,'x'});auto& h=p.at({q.row,'y'});
+  auto& x=p.at({q.row,'z'});auto& y=p.at({q.row,'w'});
+  const auto cx=(x+w*.5f)*canvas.sx+canvas.dx,cy=(y+h*.5f)*canvas.sy+canvas.dy;
+  // Some controls compute a pixel-square knob from res_width/res_height.
+  // Keep its center on the track without changing the engine's render size.
+  const bool square=std::abs(w*extent.width-h*extent.height)<.5f;
+  w*=square?std::min(canvas.sx,canvas.sy):canvas.sx;
+  h*=square?std::min(canvas.sx,canvas.sy):canvas.sy;
+  x=cx-w*.5f;y=cy-h*.5f;
+  if(const auto r=proceduralRect(*q.draw,q.row))regions.push_back(*r);
+ }
+ return canvas;
+}
 std::optional<ms::UiRect> presentUiRect(const migoto::IssuedDraw& call,VkExtent2D extent){
  const auto param=[&](int row,char lane){
   const auto at=call.shaderParams.find({row,lane});
@@ -12518,10 +12585,12 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    bool publicPointer=false;
    ~PendingPre(){while(!undos.empty()){undos.pop_back();}}
   } pending;
+  auto previousCanvases=std::move(dev.menuCanvases);dev.menuCanvases.clear();
   const auto plan=[&](migoto::Engine& engine,const PresentAssets& assets={}){
    if(frame.ran(engine))return;
    engine.setFrameTime(frame.seconds);
    pointer.apply(engine,swap->second.size.width,swap->second.size.height);
+   if(const auto it=previousCanvases.find(engine.attachmentScope);it!=previousCanvases.end())it->second.inverse(engine);
    frame.handled.push_back(&engine);
    if(!engine.hasPresentPre())return;
    const PresentBufferLookup lookup=[&](const migoto::Ref& ref)->IniGeometryAsset{
@@ -12625,12 +12694,16 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      textSurface.legacyHelp=publicText(legacyHelp);
      textSurface.legacyNotification=publicText(legacyNotification);
      const bool usesPublicPointer=engine.publicScope&&pending.publicPointer;
-     const bool pointerMenu=uiElement&&(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons();
+     const bool buttons=engine.usesPointerButtons();
+     const bool pointerMenu=uiElement&&(planned.pointerRead||usesPublicPointer)&&buttons;
+     const auto canvas=buttons&&planned.pointerRegions.empty()?
+       fitPresentQuads(planned,assets,image->state.targets.area.extent,batch.inputRegions):std::nullopt;
      if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch,pointerMenu?uiElement:nullptr,
                                        engine.resourceOwner,lookup,textSurface);!error.empty()){
       reject(std::move(error));return;
      }
-     if(engine.usesPointerButtons()&&std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
+     if(canvas)dev.menuCanvases.emplace(engine.runtimeResourceScope(),*canvas);
+     if(buttons&&std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
       const auto* graphics=std::get_if<TextureExecution::Graphics>(&pass);
       return graphics&&(graphics->draw.hasWork()||graphics->indirect);
      }))for(const auto& declared:planned.pointerRegions){
@@ -16349,6 +16422,7 @@ GraphicsStages readGraphicsStages(const std::string& dir,const Json& doc,std::ve
    customShader::normalizeShaderArguments(module->code,kind);
    module->bindings=customShader::reflect(module->code,"main",kind);
    module->positiveViewport=stage=="vs"&&row.at("positiveViewport").type==Json::Bool&&row.at("positiveViewport").boolean;
+   if(module->positiveViewport)module->quadRow=customShader::quadParameterRow(*module);
    require(result.emplace(std::make_pair(section,stage),std::move(module)).second,"SPIR-V 阶段重复");
    total+=bytes;
   }catch(const std::exception& ex){errors.push_back("着色器 "+texdiag::str(row,"section")+"："+ex.what());}

@@ -20,6 +20,115 @@ static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFF
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void proceduralPanelTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ auto vs=std::make_shared<customShader::Stage>();
+ const std::string code=R"spv(
+OpCapability Shader
+OpCapability Sampled1D
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %index %pos
+OpDecorate %index BuiltIn VertexIndex
+OpDecorate %pos BuiltIn Position
+OpDecorate %ini DescriptorSet 0
+OpDecorate %ini Binding 120
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%i = OpTypeInt 32 1
+%f = OpTypeFloat 32
+%v2 = OpTypeVector %f 2
+%v4 = OpTypeVector %f 4
+%img = OpTypeImage %f 1D 0 0 0 1 Unknown
+%pi = OpTypePointer UniformConstant %img
+%in = OpTypePointer Input %i
+%out = OpTypePointer Output %v4
+%ini = OpVariable %pi UniformConstant
+%index = OpVariable %in Input
+%pos = OpVariable %out Output
+%zero = OpConstant %i 0
+%one = OpConstant %i 1
+%row = OpConstant %i 37
+%z = OpConstant %f 0
+%w = OpConstant %f 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %i %index
+%u = OpBitwiseAnd %i %id %one
+%v = OpShiftRightLogical %i %id %one
+%x = OpConvertSToF %f %u
+%y = OpConvertSToF %f %v
+%uv = OpCompositeConstruct %v2 %x %y
+%tex = OpLoad %img %ini
+%rect = OpImageFetch %v4 %tex %row Lod %zero
+%size = OpVectorShuffle %v2 %rect %rect 0 1
+%offset = OpVectorShuffle %v2 %rect %rect 2 3
+%scaled = OpFMul %v2 %size %uv
+%screen = OpFAdd %v2 %scaled %offset
+%clip = OpCompositeConstruct %v4 %screen %z %w
+OpStore %pos %clip
+OpReturn
+OpFunctionEnd
+)spv";
+ assert(tools.Assemble(code,&vs->code)&&tools.Validate(vs->code));
+ vs->bindings=customShader::reflect(vs->code,"main",VK_SHADER_STAGE_VERTEX_BIT);
+ assert(!customShader::quadParameterRow(*vs));
+ vs->positiveViewport=true;vs->quadRow=customShader::quadParameterRow(*vs);
+ assert(vs->quadRow==37);
+ auto shader=std::make_shared<customShader::Shader>();shader->vertex=vs;
+ const auto id=unsigned(sharedImages.size());
+ SkinImage tex;tex.ref.w=600;tex.ref.h=900;sharedImages.push_back(tex);
+ PresentAssets assets{nullptr,[&](const auto&){return shader;},[&](const auto&){return std::optional<unsigned>(id);}};
+ migoto::IssuedDraw draw;draw.kind="draw";draw.args={4,0};draw.shaderStack={"layer"};
+ draw.shaderParams={{{37,'x'},.30f},{{37,'y'},.80f},{{37,'z'},.02f},{{37,'w'},.10f}};
+ migoto::DrawResult original;original.draws.push_back(draw);
+ draw.bindings["ps-t7"]=migoto::Ref::mod("labels");original.draws.push_back(draw);
+ draw.shaderParams[{37,'y'}]=.02f;draw.shaderParams[{37,'w'}]=.72f;
+ draw.bindings["ps-t7"]=migoto::Ref{migoto::Ref::Null,0,{}};original.draws.push_back(draw);
+ for(auto width:{1920u,2376u,2560u}){
+  auto plan=original;std::vector<ms::UiRect> areas;
+  const auto fit=fitPresentQuads(plan,assets,{width,1080},areas);
+  assert(fit&&areas.size()==3);
+  const auto& rect=areas.front();
+  assert(std::abs((rect.right-rect.left)*width/((rect.bottom-rect.top)*1080)-2.f/3)<.002f);
+  ms::UiInput touch;touch.window(width,1080);ms::UiInput::Layout layout;
+  touch.position(layout);touch.captureIfCurrent(layout,areas);
+  assert(!touch.motion(0,0,width*.75f,600,false,false,true));
+  assert(touch.motion(0,0,(rect.left+.8f*(rect.right-rect.left))*width,1080*.73f,false,false,true));
+  migoto::Engine engine;
+  engine.load({{"",R"ini(
+[Constants]
+global $pressed = 0
+global $position = 0
+[KeyDrag]
+key = VK_LBUTTON
+type = hold
+$pressed = 1
+[Present]
+if $pressed && cursor_y > 0.7
+ $position = (cursor_x - 0.02) / 0.30
+endif
+)ini"}},true);
+  engine.start();assert(engine.usesPointerButtons());
+  uint64_t seen=0;
+  auto frame=[&](double time){
+   auto input=touch.frame(seen);
+   input.pointer.apply(engine,width,1080);fit->inverse(engine);
+   input.dispatch(engine);engine.frame(time);
+  };
+  touch.key(1,true);frame(1);frame(2);
+  assert(std::abs(engine.globals.at("$position").value-.8f)<1e-5f);
+  assert(engine.host.at("res_width")==width);
+  touch.key(1,false);frame(3);
+  assert(!engine.globals.at("$pressed").value);
+  assert(std::abs(engine.host.at("cursor_x")-.26f)<1e-5f);
+  assert(std::abs(engine.host.at("cursor_y")-.73f)<1e-5f);
+ }
+ std::vector<ms::UiRect> areas;
+ original.draws.erase(original.draws.begin());
+ assert(!fitPresentQuads(original,assets,{1920,1080},areas)&&areas.empty());
+ sharedImages.pop_back();
+ std::cout<<"Vulkan procedural panel: PASS (reflected row, aspect, inverse slider input, outside passthrough)\n";
+}
 static void imageArgumentTrial(){
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
  const std::string source=R"spv(
@@ -6539,7 +6648,7 @@ int main(){
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();
+ proceduralPanelTrial();imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();
