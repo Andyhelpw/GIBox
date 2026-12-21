@@ -118,7 +118,12 @@ public:
    files.insert(files.end(),libraries.begin(),libraries.end());
    engine.linkPublic(std::move(publicScope));
    engine.materialCalls.insert(spec.materialCalls.begin(),spec.materialCalls.end());
-   engine.load(files,source==Source::VulkanModel);engine.start(persisted);
+   // Replay must see the same nested CustomShader draw lists that
+   // drawsJson used to construct the packed signatures at import.
+   using Mode=migoto::Engine::LoadMode;
+   const auto mode=source==Source::VulkanModel?Mode::Vulkan:
+                   source==Source::Replay?Mode::ModelGeometry:Mode::Legacy;
+   engine.load(files,mode);engine.start(persisted);
   }else{
    require(source==Source::VulkanModel,"共享 INI 只支持实时模型");
    // A compiled run command cannot be relinked by adding entries after load.

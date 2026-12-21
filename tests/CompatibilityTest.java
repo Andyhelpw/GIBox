@@ -670,6 +670,8 @@ public final class CompatibilityTest {
             String.valueOf(pa).equals(String.valueOf(nestedModel.get("parts")))&&
             Arrays.equals(Files.readAllBytes(new File(a,"model.bin").toPath()),Files.readAllBytes(new File(nestedOut,"model.bin").toPath())),
             "scoped non-indexed draws and dispatches must remain live without contributing packed index ranges: "+nestedLog);
+        ok(new ProcessBuilder(nativeChecker,nestedOut.getAbsolutePath()).inheritIO().start().waitFor()==0,
+            "replay must include nested CustomShader post draws from the importer");
         // An outfit model (every outfit) and a frame animation (every frame): the same model either way, and the
         // logic data the game side matches against.
         String outfit=GimiPatternsTest.ini("global $look = 0\n","if $look == 1\nvb0 = ResourceNextPosition\nendif\n","","")+"[ResourceNextPosition]\nstride = 40\nfilename = Next.buf\n[KeyLook]\nkey = 1\ntype = cycle\n$look = 0,1\n";
