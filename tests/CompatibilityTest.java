@@ -549,6 +549,21 @@ public final class CompatibilityTest {
             "preserve both source hashes");
         if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",locked.getAbsolutePath())
             .inheritIO().start().waitFor()==0,"paired inputs from separate checks");
+        // Same pure selector, different spelling of literals, spaces and grouping.
+        String expressions=synced.replace("if $v0 == 1","if (($v0 & 0x01) / 2) >= 0.5")
+            .replace("if $v0==1","if ($v0&0b1)/2.0>=.5");
+        GimiPatternsTest.put(src,"Citlali.ini",expressions);
+        File correlated=new File(base,"live-expression-pair");
+        ModelConverter.convert(src,null,correlated,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(correlated,0).get("runtimeDraws"),"equivalent expression trees must keep the two providers paired",6,6);
+        ok(Arrays.equals(Files.readAllBytes(new File(locked,"model.bin").toPath()),Files.readAllBytes(new File(correlated,"model.bin").toPath())),
+            "equivalent provider guards changed the packaged streams");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",correlated.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired expression playback");
+        GimiPatternsTest.put(src,"Citlali.ini",expressions.replace(">=.5",">=.75"));
+        File unequal=new File(base,"live-expression-different");
+        ModelConverter.convert(src,null,unequal,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(unequal,0).get("runtimeDraws"),"different thresholds must remain independent",10,10);
         String mutated=synced.replace("if $v0==1","$v0 = 0\nif $v0==1");
         GimiPatternsTest.put(src,"Citlali.ini",mutated);
         File uncertain=new File(base,"live-uncertain");

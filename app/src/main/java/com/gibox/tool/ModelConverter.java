@@ -3511,8 +3511,6 @@ public final class ModelConverter {
     // GIMI checks the Position and Blend overrides in one skin pass. Compare
     // their control flow without evaluating it or enumerating variable values.
     // Only pure tests on declared globals and one VB destination qualify.
-    private static final Pattern PROVIDER_TOKEN=Pattern.compile(
-        "\\$[a-z_][a-z_0-9]*|[0-9]+|===|!==|==|!=|>=|<=|&&|\\|\\||[!<>()+-]");
     private static List<String> providerGuards(Ini ini,List<String> lines){
         List<String> guards=new ArrayList<>();
         String slot=null;
@@ -3526,18 +3524,13 @@ public final class ModelConverter {
                 // keeps the number of ordered exits linear in the INI size.
                 if(drawn||start&&joined||++leaves>MAX_RUNTIME_ROWS)return null;
                 if(start)depth++;
-                String test=condition(low);
-                StringBuilder guard=new StringBuilder(start?"if":"elif");
-                Matcher token=PROVIDER_TOKEN.matcher(test);
-                for(int i=0;i<test.length();){
-                    if(Character.isWhitespace(test.charAt(i))){i++;continue;}
-                    if(!token.region(i,test.length()).lookingAt())return null;
-                    String value=token.group();
-                    if(value.startsWith("$")&&!ini.vars.containsKey(value))return null;
-                    guard.append(' ').append(value);
-                    i=token.end();
-                }
-                guards.add(guard.toString());
+                Expr test;
+                try{test=ini.formula(condition(low));}
+                catch(IllegalArgumentException unsupported){return null;}
+                for(String input:test.inputs)if(!ini.numbers.containsKey(input))return null;
+                String key=ConversionIO.expressionSelector(test.code);
+                if(key==null)return null;
+                guards.add((start?"if ":"elif ")+key);
                 joined=false;
             }else if(low.equals("else")||low.equals("endif")){
                 joined=low.equals("endif");

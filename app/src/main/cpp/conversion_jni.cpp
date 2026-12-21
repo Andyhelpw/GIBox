@@ -19,7 +19,9 @@ struct Formula {
  std::map<std::string,migoto::Var> inputs;
  migoto::Expression expression;
  explicit Formula(const std::string& source){
-  expression=migoto::parseExpression(source,[this](const std::string& key){return &inputs[key];},true);
+  expression=migoto::parseExpression(source,[this](const std::string& key){
+   auto& var=inputs[key];var.name=key;return &var;
+  },true);
  }
 };
 Formula& formula(const std::string& source){
@@ -41,6 +43,24 @@ Formula& formula(const std::string& source){
  auto parsed=std::make_unique<Formula>(source);
  bytes+=source.size();
  return *cache.emplace(source,std::move(parsed)).first->second;
+}
+// An import-only prefix encoding. Preserve operand order, variable identity
+// and all FP32 bits. Comparing evaluated defaults would merge unrelated keys.
+bool selectorKey(const migoto::Node& n,std::string& key){
+ using migoto::Node;
+ switch(n.kind){
+  case Node::Variable:
+   if(!migoto::validVariableName(n.var->name))return false;
+   key+=n.var->name+";";return true;
+  case Node::Value:key+="v"+std::to_string(migoto::bitsOf(n.value))+";";return true;
+  case Node::Unary:
+   if(n.op==migoto::Op::Random)return false;
+   key+="u"+std::to_string(int(n.op))+";";return selectorKey(*n.rhs,key);
+  case Node::Binary:
+   key+="b"+std::to_string(int(n.op))+";";
+   return selectorKey(*n.lhs,key)&&selectorKey(*n.rhs,key);
+  default:return false; // caller state, slots, IniParams, pools, etc.
+ }
 }
 struct Blob;
 struct View {const uint8_t* data;size_t len;};
@@ -114,6 +134,14 @@ API jobjectArray JNICALL CONV(expressionInputs)(JNIEnv* e,jclass,jbyteArray inpu
   if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),"Invalid INI expression");
   return nullptr;
  }
+}
+API jstring JNICALL CONV(expressionSelector)(JNIEnv* e,jclass,jbyteArray input){
+ try{
+  const auto& parsed=formula(path(e,input));
+  std::string key;
+  if(selectorKey(*parsed.expression.root,key))return e->NewStringUTF(key.c_str());
+ }catch(const std::exception&){}
+ return nullptr;
 }
 API jfloat JNICALL CONV(expressionValue)(JNIEnv* e,jclass,jbyteArray input,jfloatArray values){
  try{

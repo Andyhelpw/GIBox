@@ -122,6 +122,13 @@ public final class ConverterTest {
    ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceA")),"fractional default");
    vars.put("$amount",0);
    ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceB")),"assignment overrides default");
+   for(String operand:new String[]{"time","frame_number","ps-t0","random(2)","x1","index_count"}){
+    ModelConverter.Expr guard=new ModelConverter.Expr("$mode + "+operand,vars);
+    ok(ConversionIO.expressionSelector(guard.code)==null,"do not pair changing input "+operand);
+   }
+   String reverse=ConversionIO.expressionSelector(new ModelConverter.Expr("$alpha - $mode",vars).code);
+   ok(reverse!=null&&!reverse.equals(ConversionIO.expressionSelector(new ModelConverter.Expr("$mode - $alpha",vars).code)),
+       "order and variable identity matter even with equal defaults");
    for(String dynamic:new String[]{"time","frame_number","ps-t0","random(2)","x1","index_count","$missing"}){
     boolean rejected=false;
     try{new ModelConverter.Expr(dynamic,vars).eval();}catch(IllegalArgumentException expected){rejected=true;}
