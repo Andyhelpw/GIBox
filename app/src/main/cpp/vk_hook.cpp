@@ -8711,15 +8711,22 @@ bool acceptAppKey(migoto::Engine& engine,const ms::vkcap::SkinKey& key){
  const bool expired=key.hold!=2&&key.expires&&key.expires<=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
     std::chrono::system_clock::now().time_since_epoch()).count());
  engine.appRequest(key.seq,expired);
+ engine.traceKeyGuard=key.debug&&!expired;
  return !expired;
 }
-void reportAppKey(const migoto::Engine& engine,ms::vkcap::ModelLogicStatus& status){
+void reportAppKey(migoto::Engine& engine,ms::vkcap::ModelLogicStatus& status){
  if(!engine.appSeq||engine.appSeq<status.seq)return;
  status.seq=engine.appSeq;
  using Result=migoto::Engine::KeyResult;
  switch(engine.appResult){
   case Result::Applied:status.result="applied";break;
-  case Result::Blocked:status.result="blocked";break;
+  case Result::Blocked:
+   status.result="blocked";
+   if(!engine.blockedGuard.empty()){
+    T().noteTextureEvent("vulkan-key-guard",std::move(engine.blockedGuard));
+    engine.blockedGuard.clear();
+   }
+   break;
   case Result::Expired:status.result="expired";break;
   case Result::Rejected:status.result="rejected";break;
  }

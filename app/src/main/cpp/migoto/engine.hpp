@@ -661,9 +661,30 @@ public:
  enum class KeyResult {Rejected,Blocked,Applied,Expired};
  uint64_t appSeq=0;KeyResult appResult=KeyResult::Rejected;
  bool sampleKeyGuards=false;
+ bool traceKeyGuard=false;
+ std::string blockedGuard;
  void appRequest(uint64_t seq,bool expired=false){
   if(!seq)return;
+  blockedGuard.clear();
   appSeq=seq;appResult=expired?KeyResult::Expired:KeyResult::Rejected;
+ }
+ // Capture at rejection, before another key, a transition or Present post
+ // can change the values. Never re-evaluate an expression for logging.
+ void describeBlockedGuard(const KeySection& key,const Preset& preset){
+  blockedGuard="seq="+std::to_string(appSeq)+" frame="+std::to_string(frameNumber)+
+   " key="+key.name.substr(0,128)+" condition="+preset.condition.text.substr(0,192);
+  if(!preset.inspectable)return;
+  std::array<const Var*,8> seen{};
+  unsigned count=0;
+  const auto visit=[&](auto&& self,const Node* node,unsigned depth)->void{
+   if(!node||depth>=32||count==seen.size())return;
+   if(node->kind==Node::Variable&&node->var&&std::find(seen.begin(),seen.end(),node->var)==seen.end()){
+    seen[count++]=node->var;
+    blockedGuard+=" "+node->var->name.substr(0,96)+"="+std::to_string(node->var->value);
+   }
+   self(self,node->lhs.get(),depth+1);self(self,node->rhs.get(),depth+1);
+  };
+  visit(visit,preset.condition.root.get(),0);
  }
 
  void note(Event::Kind k,const std::string& where,const std::string& detail,float before=0,float after=0){if(trace)trace->push_back({k,where,detail,before,after});}
@@ -3089,7 +3110,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
- appSeq=0;sampleKeyGuards=false;
+ appSeq=0;sampleKeyGuards=false;traceKeyGuard=false;blockedGuard.clear();
  for(auto& key:keys)key.available=-1;
  if(hasFrameLimits){
   for(auto& row:lists)row.second->limit.used=0;
@@ -3189,7 +3210,13 @@ inline void Engine::advanceFrame(){
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
   const auto result=[&](bool applied){
-   if(in.seq&&in.seq==appSeq&&appResult!=KeyResult::Applied)appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+   if(!in.seq||in.seq!=appSeq||appResult==KeyResult::Applied)return;
+   appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+   if(applied){blockedGuard.clear();}
+   else if(traceKeyGuard&&blockedGuard.empty()){
+    const int index=k.type!="cycle"?0:in.kind==Input::Select?in.index:k.current;
+    if(index>=0&&size_t(index)<k.presets.size())describeBlockedGuard(k,k.presets[size_t(index)]);
+   }
   };
   if(k.type=="cycle"){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
@@ -3215,6 +3242,7 @@ inline void Engine::advanceFrame(){
    else if(k.type=="hold"){result(p.active||activate(k.name,p,true));}
    else result(activate(k.name,p,false));}
   else if(k.type=="hold"){deactivate(p);result(true);}}
+ traceKeyGuard=false;
  // XXMI updates named presets in section order after input events and before stepping transitions.
  for(auto& [name,preset]:framePresets){
   const bool enabled=preset.triggers.triggered&&!preset.triggers.excluded;

@@ -5810,6 +5810,26 @@ static void renderKeyTrial(){
  assert(acceptAppKey(engine,{"Geometry","KeyHold",0,-1,2,false,7,1}));
  deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","Missing",1,0,0,false,8}},nullptr);
  assert(engine.appSeq==8&&engine.appResult==migoto::Engine::KeyResult::Rejected);
+ // Logging samples the actual rejection, not the following post reset,
+ // and ordinary status polls must not repeat a diagnostic.
+ migoto::Engine guarded;
+ guarded.load({{"","[Constants]\nglobal $menu = 2\nglobal $colour = 0\n[KeyColour]\nkey=C\ntype=cycle\ncondition = $menu == 1\n$colour = 0,1\n[Present]\npost $menu = 0\n"}},true);
+ guarded.start();
+ assert(ms::levelOf("vulkan-key-guard")==ms::Level::Debug);
+ deliverRenderKeys(guarded,asset,"Palette",{{"Palette","KeyColour",0,1,0,false,9,0,true}},nullptr);
+ guarded.frame(1);
+ assert(guarded.global("$menu","")->value==0&&guarded.global("$colour","")->value==0);
+ assert(guarded.blockedGuard.find("$menu=2.000000")!=std::string::npos);
+ const auto reports=[](){
+  const auto events=T().takeTextureEvents();
+  return std::count_if(events.begin(),events.end(),[](const auto& e){return e.first=="vulkan-key-guard";});
+ };
+ assert(reports()==0);
+ reportAppKey(guarded,status);reportAppKey(guarded,status);
+ assert(status.seq==9&&status.result=="blocked"&&reports()==1);
+ deliverRenderKeys(guarded,asset,"Palette",{{"Palette","KeyColour",0,1,0,false,10}},nullptr);
+ guarded.frame(2);reportAppKey(guarded,status);
+ assert(status.seq==10&&status.result=="blocked"&&reports()==0);
 }
 static void skinWorkTrial(){
  auto mesh=std::make_shared<ms::VulkanSkinPayload>();

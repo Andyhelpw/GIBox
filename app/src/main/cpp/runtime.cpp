@@ -176,7 +176,7 @@ void routeVulkanKeys(const ControlState& ctl,std::map<std::string,long long>& ke
    for(const auto& key:input){
     if(key.seq<=seen)continue;
     seen=key.seq;
-    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back,uint64_t(key.seq),key.expires});}
+    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back,uint64_t(key.seq),key.expires,ctl.logLevel==int(Level::Debug)});}
    }
   }
   if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
