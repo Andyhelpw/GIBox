@@ -595,6 +595,22 @@ public final class CompatibilityTest {
             Process p=new ProcessBuilder(nativeChecker,"--live-branches",out.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
             ok(p.waitFor()==0,"native live branch selection failed");
         }
+        // The instance range belongs to the live call, not to the packed mesh.
+        String instanced=text.replace("drawindexed = auto","drawindexedinstanced = auto")
+            .replace("drawindexed = 3,0,0","drawindexedinstanced = 3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2");
+        File instances=new File(base,"nested-instances");
+        GimiPatternsTest.put(src,"Citlali.ini",instanced);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"five-argument instanced draw lost the live geometry path");
+        ModelConverter.convert(src,null,instances,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(instances,0).get("runtimeDraws"),"instance arguments must not multiply geometry",3,3);
+        ok(Arrays.equals(Files.readAllBytes(new File(instances,"model.bin").toPath()),Files.readAllBytes(new File(out,"model.bin").toPath())),
+            "instance-only changes must preserve geometric data");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-instances",instances.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live instance range and automatic draw");
+        for(String invalid:new String[]{"3,1,0,0","3,1,$v19,0,0","3,,0,0,0","3,1,0,-1,0,0"}){
+            GimiPatternsTest.put(src,"Citlali.ini",instanced.replace("3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2",invalid));
+            ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"unsafe instanced range "+invalid);
+        }
         String inherited=text.replace("handling = skip\n\n","handling = skip\ndrawindexed = auto\n\n")
             .replace("ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto","ps-t0 = ResourceCitlaliHeadDiffuse")
             .replace("run = CommandListRender\n","");
@@ -606,6 +622,12 @@ public final class CompatibilityTest {
             Process p=new ProcessBuilder(nativeChecker,"--live-branches",auto.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
             ok(p.waitFor()==0,"inherited drawindexed = auto must read the current child's bindings");
         }
+        File autoInstances=new File(base,"nested-instances-auto");
+        GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","drawindexedinstanced = auto"));
+        ModelConverter.convert(src,null,autoInstances,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(autoInstances,0).get("runtimeDraws"),"inherited instance range",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-auto-instances",autoInstances.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"hash-wide instanced auto must inherit both caller instance fields");
         GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_first_index = 6\ndrawindexed = auto"));
         ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a scoped auto cannot supply other segments");
         GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_priority = -1\ndrawindexed = auto"));

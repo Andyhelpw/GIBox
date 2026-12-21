@@ -314,7 +314,9 @@ int main(int argc,char**argv){
   return 0;
  }
  // Drive a converted model through the same live passes as the Vulkan path.
- if(argc==5&&std::string(argv[1])=="--live-branches"){
+ if(argc==5&&(std::string(argv[1])=="--live-branches"||std::string(argv[1])=="--live-instances"||
+              std::string(argv[1])=="--live-auto-instances")){
+  const bool instanced=std::string(argv[1])!="--live-branches";
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
   const std::string target=argv[3];
   LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
@@ -331,9 +333,17 @@ int main(int argc,char**argv){
     migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;d.shaderRegex=true;
     for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
     if(!m->logic.parts.count(pass.name)){driver.useRelated(pass.name,driver.observe(d));continue;}
+    if(instanced){d.call["instance_count"]=4;d.call["first_instance"]=6;}
     const auto draw=driver.drawLive(pass.name,d);
     assert(draw.total==1&&draw.effects.size()==1&&keys.count(draw.signature));
     assert((draw.effects[0].textures[0].kind==migoto::Ref::Mod)==(value&&pass.name==target));
+    if(instanced){
+     assert(draw.instances.size()==1);
+     const auto& range=draw.instances.front();
+     const bool explicitRange=pass.name==target&&std::string(argv[1])=="--live-instances";
+     assert(range.fromCaller!=explicitRange);
+     if(explicitRange){assert(range.count==4u+value&&range.first==8);}
+    }
     if(pass.name==target){
      seen=true;
      if(original.empty())original=draw.signature;

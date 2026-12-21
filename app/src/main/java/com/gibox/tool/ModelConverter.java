@@ -404,6 +404,28 @@ public final class ModelConverter {
     }
     /** A drawindexed argument: a number or an expression of the variables, as 3DMigoto takes them. */
     private static int drawArgument(String text,Map<String,Integer> vars){long n=new Expr(text.trim(),vars).eval();check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);return (int)n;}
+    private static boolean indexedCommand(String key){
+        return key.equals("drawindexed")||key.equals("drawindexedinstanced");
+    }
+    // Only these three arguments address packed geometry. The live engine
+    // evaluates the instance range on each call, including INSTANCE_COUNT
+    // and FIRST_INSTANCE, which have no author-independent import value.
+    private static boolean fixedIndexRange(String command,String value){
+        if(value.equalsIgnoreCase("auto"))return true;
+        boolean instanced=command.equals("drawindexedinstanced");
+        String[] args=value.split(",",-1);
+        if(args.length!=(instanced?5:3))return false;
+        for(String arg:args)if(arg.trim().isEmpty())return false;
+        return args[0].trim().matches("[0-9]+")&&args[instanced?2:1].trim().matches("[0-9]+")
+            &&args[instanced?3:2].trim().matches("-?[0-9]+");
+    }
+    private static void checkInstance(Ini ini,Map<String,Integer> vars,String text){
+        String arg=text.trim();
+        check(!arg.isEmpty(),"drawindexedinstanced 缺少实例参数");
+        if(ini.resourceOnly&&!arg.matches("[+-]?[0-9]+"))return;
+        long value=new Expr(arg,vars).eval();
+        check(value>=0&&value<=0xffffffffL,"drawindexedinstanced 实例范围");
+    }
     private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
         check(depth<16,"CommandList 递归过深");
         List<String> lines=ini.active(s,vars);
@@ -422,7 +444,7 @@ public final class ModelConverter {
             else if(texFxArgument(k)){int n=drawArgument(v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
             else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
                 else if(texFxComponent(v)){componentDraw(bindings,draws,part);}}
-            else if(k.equals("drawindexed")||k.equals("drawindexedinstanced")){
+            else if(indexedCommand(k)){
                 boolean instanced=k.equals("drawindexedinstanced");
                 boolean auto=v.equalsIgnoreCase("auto");
                 String[] f=v.split(",",-1);
@@ -433,9 +455,7 @@ public final class ModelConverter {
                 check(count>=-1&&start>=0,k+" 索引范围");
                 if(instanced&&!auto){
                     check(count>=0,k+" 索引数量");
-                    long instances=new Expr(f[1].trim(),vars).eval(), firstInstance=new Expr(f[4].trim(),vars).eval();
-                    check(instances>=0&&instances<=0xffffffffL&&firstInstance>=0&&firstInstance<=0xffffffffL,k+" 实例范围");
-                    // Geometry is shared across instance counts. Vulkan evaluates instance arguments at each actual draw.
+                    checkInstance(ini,vars,f[1]);checkInstance(ini,vars,f[4]);
                 }
                 if(count!=0){
                     Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;draws.add(d);
@@ -508,7 +528,7 @@ public final class ModelConverter {
         for(String l:s.lines){String[] a=kv(l);if(a==null)continue;String command=a[0];
             if(command.startsWith("pre "))command=command.substring(4).trim();
             else if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
-            if(command.equals("drawindexed")||command.equals("drawindexedinstanced"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
+            if(indexedCommand(command))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
         return false;
     }
     static final class Evaluated {
@@ -3353,14 +3373,14 @@ public final class ModelConverter {
             if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
             boolean provider=!indexed&&lines.stream().anyMatch(l->lower(l).startsWith("if "))&&
                 commands.stream().anyMatch(a->a[0].matches("vb[0-9]+"));
-            boolean explicitDraw=commands.stream().anyMatch(pair->pair[0].equals("drawindexed")||pair[0].equals("drawindexedinstanced"));
+            boolean explicitDraw=commands.stream().anyMatch(pair->indexedCommand(pair[0]));
             String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
             if(explicitDraw&&!hash.isEmpty()){
                 if(commands.stream().anyMatch(pair->pair[0].equals("ib")))explicitGeometry.add(hash);
-                else if(commands.stream().anyMatch(pair->pair[0].equals("drawindexed")&&pair[1].equalsIgnoreCase("auto"))){
+                else if(commands.stream().anyMatch(pair->indexedCommand(pair[0])&&pair[1].equalsIgnoreCase("auto"))){
                     // Only a simple, unconditional hash-wide caller can borrow child bindings.
                     if(lines.size()!=commands.size()||commands.stream().anyMatch(pair->
-                        !pair[0].matches("hash|match_priority|handling|drawindexed|filter_index")))return null;
+                        !indexedCommand(pair[0])&&!pair[0].matches("hash|match_priority|handling|filter_index")))return null;
                     if(unboundAuto.put(hash,section.name.substring(15))!=null)return null;
                 }
             }
@@ -3404,12 +3424,11 @@ public final class ModelConverter {
                 String[] pair=kv(line);if(pair==null)return null;
                 String command=pair[0];
                 boolean conditional=!branches.isEmpty();
-                boolean draw=command.equals("drawindexed")||command.equals("drawindexedinstanced");
+                boolean draw=indexedCommand(command);
                 if(draw||command.equals("run")){
                     if(draw){
                         if(command.equals("drawindexed")&&pair[1].equals("0"))continue;
-                        boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
-                        if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
+                        if(!fixedIndexRange(command,pair[1]))return null;
                     }else{
                         // Flush the bindings at the material call, before later assignments
                         // can change them. Unknown external lists may issue their own draws.
