@@ -772,7 +772,19 @@ public final class CompatibilityTest {
             "instance-only changes must preserve geometric data");
         if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-instances",instances.getAbsolutePath(),"CitlaliBody","$v19")
             .inheritIO().start().waitFor()==0,"live instance range and automatic draw");
-        for(String invalid:new String[]{"3,1,0,0","3,1,$v19,0,0","3,,0,0,0","3,1,0,-1,0,0"}){
+        String formula=instanced.replace("3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2",
+            "7 / 2, INSTANCE_COUNT + $v19 + 0.5, (0b11 & 0x4), -0.25, FIRST_INSTANCE + 2.75");
+        File calc=new File(base,"formula-instances");
+        GimiPatternsTest.put(src,"Citlali.ini",formula);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"constant expressions lost the live geometry path");
+        ModelConverter.convert(src,null,calc,0,options,DECODE,new StringBuilder());
+        ok(Arrays.equals(Files.readAllBytes(new File(instances,"model.bin").toPath()),Files.readAllBytes(new File(calc,"model.bin").toPath())),
+            "expression ranges must address the same packed geometry");
+        Json.arr(Fixtures.part(calc,0).get("runtimeDraws"),"constant ranges",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-instances",calc.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"real-time instance expressions with constant geometry");
+        for(String invalid:new String[]{"3,1,0,0","3,1,$v19,0,0","3,,0,0,0","3,1,0,-1,0,0",
+                "3 / 0,1,0,0,0","3,1,frame_number,0,0","random(4),1,0,0,0","-1,1,0,0,0","3,1,0,1e40,0"}){
             GimiPatternsTest.put(src,"Citlali.ini",instanced.replace("3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2",invalid));
             ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"unsafe instanced range "+invalid);
         }

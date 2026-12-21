@@ -1995,7 +1995,19 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  std::string argumentBuffer;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
+ void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;
+  // XXMI DrawCommand::eval_args converts the final expression result to INT.
+  // Indirect arguments here are byte offsets, checked separately below.
+  for(auto& a:args){
+   const float value=a(s);
+   if(argumentBuffer.empty()){
+    if(!(double(value)>=INT32_MIN&&double(value)<=INT32_MAX)){
+     resourceUnsupported(s,where+" "+line,"绘制或调度参数超出有符号整数范围");return;
+    }
+    d.args.push_back(float(int32_t(value)));
+   }else{d.args.push_back(value);}
+  }
+  d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
   if(!argumentBuffer.empty()){
    const double offset=d.args.front();
    const auto invalid=where+" "+line;

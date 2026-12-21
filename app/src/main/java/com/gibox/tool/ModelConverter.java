@@ -460,21 +460,31 @@ public final class ModelConverter {
     // Only these three arguments address packed geometry. The live engine
     // evaluates the instance range on each call, including INSTANCE_COUNT
     // and FIRST_INSTANCE, which have no author-independent import value.
-    private static boolean fixedIndexRange(String command,String value){
+    private static boolean fixedIndexRange(Ini ini,String command,String value){
         if(value.equalsIgnoreCase("auto"))return true;
         boolean instanced=command.equals("drawindexedinstanced");
         String[] args=value.split(",",-1);
         if(args.length!=(instanced?5:3))return false;
         for(String arg:args)if(arg.trim().isEmpty())return false;
-        return args[0].trim().matches("[0-9]+")&&args[instanced?2:1].trim().matches("[0-9]+")
-            &&args[instanced?3:2].trim().matches("-?[0-9]+");
+        try{
+            return fixedArgument(ini,args[0],false)&&fixedArgument(ini,args[instanced?2:1],false)
+                &&fixedArgument(ini,args[instanced?3:2],true);
+        }catch(IllegalArgumentException dynamic){
+            return false;
+        }
+    }
+    private static boolean fixedArgument(Ini ini,String text,boolean signed){
+        Expr expr=ini.formula(text);
+        double value=expr.constant;
+        return expr.inputs.length==0&&value>=Integer.MIN_VALUE&&value<=Integer.MAX_VALUE&&
+            (signed||(int)value>=0);
     }
     private static void checkInstance(Ini ini,Map<String,Integer> vars,String text){
         String arg=text.trim();
         check(!arg.isEmpty(),"drawindexedinstanced 缺少实例参数");
         if(ini.resourceOnly&&!arg.matches("[+-]?[0-9]+"))return;
         double value=ini.evaluate(arg,vars);
-        check(value>=0&&value<=0xffffffffL,"drawindexedinstanced 实例范围");
+        check(value>-1&&value<=Integer.MAX_VALUE,"drawindexedinstanced 实例范围");
     }
     private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
         check(depth<16,"CommandList 递归过深");
@@ -502,7 +512,7 @@ public final class ModelConverter {
                 int count=auto?-1:drawArgument(ini,f[0],vars);
                 int start=auto||f.length==1?0:drawArgument(ini,f[instanced?2:1],vars);
                 int base=auto||f.length<3?0:drawArgument(ini,f[instanced?3:2],vars);
-                check(count>=-1&&start>=0,k+" 索引范围");
+                check((auto||count>=0)&&start>=0,k+" 索引范围");
                 if(instanced&&!auto){
                     check(count>=0,k+" 索引数量");
                     checkInstance(ini,vars,f[1]);checkInstance(ini,vars,f[4]);
@@ -3690,7 +3700,7 @@ public final class ModelConverter {
                 if(draw||command.equals("run")){
                     if(draw){
                         if(command.equals("drawindexed")&&pair[1].equals("0"))continue;
-                        if(!fixedIndexRange(command,pair[1]))return null;
+                        if(!fixedIndexRange(ini,command,pair[1]))return null;
                     }else{
                         // Flush the bindings at the material call, before later assignments
                         // can change them. Unknown external lists may issue their own draws.

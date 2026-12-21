@@ -2152,6 +2152,22 @@ draw = from_caller
 }
 
 static void indirectCommands(){
+ {
+  auto decimal=loaded({{"",R"ini(
+[TextureOverrideDirect]
+hash = a1111111
+drawindexedinstanced = 7 / 2, 2.9, 1.5, -1.75, 0.25
+dispatch = 7 / 2, 0x02, 0b1
+)ini"}});
+  auto call=drawOf({{"ib",Ref::game(0xa1111111)}},{"ib"});call.live=true;
+  const auto out=decimal.draw(call);
+  CHECK(!out.unsupported&&out.draws.size()==2);
+  if(out.draws.size()==2){
+   auto a=out.draws[0].explicitArguments();
+   CHECK(a&&a->count==3&&a->instances==2&&a->first==1&&a->baseVertex==-1&&a->firstInstance==0);
+   CHECK(out.draws[1].args==std::vector<float>({3,2,1}));
+  }
+ }
  Engine e;
  e.load({{"",R"ini(
 [ResourceArguments]
