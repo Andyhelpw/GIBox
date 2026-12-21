@@ -241,12 +241,25 @@ public final class ModelConverter {
             for(List<Integer> f:open)out.addAll(f);
             if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对：与 3DMigoto 一样，多余的 endif / else 忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
             return out;}
+        private final Map<String,Expr> expressions=new LinkedHashMap<>();
+        Expr formula(String text){
+            Expr compiled=expressions.get(text);
+            if(compiled==null){
+                compiled=new Expr(text,vars);
+                if(expressions.size()>=256)expressions.clear();
+                expressions.put(text,compiled);
+            }
+            return compiled;
+        }
+        float evaluate(String expression,Map<String,Integer> assignment){
+            return formula(expression).eval(assignment,numbers);
+        }
         List<String> active(Section s,Map<String,Integer> v){
             class Branch {boolean parent,taken,enabled,otherwise;Branch(boolean p,boolean e){parent=p;enabled=p&&e;taken=e;} }
             Deque<Branch> stack=new ArrayDeque<>();List<String> out=new ArrayList<>();boolean on=true;Set<Integer> skip=unmatched(s);
             for(int i=0;i<s.lines.size();i++){String l=s.lines.get(i),a=lower(l);
                 if(skip.contains(i))continue;
-                if(a.startsWith("if ")){boolean yes;try{yes=on&&new Expr(l.substring(3),v).eval()!=0;}
+                if(a.startsWith("if ")){boolean yes;try{yes=on&&evaluate(l.substring(3),v)!=0;}
                     // A condition on the clock or the game (time - $lastload < 1.5) cannot be evaluated here. When its
                     // whole block only sets variables, nothing the converter reads depends on it: the block is left out.
                     catch(IllegalArgumentException ex){int end=onlyAssigns(s.lines,i);if(end<0)throw ex;i=end;continue;}
@@ -254,7 +267,7 @@ public final class ModelConverter {
                 else if(elseIfOffset(a)>0){
                     check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");
                     // XXMI only visits the next condition through the false branch.
-                    b.enabled=b.parent&&!b.taken&&new Expr(condition(a),v).eval()!=0;
+                    b.enabled=b.parent&&!b.taken&&evaluate(condition(a),v)!=0;
                     b.taken|=b.enabled;on=b.enabled;
                 }
                 else if(a.equals("else")){check(!stack.isEmpty(),"else 缺少 if");Branch b=stack.peek();check(!b.otherwise,"重复 else");b.otherwise=true;b.enabled=b.parent&&!b.taken;b.taken=true;on=b.enabled;}
@@ -274,24 +287,45 @@ public final class ModelConverter {
             for(String k:vars.keySet()){List<Map<String,Integer>> next=new ArrayList<>();TreeSet<Integer> values=choices.get(k);if(values==null)continue;for(Map<String,Integer> a:o)for(int n:values){Map<String,Integer>b=new LinkedHashMap<>(a);b.put(k,n);next.add(b);check(next.size()<=32,"款式组合超过 32；请关闭枚举或简化变量");}o=next;}return o;
         }
     }
-    /** Integer arithmetic and conditions; unknown tokens fail instead of guessing. */
+    // Parse through migoto/expr.hpp, just like the live command lists. Only
+    // literal expressions retain their result across assignments.
     static final class Expr {
-        final String s;final Map<String,Integer> vars;int p;
-        Expr(String s,Map<String,Integer> v){this.s=lower(s);vars=v;}
-        void ws(){while(p<s.length()&&Character.isWhitespace(s.charAt(p)))p++;}
-        boolean take(String a){ws();if(s.startsWith(a,p)){p+=a.length();return true;}return false;}
-        long eval(){long v=or();ws();check(p==s.length(),"不支持的表达式："+s);return v;}
-        long or(){long a=and();while(take("||")){long b=and();a=(a!=0||b!=0)?1:0;}return a;}
-        long and(){long a=compare();while(take("&&")){long b=compare();a=(a!=0&&b!=0)?1:0;}return a;}
-        long compare(){long a=add();while(true){if(take("==="))a=a==add()?1:0;else if(take("!=="))a=a!=add()?1:0;else if(take("=="))a=a==add()?1:0;else if(take("!="))a=a!=add()?1:0;else if(take("<="))a=a<=add()?1:0;else if(take(">="))a=a>=add()?1:0;else if(take("<"))a=a<add()?1:0;else if(take(">"))a=a>add()?1:0;else return a;}}
-        long add(){long a=mul();while(true){if(take("+"))a+=mul();else if(take("-"))a-=mul();else return a;}}
-        long mul(){long a=atom();while(true){if(take("**")){long b=atom();check(b>=0&&b<63,"幂次越界");long r=1;for(long k=0;k<b;k++)r*=a;a=r;}else if(take("*"))a*=atom();else if(take("//")){long b=atom();check(b!=0,"除零");a=Math.floorDiv(a,b);}else if(take("/")){long b=atom();check(b!=0,"除零");a/=b;}else if(take("%")){long b=atom();check(b!=0,"除零");a%=b;}else return a;}}
-        long atom(){if(take("!"))return atom()==0?1:0;if(take("-"))return -atom();if(take("+"))return atom();if(take("(")){long v=or();check(take(")"),"缺少右括号");return v;}ws();int start=p;
-            if(p<s.length()&&s.charAt(p)=='$'){
-                p++;
-                while(p<s.length()&&(Character.isLetterOrDigit(s.charAt(p))||s.charAt(p)=='_'||s.charAt(p)=='\\'||s.charAt(p)=='.'))p++;
-                String k=s.substring(start,p);check(vars.containsKey(k),"未知变量："+k);return vars.get(k);}
-            while(p<s.length()&&Character.isDigit(s.charAt(p)))p++;check(p>start,"不支持的表达式："+s);return Long.parseLong(s.substring(start,p));}
+        final String source;
+        final byte[] code;
+        final String[] inputs;
+        final Map<String,Integer> vars;
+        final float constant;
+        Expr(String expression,Map<String,Integer> vars){
+            this.vars=vars;
+            source=lower(expression.trim());
+            code=text(source);
+            try{
+                byte[][] dependencies=ConversionIO.expressionInputs(code);
+                inputs=new String[dependencies.length];
+                for(int i=0;i<inputs.length;i++)inputs[i]=new String(dependencies[i],StandardCharsets.UTF_8);
+            }catch(IllegalArgumentException invalid){
+                throw new IllegalArgumentException("不支持的表达式："+source,invalid);
+            }
+            constant=inputs.length==0?evaluate(new float[0]):0;
+        }
+        private float evaluate(float[] values){
+            try{return ConversionIO.expressionValue(code,values);}
+            catch(IllegalArgumentException dynamic){
+                throw new IllegalArgumentException("表达式需要运行时状态："+source,dynamic);
+            }
+        }
+        float eval(){return eval(vars,Collections.emptyMap());}
+        float eval(Map<String,Integer> values,Map<String,Double> defaults){
+            if(inputs.length==0)return constant;
+            float[] data=new float[inputs.length];
+            for(int i=0;i<inputs.length;i++){
+                Number value=values.get(inputs[i]);
+                if(value==null)value=defaults.get(inputs[i]);
+                if(value==null)throw new IllegalArgumentException("未知变量："+inputs[i]);
+                data[i]=value.floatValue();
+            }
+            return evaluate(data);
+        }
     }
     static final class Resource {
         File file;int stride;String format;int colorSpace;
@@ -415,7 +449,11 @@ public final class ModelConverter {
         bindings.put(key,value);
     }
     /** A drawindexed argument: a number or an expression of the variables, as 3DMigoto takes them. */
-    private static int drawArgument(String text,Map<String,Integer> vars){long n=new Expr(text.trim(),vars).eval();check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);return (int)n;}
+    private static int drawArgument(Ini ini,String text,Map<String,Integer> vars){
+        double n=ini.evaluate(text,vars);
+        check(n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE,"drawindexed 参数越界："+text);
+        return (int)n;
+    }
     private static boolean indexedCommand(String key){
         return key.equals("drawindexed")||key.equals("drawindexedinstanced");
     }
@@ -435,7 +473,7 @@ public final class ModelConverter {
         String arg=text.trim();
         check(!arg.isEmpty(),"drawindexedinstanced 缺少实例参数");
         if(ini.resourceOnly&&!arg.matches("[+-]?[0-9]+"))return;
-        long value=new Expr(arg,vars).eval();
+        double value=ini.evaluate(arg,vars);
         check(value>=0&&value<=0xffffffffL,"drawindexedinstanced 实例范围");
     }
     private static void commands(Ini ini,Section s,Map<String,Integer> vars,Map<String,Resource> rs,Map<String,String> bindings,List<Draw> draws,String part,int depth){
@@ -453,7 +491,7 @@ public final class ModelConverter {
             if(k.startsWith("pre "))k=k.substring(4).trim();
             if(binding(k)||k.startsWith("resource")||k.matches("vs-t[0-9]+"))bindReference(rs,bindings,k,v);
             else if(k.equals("handling"))bindings.put(k,lower(v));
-            else if(texFxArgument(k)){int n=drawArgument(v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
+            else if(texFxArgument(k)){int n=drawArgument(ini,v,vars);check(n>=0||k.endsWith("_3"),"TexFx 绘制参数越界");bindings.put(k,Integer.toString(n));}
             else if(k.equals("run")){Section target=ini.run(v);if(target!=null)commands(ini,target,vars,rs,bindings,draws,part,depth+1);else if(MATERIAL_CALLS.containsKey(lower(v)))applyMaterial(bindings,MATERIAL_CALLS.get(lower(v)));
                 else if(texFxComponent(v)){componentDraw(bindings,draws,part);}}
             else if(indexedCommand(k)){
@@ -461,9 +499,9 @@ public final class ModelConverter {
                 boolean auto=v.equalsIgnoreCase("auto");
                 String[] f=v.split(",",-1);
                 check(auto||(instanced?f.length==5:f.length<=3),k+" 参数");
-                int count=auto?-1:drawArgument(f[0],vars);
-                int start=auto||f.length==1?0:drawArgument(f[instanced?2:1],vars);
-                int base=auto||f.length<3?0:drawArgument(f[instanced?3:2],vars);
+                int count=auto?-1:drawArgument(ini,f[0],vars);
+                int start=auto||f.length==1?0:drawArgument(ini,f[instanced?2:1],vars);
+                int base=auto||f.length<3?0:drawArgument(ini,f[instanced?3:2],vars);
                 check(count>=-1&&start>=0,k+" 索引范围");
                 if(instanced&&!auto){
                     check(count>=0,k+" 索引数量");

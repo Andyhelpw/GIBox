@@ -1,5 +1,6 @@
 // Converter bridge. All paths are explicit UTF-8 (JNI modified UTF-8 loses supplementary characters).
 #include "core.hpp"
+#include "migoto/expr.hpp"
 #include <jni.h>
 #include <array>
 #include <fstream>
@@ -8,6 +9,39 @@
 #include <android/imagedecoder.h>
 #endif
 namespace {
+// Packing can use declared variables, never an invented draw, clock, IniParam
+// or random sample. Use the same expression tree and FP32 operations as live INI.
+struct ImportContext final:migoto::StaticContext {
+ float keywordValue(const migoto::Keyword&) override{failed=true;return 0;}
+ float param(int,char) override{failed=true;return 0;}
+};
+struct Formula {
+ std::map<std::string,migoto::Var> inputs;
+ migoto::Expression expression;
+ explicit Formula(const std::string& source){
+  expression=migoto::parseExpression(source,[this](const std::string& key){return &inputs[key];},true);
+ }
+};
+Formula& formula(const std::string& source){
+ // AST variable references point into this thread's own map. Eviction and
+ // recompilation preserve lexical input order. No native handles cross JNI.
+ static thread_local std::map<std::string,std::unique_ptr<Formula>> cache;
+ static thread_local size_t bytes=0;
+ if(auto it=cache.find(source);it!=cache.end())return *it->second;
+ ms::require(!source.empty()&&source.size()<=16384,"INI 表达式长度无效");
+ // Bound recursive grouping and unary/operator chains on Android worker
+ // stacks before entering the parser. Long variable names cost no depth.
+ unsigned depth=0,operators=0;
+ for(char ch:source){
+  if(ch=='('){ms::require(++depth<=96,"INI 表达式嵌套过深");}
+  else if(ch==')'&&depth){--depth;}
+  else if(std::strchr("!~+-*/%<>=&^|",ch)&&++operators>512){throw std::invalid_argument("INI 表达式过长");}
+ }
+ if(cache.size()>=256||bytes+source.size()>32768){cache.clear();bytes=0;}
+ auto parsed=std::make_unique<Formula>(source);
+ bytes+=source.size();
+ return *cache.emplace(source,std::move(parsed)).first->second;
+}
 struct Blob;
 struct View {const uint8_t* data;size_t len;};
 extern "C" {
@@ -58,6 +92,47 @@ bool emit(void* opaque,const uint8_t* data,size_t count,const uint32_t* indices,
 }
 #define API extern "C" JNIEXPORT
 #define CONV(NAME) Java_com_gibox_tool_ConversionIO_##NAME
+API jobjectArray JNICALL CONV(expressionInputs)(JNIEnv* e,jclass,jbyteArray input){
+ try{
+  const auto& parsed=formula(path(e,input));
+  const auto type=e->FindClass("[B");
+  if(!type)return nullptr;
+  auto names=e->NewObjectArray(jsize(parsed.inputs.size()),type,nullptr);
+  if(!names)return nullptr;
+  jsize i=0;
+  for(const auto& item:parsed.inputs){
+   const auto& key=item.first;
+   auto name=e->NewByteArray(jsize(key.size()));
+   if(!name)return nullptr;
+   e->SetByteArrayRegion(name,0,jsize(key.size()),reinterpret_cast<const jbyte*>(key.data()));
+   e->SetObjectArrayElement(names,i++,name);
+   e->DeleteLocalRef(name);
+   if(e->ExceptionCheck())return nullptr;
+  }
+  return names;
+ }catch(const std::exception&){
+  if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),"Invalid INI expression");
+  return nullptr;
+ }
+}
+API jfloat JNICALL CONV(expressionValue)(JNIEnv* e,jclass,jbyteArray input,jfloatArray values){
+ try{
+  auto& parsed=formula(path(e,input));
+  ms::require(values&&size_t(e->GetArrayLength(values))==parsed.inputs.size(),"INI 表达式变量数量错误");
+  if(!parsed.inputs.empty()){
+   auto data=e->GetFloatArrayElements(values,nullptr);
+   if(!data)return 0;
+   size_t i=0;
+   for(auto& var:parsed.inputs)var.second.value=data[i++];
+   e->ReleaseFloatArrayElements(values,data,JNI_ABORT);
+  }
+  ImportContext context;
+  float result=0;
+  if(migoto::staticEvaluate(parsed.expression,context,result))return result;
+ }catch(const std::exception&){}
+ if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),"Non-static INI expression");
+ return 0;
+}
 API jint JNICALL CONV(pack)(JNIEnv* e,jclass,jobjectArray streams,jintArray params,jintArray remap,jobjectArray chunks,jintArray indices,jint offset){
  std::array<jint,15> a{};
  e->GetIntArrayRegion(params,0,a.size(),a.data());

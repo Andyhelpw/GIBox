@@ -97,6 +97,37 @@ public final class ConverterTest {
    ok(ci.choices.get("$variant").containsAll(Arrays.asList(2,3,4)),"a variable no key sets keeps its comparison values");}
   {Map<String,Integer> v=new HashMap<>();v.put("$dress",4);v.put("$a",2);
    ok(new ModelConverter.Expr("$dress!==4",v).eval()==0&&new ModelConverter.Expr("$dress !== 3",v).eval()==1&&new ModelConverter.Expr("$a===2",v).eval()==1&&new ModelConverter.Expr("-7//2",v).eval()==-4&&new ModelConverter.Expr("2**3+$a",v).eval()==10,"3DMigoto operators");}
+  {
+   Map<String,Integer> vars=new HashMap<>();vars.put("$mode",3);
+   ok(new ModelConverter.Expr("$mode / 2 > 1",vars).eval()==1,"fractional branch");
+   ok(new ModelConverter.Expr("2 ** 3 ** 2",vars).eval()==512,"right associative exponent");
+   ok(new ModelConverter.Expr("2 * 3 ** 2",vars).eval()==18,"exponent before product");
+   ok(new ModelConverter.Expr("2 == 1 < 2",vars).eval()==0,"comparison before equality");
+   ok(new ModelConverter.Expr("-0 === 0",vars).eval()==0,"bitwise equality");
+   ok(new ModelConverter.Expr("16777216 + 1 == 16777216",vars).eval()==1,"FP32 rounding");
+   ok(new ModelConverter.Expr("(0x10 >> 2) | 0b11",vars).eval()==7,"binary, hex and shift");
+   ok(new ModelConverter.Expr("frac(1.75) + abs(-.25)",vars).eval()==1,"math functions");
+   ModelConverter.Expr reusable=new ModelConverter.Expr("$mode + $mode",vars);
+   ok(reusable.eval()==6,"initial binding");vars.put("$mode",5);
+   ok(reusable.eval()==10,"refresh on each assignment");
+   ModelConverter.Expr ordered=new ModelConverter.Expr("$mode - $alpha * 2",vars);
+   vars.put("$alpha",2);ok(ordered.eval()==1,"lexical variable ordering");
+   for(int i=0;i<300;i++)ok(new ModelConverter.Expr("$mode + "+i,vars).eval()==5+i,"cache rotation");
+   vars.put("$alpha",3);
+   ok(ordered.eval()==-1,"recompile after cache eviction without stale bindings");
+   ModelConverter.Ini sample=new ModelConverter.Ini(src);
+   sample.numbers.put("$amount",.25);
+   ModelConverter.Section branch=new ModelConverter.Section("CommandListChoice");
+   Collections.addAll(branch.lines,"if $amount * 4 == 1","vb0 = ResourceA","else","vb0 = ResourceB","endif");
+   ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceA")),"fractional default");
+   vars.put("$amount",0);
+   ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceB")),"assignment overrides default");
+   for(String dynamic:new String[]{"time","frame_number","ps-t0","random(2)","x1","index_count","$missing"}){
+    boolean rejected=false;
+    try{new ModelConverter.Expr(dynamic,vars).eval();}catch(IllegalArgumentException expected){rejected=true;}
+    ok(rejected,"no guessed runtime operand "+dynamic);
+   }
+  }
   // 13 toggles, each in its own section: 8192 assignments in all, but 13 independent groups of 2, so every toggle is
   // offered. A Resource whose file depends on $tex ties $tex to the section that binds it ($b).
   {File wide=new File(root,"wide");wide.mkdirs();for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Index.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(wide,f).toPath());
