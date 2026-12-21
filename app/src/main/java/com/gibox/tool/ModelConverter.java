@@ -193,7 +193,7 @@ public final class ModelConverter {
                 sampledSlots|=slotReads.getOrDefault(name,0);
                 for(String line:sections.get(name).lines){
                     String[] a=kv(line);
-                    if(a!=null&&a[0].equals("run")){
+                    if(a!=null&&(a[0].equals("run")||a[0].equals("pre run"))){
                         String target=lower(a[1]);
                         if(target.startsWith("commandlist")&&sections.containsKey(target))pending.add(target);
                     }
@@ -368,6 +368,14 @@ public final class ModelConverter {
         if(key.startsWith("resource")&&source!=null&&!source.startsWith("resource")&&!unbound(source))return;
         assign(rs,bindings,key,source==null?"null":source);
     }
+    // Provider identity belongs to the override and logical stream, not the
+    // first file it happens to bind. Draw-local streams have no provider.
+    private static String providerId(String part,int kind){return kind+":"+lower(part);}
+    private static String providerKey(int kind){return "vertex-provider:"+kind;}
+    private static Map<String,String> alternatives(Ini ini,Draw draw,int kind){
+        String id=draw.bindings.get(providerKey(kind));
+        return id==null?Collections.emptyMap():ini.providerChoices.getOrDefault(id,Collections.emptyMap());
+    }
     private static String streamKey(int kind){return "vertex-stream:"+kind;}
     private static String streamName(int kind){return new String[]{"Position","Blend","Texcoord","Packed28"}[kind];}
     private static int streamKind(Resource r,String slot){
@@ -498,7 +506,8 @@ public final class ModelConverter {
     private static boolean declaresDraw(Ini ini,Section s,Set<String> visited){
         if(!visited.add(lower(s.name)))return false;
         for(String l:s.lines){String[] a=kv(l);if(a==null)continue;String command=a[0];
-            if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
+            if(command.startsWith("pre "))command=command.substring(4).trim();
+            else if(customShaderName(s.name))command=command.replaceFirst("^(?:pre|post)\\s+","");
             if(command.equals("drawindexed")||command.equals("drawindexedinstanced"))return true;if(command.equals("run")){Section target=ini.run(a[1]);if(target!=null&&declaresDraw(ini,target,visited))return true;if(target==null&&texFxComponent(a[1]))return true;}}
         return false;
     }
@@ -545,14 +554,23 @@ public final class ModelConverter {
             if(localStream(rs,d.bindings,kind)!=null){if(kind==3)return;continue;}
             LinkedHashMap<String,String> unique=new LinkedHashMap<>();
             List<String> details=new ArrayList<>();
+            String origin=null;
             for(Evaluated p:streamProviders(ini,d,kind,providers,rs)){
                 String value=p.bindings.get(streamKey(kind));
+                if(!ini.providerChoices.isEmpty()){
+                    String id=providerId(p.name,kind);
+                    if(origin!=null)check(ini.providerChoices.getOrDefault(origin,Collections.emptyMap()).equals(
+                        ini.providerChoices.getOrDefault(id,Collections.emptyMap())),
+                        "部件 "+d.part+" 的 "+streamName(kind)+" 顶点流有多个不同的动态来源");
+                    origin=id;
+                }
                 unique.put(identity(resource(rs,value)),value);
                 details.add("TextureOverride"+p.name+" -> "+value);
             }
             if(kind==3&&unique.isEmpty())continue;
             check(unique.size()==1,"部件 "+d.part+" 的 "+streamName(kind)+" 顶点流"+(unique.isEmpty()?"缺失":"有歧义")+"："+details);
             d.bindings.put(streamKey(kind),unique.values().iterator().next());
+            if(origin!=null)d.bindings.put(providerKey(kind),origin);
             if(kind==3)return;
         }
     }
@@ -584,7 +602,7 @@ public final class ModelConverter {
                         String field=streamKey(k),first=draw.bindings.get(field);
                         if(unbound(first))continue;
                         int bases=k==2&&ini.splitAttributes?1:rows.size();
-                        for(String next:new LinkedHashSet<>(ini.providerChoices.getOrDefault(lower(first),Collections.emptyMap()).values())){
+                        for(String next:new LinkedHashSet<>(alternatives(ini,draw,k).values())){
                             check(draws.size()+extra.size()+rows.size()-1+bases<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
                             for(int i=0;i<bases;i++){
                                 Draw copy=new Draw(draw.part,rows.get(i).bindings,draw.count,draw.start);
@@ -599,7 +617,7 @@ public final class ModelConverter {
                 Map<String,Draw> alternatives=new LinkedHashMap<>();
                 for(int k=0;k<3;k++){
                     String original=draw.bindings.get(streamKey(k));if(unbound(original))continue;
-                    for(Map.Entry<String,String> item:ini.providerChoices.getOrDefault(lower(original),Collections.emptyMap()).entrySet()){
+                    for(Map.Entry<String,String> item:alternatives(ini,draw,k).entrySet()){
                         Draw next=alternatives.computeIfAbsent(item.getKey(),branch->{
                             Draw copy=new Draw(draw.part,draw.bindings,draw.count,draw.start);
                             copy.base=draw.base;copy.hash=draw.hash;copy.issuer=draw.issuer;return copy;
@@ -757,12 +775,12 @@ public final class ModelConverter {
         for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")||lower(s.name).startsWith("resource"))conversionSections(ini,s,out);
         return out;}
     private static void conversionSections(Ini ini,Section s,Set<Section> out){if(!out.add(s))return;
-        for(String l:s.lines){String[] a=kv(l);if(a!=null&&a[0].equals("run")){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)conversionSections(ini,t,out);}}}
+        for(String l:s.lines){String[] a=kv(l);if(a!=null&&(a[0].equals("run")||a[0].equals("pre run"))){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)conversionSections(ini,t,out);}}}
     private static String condition(String line){String a=lower(line);return a.startsWith("if ")?a.substring(3):a.startsWith("else if ")?a.substring(8):a.startsWith("elseif ")?a.substring(7):null;}
     /** Variables an if / else if of one section reads, with the CommandLists it runs (this INI's own). */
     private static Set<String> sectionVars(Ini ini,Section s,Set<String> visited){Set<String> out=new HashSet<>();if(!visited.add(lower(s.name)))return out;
         for(String l:s.lines){String c=condition(l);if(c!=null){Matcher m=CONDITION_VAR.matcher(c);while(m.find())out.add(m.group());}
-            String[] a=kv(l);if(a!=null&&a[0].equals("run")){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)out.addAll(sectionVars(ini,t,visited));}}
+            String[] a=kv(l);if(a!=null&&(a[0].equals("run")||a[0].equals("pre run"))){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)out.addAll(sectionVars(ini,t,visited));}}
         return out;}
     /** Variables an if / else if of a drawing, CommandList or Resource section reads: the only ones that can change what is drawn. */
     static List<String> conditionVars(Ini ini){
@@ -1432,10 +1450,11 @@ public final class ModelConverter {
         ini.ordinarySkinCommands=ordinary;
         return ordinary;
     }
-    private static boolean providerSource(Ini ini,Map<String,Resource> resources,String name,Resource actual){
+    private static boolean providerSource(Ini ini,Map<String,Resource> resources,Evaluated provider,int kind,Resource actual){
+        String name=provider.bindings.get(streamKey(kind));
         if(unbound(name))return false;
         if(identity(actual).equals(identity(resource(resources,name))))return true;
-        for(String alternate:ini.providerChoices.getOrDefault(lower(name),Collections.emptyMap()).values())
+        for(String alternate:ini.providerChoices.getOrDefault(providerId(provider.name,kind),Collections.emptyMap()).values())
             if(identity(actual).equals(identity(resource(resources,alternate))))return true;
         return false;
     }
@@ -1443,9 +1462,8 @@ public final class ModelConverter {
         if(group.ambiguousSkin)return;
         Set<String> positions=new HashSet<>(),blends=new HashSet<>();
         for(Evaluated provider:providers){
-            String pos=provider.bindings.get(streamKey(0)),weight=provider.bindings.get(streamKey(1));
-            if(providerSource(ini,resources,pos,position))positions.add(provider.hash);
-            if(providerSource(ini,resources,weight,blend))blends.add(provider.hash);
+            if(providerSource(ini,resources,provider,0,position))positions.add(provider.hash);
+            if(providerSource(ini,resources,provider,1,blend))blends.add(provider.hash);
         }
         String[] stock=ini.pcSkin.get(draw.hash);
         if(stock!=null){
@@ -2668,7 +2686,7 @@ public final class ModelConverter {
                         List<Object> entry=Json.arr(fields.get(logical),logical,2,2);
                         String slot=(String)entry.get(1),bound=draw.bindings.get(slot),target=draw.bindings.get(streamKey(stream));
                         String initial=layout.firstDraw.get(draw.part).bindings.get(streamKey(stream));
-                        boolean alternative=initial!=null&&ini.providerChoices.getOrDefault(lower(initial),Collections.emptyMap()).containsValue(target);
+                        boolean alternative=alternatives(ini,draw,stream).containsValue(target);
                         check(Objects.equals(initial,target)||alternative||draw.part.equals(entry.get(0))&&Objects.equals(bound,target),
                             "动态顶点流的槽位或用途发生变化 "+draw.part+" "+slot);
                     }
@@ -3075,6 +3093,11 @@ public final class ModelConverter {
             }
             if(depth==0&&(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")))return false;
             String[] pair=kv(line);
+            // Explicit pre commands are part of the normal packing pass. Never
+            // fold a post command into a draw that precedes it.
+            if(pair!=null&&pair[0].startsWith("pre ")){
+                line=line.substring(4).trim();pair=kv(line);
+            }
             if(pair!=null&&pair[0].equals("run")){
                 String name=lower(pair[1]);
                 Section target=ini.sections.get(name);
@@ -3211,10 +3234,18 @@ public final class ModelConverter {
                 if(k.startsWith("local $")&&v.matches("ps-t[012]"))sampled.put(k.substring(6).trim(),v);
                 if(k.equals("hash")||k.startsWith("match_")||k.equals("handling")||k.equals("filter_index")||k.startsWith("drawindexed")){
                     packed.lines.add(line);
-                }else if(k.equals("ib")){
-                    if(!files.containsKey(v)||!assigned.add(k))return null;
-                    packed.lines.add(k+" = "+v);
-                }else if(k.matches("vb[0-9]+")){
+                }else if(k.equals("ib")||k.matches("vb[0-9]+")){
+                    // Keep the same point-in-time reference semantics for buffers
+                    // as for sampled images. A later update must not retarget a
+                    // saved view. A join with several files needs the branch packer.
+                    Set<String> refs=sources.bind(k,v,retainNull(a[1]));
+                    if(refs.size()!=1)return null;
+                    v=refs.iterator().next();
+                    if(k.equals("ib")){
+                        if(!files.containsKey(v)||!assigned.add(k))return null;
+                        packed.lines.add(k+" = "+v);
+                        continue;
+                    }
                     if(!files.containsKey(v)){
                         ini.compatibility.add("["+section.name+"] "+a[1]+" 由运行时生成，未确认几何身份时保留原版绘制");
                         continue;
@@ -3226,8 +3257,8 @@ public final class ModelConverter {
                         Evaluated provider=new Evaluated(ini,packed,ini.vars,files);
                         String initial=provider.bindings.get(streamKey(kind));
                         if(initial==null||!initial.equals(provider.bindings.get(k)))return null;
-                        String first=lower(initial).replaceFirst("^(?:ref|reference)\\s+","");
-                        Map<String,String> choices=ini.providerChoices.computeIfAbsent(first,x->new LinkedHashMap<>());
+                        String id=providerId(provider.name,kind);
+                        Map<String,String> choices=ini.providerChoices.computeIfAbsent(id,x->new LinkedHashMap<>());
                         if(choices.putIfAbsent(String.join(" && ",path),v)!=null)return null;
                     }
                 }else if(k.startsWith("resource")||k.matches("(?:ps|vs)-t[0-9]+")){
@@ -3270,7 +3301,7 @@ public final class ModelConverter {
             Section s=view.get(key);
             Evaluated e=new Evaluated(ini,s,ini.vars,files);
             if(e.draws.isEmpty())continue;
-            Draw d=e.draws.get(0);
+            Draw d=e.draws.get(0);d.hash=e.hash;
             if(localStream(files,d.bindings,0)==null&&streamProviders(ini,d,0,providers,files).stream()
                 .map(p->identity(resource(files,p.bindings.get(streamKey(0))))).distinct().count()>1){
                 log.append("[").append(s.name).append("] 仅匹配到 IB，无法确认配套蒙皮输入，保留游戏绘制\n");
@@ -3278,6 +3309,25 @@ public final class ModelConverter {
             }
         }
         return view;
+    }
+    // Local references are values, not links. Once their final read has
+    // passed, the file identities already captured in VB/IB/SRV slots survive.
+    // Keep public resources: a material CommandList can read them implicitly.
+    private static boolean scratchReference(String key){
+        return key.startsWith("resource")&&key.indexOf('\\')<0;
+    }
+    private static Set<Map<String,String>> joinedViews(GeometryBranch branch,Map<String,Integer> lastRead,int line){
+        Set<Map<String,String>> result=new LinkedHashSet<>();
+        for(Map<String,String> state:branch.exit){
+            Map<String,String> live=state;
+            for(String key:state.keySet()){
+                if(!scratchReference(key)||lastRead.getOrDefault(key,-1)>line)continue;
+                if(live==state)live=new LinkedHashMap<>(state);
+                live.remove(key);
+            }
+            result.add(live);
+        }
+        return result;
     }
     /** Collect explicit draw snapshots along branches without evaluating their conditions. */
     static Map<String,Section> runtimeGeometrySections(Ini ini,File src)throws Exception{
@@ -3327,13 +3377,23 @@ public final class ModelConverter {
             Set<Map<String,String>> bindings=Collections.singleton(Collections.emptyMap());
             Map<String,String> emitted=new LinkedHashMap<>();
             Map<String,Integer> vertexKinds=new HashMap<>();
-            for(String line:lines){String low=lower(line);
+            Map<String,Integer> lastRead=new HashMap<>();
+            for(int i=0;i<lines.size();i++){
+                String[] pair=kv(lines.get(i));
+                if(pair!=null){
+                    String source=bindingSource(pair[1]);
+                    if(scratchReference(source))lastRead.put(source,i);
+                }
+            }
+            for(int i=0;i<lines.size();i++){
+                String line=lines.get(i),low=lower(line);
                 if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
                 if(low.equals("endif")){
                     GeometryBranch branch=branches.poll();if(branch==null)return null;
                     branch.exit.addAll(bindings);if(!branch.otherwise)branch.exit.addAll(branch.entry);
-                    if(branch.exit.size()>MAX_RUNTIME_ROWS)return null;
-                    bindings=branch.exit;continue;
+                    bindings=joinedViews(branch,lastRead,i);
+                    if(bindings.size()>MAX_RUNTIME_ROWS)return null;
+                    continue;
                 }
                 if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
                     GeometryBranch branch=branches.peek();if(branch==null||branch.otherwise)return null;
@@ -3361,9 +3421,24 @@ public final class ModelConverter {
                         if(draw&&state.containsKey("ib")&&unbound(state.get("ib")))continue;
                         if(!state.keySet().containsAll(emitted.keySet()))return null;
                         for(Map.Entry<String,String> bind:state.entrySet()){
-                            if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
+                            String slot=bind.getKey(),value=bind.getValue();
+                            // The file bound at the draw is authoritative. Local
+                            // Resource names are scratch references, not slots.
+                            if(scratchReference(slot))continue;
+                            if(value.equals(emitted.get(slot)))continue;
+                            if(slot.startsWith("vb")||slot.equals("ib")){
+                                if(assets==null)assets=resources(ini,src,ini.vars);
+                                Resource file=assets.get(value);
+                                if(file==null)return null;
+                                if(!slot.equals("ib")){
+                                    int kind=streamKind(file,slot);
+                                    if(kind<0||kind>2||vertexKinds.getOrDefault(slot,kind)!=kind)return null;
+                                    vertexKinds.put(slot,kind);
+                                }
+                            }
+                            projection.lines.add(slot+" = "+value);
+                            emitted.put(slot,value);
                         }
-                        emitted.putAll(state);
                         projection.lines.add(line);
                         if(projection.lines.size()>MAX_PROJECTION_LINES)return null;
                     }
@@ -3372,18 +3447,11 @@ public final class ModelConverter {
                 }else if((provider&&(command.startsWith("resource")||command.matches("vb[0-9]+")))||
                          explicitDraw&&(command.equals("ib")||command.startsWith("resource")||command.matches("ps-t(?:[0123]|69|70)|vb[0-9]+"))){
                     String source=bindingSource(pair[1]);
-                    if(!source.matches("resource[^\\s]+|null|ps-t[0-3]"))return null;
+                    if(!source.matches("resource[^\\s]+|null|ps-t[0-3]|vb[0-9]+|ib"))return null;
                     conditionalGeometry|=conditional;
                     // shaderAssets collects effect masks. The runtime binds them per issued
                     // draw, so they must not multiply the packed geometry alternatives.
                     if(command.equals("ps-t69")||command.equals("ps-t70"))continue;
-                    if(!provider&&command.startsWith("vb")){
-                        if(unbound(source)||!source.startsWith("resource"))return null;
-                        if(assets==null)assets=resources(ini,src,ini.vars);
-                        int kind=streamKind(resource(assets,source),command);
-                        if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
-                        vertexKinds.put(command,kind);
-                    }
                     Set<Map<String,String>> next=new LinkedHashSet<>();
                     for(Map<String,String> state:bindings){
                         Map<String,String> updated=new LinkedHashMap<>(state);
@@ -3423,7 +3491,8 @@ public final class ModelConverter {
                 projection.lines.add(slot+" = "+first);
                 Map<String,String> choices=new LinkedHashMap<>();
                 for(String file:files)choices.put(file,file);
-                Map<String,String> prior=providerViews.putIfAbsent(first,choices);
+                String id=providerId(section.name.substring(15),kind);
+                Map<String,String> prior=providerViews.putIfAbsent(id,choices);
                 if(prior!=null&&!prior.equals(choices))return null;
             }
             projected.put(name,projection);
@@ -3449,8 +3518,8 @@ public final class ModelConverter {
             // Keep the complete rows for shaders/layers which address a packed
             // vertex ID themselves. Ordinary indexed consumers can rebase VB1.
             boolean uv=false;
-            for(Map.Entry<String,Map<String,String>> entry:providerViews.entrySet()){
-                if(!entry.getValue().isEmpty()&&texcoordStride(assets.get(entry.getKey()).stride)){uv=true;break;}
+            for(Map<String,String> choices:providerViews.values()){
+                if(!choices.isEmpty()&&texcoordStride(assets.get(choices.values().iterator().next()).stride)){uv=true;break;}
             }
             ini.splitAttributes=uv&&ini.rigidHashes.isEmpty()&&!usesCompute(ini)&&!callsShader(ini)&&ini.external.isEmpty()&&
                 ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
