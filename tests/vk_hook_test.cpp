@@ -19,6 +19,87 @@ extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
+static void blendOrderTrial(){
+ migoto::Section section;
+ for(const auto& line:std::vector<std::pair<std::string,std::string>>{
+    {"blend","ADD BLEND_FACTOR INV_BLEND_FACTOR"},{"blend_factor[0]","0.42"},
+    {"blend_factor[1]","0.42"},{"blend_factor[2]","0.42"},{"blend_factor[3]","1"}}){
+  section.lines.push_back({line.first,line.second,"","","",0,true});
+ }
+ customShader::Shader shader;
+ shader.state=customShader::parseState(section);
+ assert(constantSourceOver(shader));
+ shader.state.depthTouched=true;assert(!constantSourceOver(shader));
+ shader.state.depthTouched=false;shader.state.blendFactors[0]=1.f;assert(!constantSourceOver(shader));
+ const auto device=fake<VkDevice>(75201);
+ const auto cmd=fake<VkCommandBuffer>(75202);
+ auto& state=tintState();auto& dev=state.devices[device];
+ auto& bind=state.commands.try_emplace(cmd,device,TintCmd{}).first->second.second;
+ auto& tracker=T();
+ const uint64_t sets[2]{75203,75204};
+ tracker.descriptorLayout(75205,{},{{0,1}});
+ tracker.descriptorLayout(75206,{{0,0},{3,0}},{{0,1},{3,1}});
+ tracker.descriptorAllocated(sets[0],75207,75205);tracker.descriptorAllocated(sets[1],75207,75206);
+ auto uniforms=[&](uint32_t first){
+  const uint32_t values[2]{first,first+256};
+  tracker.bindDescriptors(gpuHandle(cmd),false,75208,0,sets,2,values,2);
+ };
+ const auto old=gpuCmdDrawIndexedIndirect.exchange(+[](VkCommandBuffer,VkBuffer,VkDeviceSize,uint32_t,uint32_t){});
+ TintDraw plan;plan.layout=fake<VkPipelineLayout>(75208);
+ plan.original=fake<VkDescriptorSet>(sets[0]);plan.originalPipeline=fake<VkPipeline>(75209);
+ plan.newVertex[0]=fake<VkBuffer>(75210);plan.newIndex=fake<VkBuffer>(75211);
+ plan.bindings=1;plan.skinUse={71,11};bind.vertex[0]=fake<VkBuffer>(75212);
+ auto& recipe=dev.shaders.originals[plan.originalPipeline];
+ recipe=std::make_shared<customShader::Graphics>();
+ auto layout=std::make_shared<customShader::PipelineLayout>();layout->sets.resize(2);
+ recipe->layout=layout;recipe->blends.resize(1);recipe->depthPresent=true;
+ recipe->depth.depthTestEnable=recipe->depth.depthWriteEnable=VK_TRUE;recipe->readOnlySceneShaders=true;
+ auto& pass=plan.draws.emplace_back();pass.range.count=12;pass.range.start=7;
+ const auto blend=fake<VkPipeline>(75213);
+ std::array<SkinGateSlot,16> args{};
+ auto page=std::make_shared<SkinGatePage>();page->gpu.buffer=fake<VkBuffer>(75214);page->mapped=args.data();
+ auto& recording=bind.skinGates;
+ auto reset=[&]{
+  args={};recording=std::make_unique<SkinGateRecording>();recording->catalog=dev.skinVersion;recording->page=page;
+ };
+ auto emit=[&](bool outer,bool gated){
+  pass.material=fake<VkDescriptorSet>(outer?75215:75216);
+  plan.constantBlend=outer;pass.shader.pipeline=outer?blend:VkPipeline{};
+  uniforms(outer?512:2048);
+  if(gated){
+   auto& gate=recording->gates.emplace_back();
+   gate.first=recording->entries;gate.instances={1,1};gate.revision=71;
+   args[gate.first]={3,1,0,0,0};args[gate.first+1]={12,0,7,0,0};
+   plan.gateBuffer=page->gpu.buffer;plan.gateOffset=gate.first*sizeof(SkinGateSlot);recording->entries+=2;
+  }
+  return planBlendOrder(cmd,plan,{15,outer?3u:1u},std::exchange(adjacentBlend,0));
+ };
+ reset();
+ assert(emit(true,false).indirect&&args[0][1]==1);
+ auto replay=emit(false,false);
+ assert(replay.replay==blend&&replay.before.offsets[0]==512&&replay.after.offsets[0]==2048);
+ assert(replay.before.offsets[1]==768&&replay.after.offsets[1]==2304);
+ assert(args[0][1]==0&&args[1]==(SkinGateSlot{12,1,7,0,0}));
+ reset();emit(true,false);plan.newOffsets[0]=4;
+ assert(!emit(false,false).replay&&args[0][1]==1);plan.newOffsets[0]=0;
+ reset();emit(true,false);tracker.descriptorAllocated(sets[1],75207,75206);
+ assert(!emit(false,false).replay&&args[0][1]==1);
+ reset();emit(true,false);pass.writesStorage=true;
+ assert(!emit(false,false).replay&&args[0][1]==1);pass.writesStorage=false;
+ reset();emit(true,true);assert(emit(false,true).replay==blend&&recording->pairs.size()==1);
+ for(unsigned mask=0;mask<4;++mask){
+  applySkinGate(*page,recording->gates[0],mask&1);applySkinGate(*page,recording->gates[1],mask&2);
+  resolveBlendPairs(*recording);
+  assert(args[0][1]==!(mask&1)&&args[2][1]==!(mask&2)&&args[3][1]==bool(mask&2));
+  assert(args[1][1]==(mask==1)&&args[4][1]==(mask==3));
+ }
+ recording->gates[1].revision++;resolveBlendPairs(*recording);
+ assert(args[1][1]&&!args[4][1]);
+ restoreSkinGate(cmd);assert(args[0][1]&&args[2][1]&&!args[1][1]&&!args[3][1]&&!args[4][1]);
+ tracker.descriptorPoolReset(75207);tracker.descriptorLayoutDestroyed(75205);tracker.descriptorLayoutDestroyed(75206);
+ state.commands.erase(cmd);state.devices.erase(device);gpuCmdDrawIndexedIndirect=old;
+ std::cout<<"Vulkan translucent siblings: PASS (dynamic offsets, geometry, descriptor generation, storage, pose gates and fallback)\n";
+}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
 static void proceduralPanelTrial(){
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
@@ -421,60 +502,6 @@ OpFunctionEnd
    if(effect==CompositionFallback){assert(!fragment.resources.count({2,paramsBinding}));}
   }
  };
- {
-  const auto checkCoverage=[&](std::string source,bool expected){
-   std::vector<uint32_t> original;
-   assert(validator.Assemble(source,&original)&&validator.Validate(original));
-   auto result=Patch(original,"main").preserveDiffuseCoverage();
-   if(!expected){assert(result.empty());return;}
-   assert(result.size()==original.size()&&validator.Validate(result));
-   size_t edits=0;
-   for(size_t i=0;i<result.size();++i)edits+=result[i]!=original[i];
-   assert(edits==1&&Patch(result,"main").preserveDiffuseCoverage().empty());
-  };
-  checkCoverage(fragment,true);
-  // The material can use the same alpha in another expression before
-  // testing coverage, including on the far side of a selection merge.
-  auto reread=fragment;
-  reread.insert(reread.find("%alphaPtr ="),R"spv(
-%before = OpAccessChain %channelPtr %pixel %c3
-%readOnly = OpLoad %float %before
-%scaled = OpFMul %float %readOnly %one
-OpSelectionMerge %end None
-OpBranchConditional %enabled %useColor %end
-%useColor = OpLabel
-OpBranch %end
-%end = OpLabel
-)spv");
-  checkCoverage(reread,true);
-  auto overwritten=reread;
-  overwritten.insert(overwritten.find("OpBranch %end"),"OpStore %before %zero\n");
-  checkCoverage(overwritten,false);
-  auto conditional=reread;
-  conditional.insert(conditional.find("OpBranch %end"),"OpStore %pixel %sample\n");
-  conditional.replace(conditional.find("OpStore %pixel %sample"),strlen("OpStore %pixel %sample"),"OpStore %pixel %black");
-  checkCoverage(conditional,false);
-  auto foreign=fragment;
-  foreign.replace(foreign.find("_MainTexAlphaCutoff"),19,"_OtherCutoff");
-  checkCoverage(foreign,false);
-  auto red=fragment;
-  red.replace(red.find("%pixel %c3"),10,"%pixel %c1");
-  checkCoverage(red,false);
-  auto reversed=fragment;
-  reversed.replace(reversed.find("%hidden %discard %visible"),25,"%hidden %visible %discard");
-  checkCoverage(reversed,false);
-  ms::vkhook::DiffuseCoverage image{16,16,ms::Bytes(16*16*4)};
-  for(unsigned i=0;i<256;i++)image.pixels[i*4]=uint8_t(32+i%160);
-  assert(!image.sparse());
-  image.pixels[3]=255;assert(image.sparse());
-  ms::VulkanSkinPayload mesh;mesh.vertices=1;mesh.attributes.resize(20);mesh.indices={0,0,0,0,0,0};
-  assert(!image.missingCoverage(mesh,{0,3}));
-  float u=0.5f;std::memcpy(mesh.attributes.data()+4,&u,4);
-  assert(image.missingCoverage(mesh,{0,3}));
-  mesh.indices[0]=1;assert(!image.missingCoverage(mesh,{0,3}));
-  for(unsigned i=0;i<128;i++)image.pixels[4*i+3]=255;
-  assert(!image.sparse());
- }
  patch(fragment,Bloom,cutoutChannel);
  // Native bloom stays linear. Opaque TexFx green is added after encoding.
  auto deferred=fragment;
@@ -6952,6 +6979,7 @@ int main(){
  proceduralPanelTrial();imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
+ blendOrderTrial();
  texFxOutlineLayerTrial();
  texFxCompositionRecordingTrial();
  texFxTransparencySpanTrial();

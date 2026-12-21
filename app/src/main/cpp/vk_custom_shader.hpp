@@ -438,7 +438,6 @@ struct Shader {
  std::string reason;
  unsigned regexEffect=0;
  bool guardedCoverage=false;
- bool preserveDiffuseCoverage=false;
  bool boundedTextLayout=false;
  bool cpuText=false;
  std::shared_ptr<const offset::Spec> offsetPatch{};
@@ -1372,17 +1371,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   for(unsigned i=0;i<2;i++){
    const auto& original=game.stages[i];
    const auto* replacement=i?fragment:vertex;
-   const auto& input=(replacement?replacement:original.module.get())->code;
-   std::vector<uint32_t> covered;
-   if(i==1&&stack.size()==1&&stack.front()->preserveDiffuseCoverage){
-    require(!replacement&&!vertex&&!target&&!geometry&&!regexEffect&&!samples.alphaToCoverageEnable&&
-            !blend.logicOpEnable&&!blends.empty()&&
-            std::none_of(blends.begin(),blends.end(),[](const auto& b){return b.blendEnable;}),
-            "仅在原生不透明材质中处理稀疏 Alpha");
-    covered=regex::Patch(input,original.entry).preserveDiffuseCoverage();
-    require(!covered.empty(),"未验证主贴图 Alpha 裁切分支");
-   }
-   const auto& code=covered.empty()?input:covered;
+   const auto& code=(replacement?replacement:original.module.get())->code;
    if(code.empty())throw std::runtime_error("缺少原版 SPIR-V");
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();

@@ -451,7 +451,11 @@ void resourceOnCmdClearColorImage(VkCommandBuffer c,VkImage i,VkImageLayout l,co
  gpuCmdClearColorImage.load()(c,i,l,v,n,p);
 }
 void trackExecutedResources(VkCommandBuffer c,uint32_t n,const VkCommandBuffer* p);
+// A candidate lives for at most one adjacent indexed call on this recording
+// thread. A command buffer switch or another renderer operation cancels it.
+thread_local uint64_t adjacentBlend=0;
 void resourceOnCmdExecuteCommands(VkCommandBuffer c,uint32_t n,const VkCommandBuffer* p){
+ adjacentBlend=0;
  if(T().gpuBuffersEnabled()&&p)for(uint32_t i=0;i<n;i++)T().executeCommands(gpuHandle(c),gpuHandle(p[i]));
  if((T().hotReload||T().renderTextures)&&n&&p){trackExecutedResources(c,n,p);}
  gpuCmdExecuteCommands.load()(c,n,p);
@@ -665,9 +669,27 @@ struct SkinGate {
  ms::vkcap::SkinHostReject hostReject=ms::vkcap::SkinHostReject::Untracked;
 };
 std::atomic<size_t> activeSkinGateRecordings{0};
+struct BlendPair {size_t outer,solid,late;bool moved=false;};
+struct BlendCandidate {
+ uint64_t token=0;
+ unsigned profile=0,slot=0,bindings=0;
+ VkPipeline native{},blend{};
+ VkPipelineLayout layout{};
+ VkDescriptorSet material{};
+ ms::vkcap::Tracker::DrawUniforms uniforms{};
+ std::array<VkBuffer,maxSkinVertexBindings> vertices{};
+ std::array<VkDeviceSize,maxSkinVertexBindings> offsets{};
+ VkBuffer index{},source{};
+ VkIndexType type{};
+ std::pair<uint64_t,uint64_t> pose{};
+ size_t first=0,gate=0;
+ bool gated=false;
+};
 struct SkinGateRecording {
  std::shared_ptr<SkinGatePage> page;
  std::vector<SkinGate> gates;
+ std::vector<BlendPair> pairs;
+ std::unique_ptr<BlendCandidate> outer;
  size_t entries=0;
  uint64_t catalog=0;
  bool submitted=false;
@@ -1520,7 +1542,7 @@ struct SkinGatePage {
  void* mapped=nullptr;
 };
 struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;
- std::vector<std::string> resourceKeys{};SkinVertices vertices{};uint32_t attributeShift=0;bool sparseDiffuse=false;};
+ std::vector<std::string> resourceKeys{};SkinVertices vertices{};uint32_t attributeShift=0;};
 struct SkinLogicPass {
  const ms::LogicSpec::Pass* pass=nullptr;
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
@@ -1641,7 +1663,7 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  if(const auto exact=route.drawRows.find(key);exact!=route.drawRows.end()){
   if(!exact->second)return {};
   const auto& row=draws[*exact->second];
-  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse};
+  return SharedSkinDraw{row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
  }
  if(!route.streams.empty()){
   if(const auto parts=packedStreams(key)){
@@ -1667,7 +1689,7 @@ std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::stri
  for(const auto& entry:found->second){
   if(range.start<entry.source.start||uint64_t(range.start)+range.count>uint64_t(entry.source.start)+entry.source.count)continue;
   const auto& row=draws[entry.row];
-  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse};
+  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv,{},row.vertices,row.attributeShift};
   if(selected&&(!samePackedRange(*selected,candidate)||selected->attributeShift!=candidate.attributeShift))return {};
   selected=std::move(candidate);
  }
@@ -2082,7 +2104,6 @@ struct ShaderPipelines {
   customShader::Variant variant;
   uint64_t used=0;
   bool done=false;
-  bool coverageReported=false;
   using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout,VkBufferView,VkDeviceSize,uint64_t>,customShader::maxExtraDescriptors>;
   std::map<Values,TintSet::Cache> descriptors{};
  };
@@ -2137,6 +2158,7 @@ struct ShaderPipelines {
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
  std::set<std::tuple<VkPipeline,unsigned,std::string>> regexReports;
  std::set<std::tuple<VkPipeline,unsigned,uint32_t,unsigned>> regexDrawReports;
+ std::set<std::tuple<VkPipeline,unsigned,unsigned,std::string_view>> blendReports;
  std::map<Key,Cached> cached;
  std::deque<Request> pending;
  std::future<Result> running;
@@ -5149,6 +5171,23 @@ void applySkinGate(const SkinGatePage& page,SkinGate& gate,bool replacement){
               &instances,sizeof(instances));
  }
 }
+void setBlendInstances(SkinGatePage& page,size_t index,uint32_t count){
+ auto* bytes=static_cast<uint8_t*>(page.mapped);
+ std::memcpy(bytes+index*sizeof(VkDrawIndexedIndirectCommand)+offsetof(VkDrawIndexedIndirectCommand,instanceCount),&count,sizeof(count));
+}
+// Resolve only after the ordinary skin gates. If either producer is missing,
+// its partner must retain its own native fallback and original draw position.
+void resolveBlendPairs(SkinGateRecording& recording){
+ for(auto& pair:recording.pairs){
+  const auto& a=recording.gates[pair.outer];
+  const auto& b=recording.gates[pair.solid];
+  const bool move=a.replacement&&b.replacement&&a.revision&&a.revision==b.revision&&
+                  a.current==b.current&&a.meshVersion==b.meshVersion&&a.profile==b.profile;
+  pair.moved=move;
+  setBlendInstances(*recording.page,a.first+1,a.replacement&&!move?a.instances[1]:0);
+  setBlendInstances(*recording.page,pair.late,move?a.instances[1]:0);
+ }
+}
 void restoreSkinGate(VkCommandBuffer command){
  if(!activeSkinGateRecordings.load(std::memory_order_relaxed))return;
  tintObserve([&](auto& state){
@@ -5157,6 +5196,7 @@ void restoreSkinGate(VkCommandBuffer command){
   const auto& recording=found->second.second.skinGates;
   if(!recording||recording->submitted)return;
   for(auto& gate:recording->gates)applySkinGate(*recording->page,gate,false);
+  resolveBlendPairs(*recording);
  });
 }
 // Timestamp availability only proves progress up to the submit which
@@ -5199,6 +5239,7 @@ void resolveSkinSubmission(VkQueue queue,const std::vector<SkinSubmitCommand>& b
     });
     applySkinGate(*recording->page,gate,valid);
    }
+   resolveBlendPairs(*recording);
   }
  });
 }
@@ -5447,6 +5488,15 @@ void reportSkinRange(TintDevice& dev,unsigned profile,unsigned slot,uint32_t fir
                       " packed="+(ranges.empty()?"none":ranges)+" vertices="+std::to_string(use.mesh->vertices)+
                       " src_stride="+std::to_string(use.mesh->attributeStride)+" vb1_stride="+std::to_string(stride));
 }
+// Called with the device lock held. Diagnostics are bounded and never a
+// prerequisite for recording, submitting or restoring either draw.
+void reportBlendOrder(TintDevice& device,VkPipeline pipeline,unsigned profile,unsigned slot,const char* event){
+ if(!T().inspectShaders)return;
+ auto& seen=device.shaders.blendReports;
+ if(seen.size()>=256||!seen.emplace(pipeline,profile,slot,event).second)return;
+ T().noteTextureEvent("vulkan-blend-order","profile="+std::to_string(profile)+" slot="+std::to_string(slot)+
+                      " pipeline="+std::to_string(gpuHandle(pipeline))+" "+event);
+}
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinSubmitStamp stamp){
  if(T().gpuBuffersEnabled()){
   std::vector<ms::vkcap::VertexObservation> observations;
@@ -5482,6 +5532,10 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
   }
   if(auto& recording=it->second.second.skinGates;recording&&!recording->submitted){
    recording->submitted=true;
+   if(T().inspectShaders)for(const auto& pair:recording->pairs){
+    const auto& outer=recording->gates[pair.outer];
+    reportBlendOrder(dev,{},outer.profile,outer.slot,pair.moved?"submitted solid-first":"submitted original-order");
+   }
    for(const auto& gate:recording->gates){
     if(gate.replacement){
      T().skinCrossDraws.fetch_add(1,std::memory_order_relaxed);
@@ -5887,6 +5941,7 @@ void invalidateSceneImageWrite(VkCommandBuffer command,VkImage image){
  });
 }
 void invalidateSceneCommands(VkCommandBuffer command,bool anyScope=false){
+ adjacentBlend=0;
  if(!pendingCompositionRecordings.load(std::memory_order_relaxed))return;
  tintObserve([&](auto& state){
   const auto found=state.commands.find(command);
@@ -6041,6 +6096,7 @@ void requestDeferredObservation(TintDevice& device,TintCmd& command,bool transpa
  device.nextDeferredProbe=device.upload.clock+120;
 }
 VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo* p,VkSubpassContents contents,bool legacy=true){
+ adjacentBlend=0;
  VkRenderPass replacement{};
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
@@ -6062,6 +6118,7 @@ VkRenderPass captureAttachmentPass(VkCommandBuffer c,const VkRenderPassBeginInfo
  return replacement;
 }
 void advanceAttachmentPass(VkCommandBuffer c,VkSubpassContents contents){
+ adjacentBlend=0;
  tintObserve([&](auto& s){
   const auto found=s.commands.find(c);if(found==s.commands.end())return;
   auto& command=found->second.second;
@@ -6083,6 +6140,7 @@ void resourceOnCmdNextSubpass(VkCommandBuffer c,VkSubpassContents contents){
  gpuCmdNextSubpass.load()(c,contents);advanceAttachmentPass(c,contents);
 }
 void resourceOnCmdEndRenderPass(VkCommandBuffer c){
+ adjacentBlend=0;
  gpuCmdEndRenderPass.load()(c);
  VkRenderPassBeginInfo finish{};
  tintObserve([&](auto& s){
@@ -6112,10 +6170,12 @@ void conditionalAttachmentPass(VkCommandBuffer c,bool active){
  });
 }
 void resourceOnCmdBeginConditionalRenderingEXT(VkCommandBuffer command,const VkConditionalRenderingBeginInfoEXT* info){
+ adjacentBlend=0;
  gpuCmdBeginConditionalRenderingEXT.load()(command,info);
  conditionalAttachmentPass(command,true);
 }
 void resourceOnCmdEndConditionalRenderingEXT(VkCommandBuffer command){
+ adjacentBlend=0;
  gpuCmdEndConditionalRenderingEXT.load()(command);
  conditionalAttachmentPass(command,false);
 }
@@ -6135,12 +6195,15 @@ void captureAttachmentQuery(VkCommandBuffer command,bool begin,VkQueryPool pool=
  });
 }
 void resourceOnCmdBeginQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query,VkQueryControlFlags flags){
+ adjacentBlend=0;
  gpuCmdBeginQuery.load()(command,pool,query,flags);captureAttachmentQuery(command,true);
 }
 void resourceOnCmdEndQuery(VkCommandBuffer command,VkQueryPool pool,uint32_t query){
+ adjacentBlend=0;
  gpuCmdEndQuery.load()(command,pool,query);captureAttachmentQuery(command,false,pool,query);
 }
 void resourceOnCmdSetStencilReference(VkCommandBuffer command,VkStencilFaceFlags faces,uint32_t reference){
+ adjacentBlend=0;
  gpuCmdSetStencilReference.load()(command,faces,reference);
  if(!deferredDrawScopes.load(std::memory_order_relaxed))return;
  tintObserve([&](auto& state){
@@ -6161,17 +6224,21 @@ void rememberSceneScissor(VkCommandBuffer command,const VkRect2D* scissor){
  });
 }
 void resourceOnCmdSetScissor(VkCommandBuffer command,uint32_t first,uint32_t count,const VkRect2D* scissors){
+ adjacentBlend=0;
  gpuCmdSetScissor.load()(command,first,count,scissors);
  if(!first&&count){rememberSceneScissor(command,scissors);}
 }
 void resourceOnCmdSetScissorWithCount(VkCommandBuffer command,uint32_t count,const VkRect2D* scissors){
+ adjacentBlend=0;
  gpuCmdSetScissorWithCount.load()(command,count,scissors);rememberSceneScissor(command,nullptr);
 }
 void resourceOnCmdSetScissorWithCountEXT(VkCommandBuffer command,uint32_t count,const VkRect2D* scissors){
+ adjacentBlend=0;
  gpuCmdSetScissorWithCountEXT.load()(command,count,scissors);rememberSceneScissor(command,nullptr);
 }
 template<size_t Slot>
 void resourceOnCmdSetFragmentRate(VkCommandBuffer command,const VkExtent2D* size,const VkFragmentShadingRateCombinerOpKHR* combiners){
+ adjacentBlend=0;
  const auto original=fragmentRateEntries[Slot].load(std::memory_order_acquire);
  original(command,size,combiners);
  tintObserve([&](auto& state){
@@ -6920,6 +6987,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
  });
 }
 void rememberViewports(VkCommandBuffer command,uint32_t first,uint32_t n,const VkViewport* viewports,PFN_vkCmdSetViewportWithCount setter){
+ adjacentBlend=0;
  const bool all=trackShaderViewports.load(std::memory_order_relaxed);
  if(!all&&!deferredDrawScopes.load(std::memory_order_relaxed))return;
  tintObserve([&](auto& state){
@@ -8549,6 +8617,7 @@ struct DeferredNativeCall {
  }
 };
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance){
+ adjacentBlend=0;
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(T().inspectResources)T().observeResources(gpuHandle(c),false);
  const ms::vkcap::RenderDraw draw{false,n,i,first,instance,0};
@@ -9924,15 +9993,6 @@ bool texFxOutline(TintDevice& device,VkPipeline pipeline){
   }
  }
  return *source.texFxOutline;
-}
-const customShader::ShaderPtr& diffuseCoverageShader(){
- static const customShader::ShaderPtr value=[]{
-  auto shader=std::make_shared<customShader::Shader>();
-  shader->version=nextShaderVersion.fetch_add(1,std::memory_order_relaxed);
-  shader->preserveDiffuseCoverage=true;
-  return shader;
- }();
- return value;
 }
 const customShader::ShaderPtr& regexShader(unsigned effect,bool guarded=false){
  const auto definitions=[](bool withGuard){
@@ -14720,6 +14780,7 @@ bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw
  return planned&&executeTextureDraw(command,draw,*planned);
 }
 void resourceBatchedDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
+ adjacentBlend=0;
  if(!draw.hasWork()){recordRenderDraw(command,draw);return;}
  invalidateSceneCommands(command);
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
@@ -14750,7 +14811,7 @@ struct TintDraw {
  int32_t vertexBase=0;
  SkinVertices deformSpan{};
  migoto::BufferRef deformInput{};
- bool repeatableDeform=false;
+ bool repeatableDeform=false,constantBlend=false;
  VkBuffer oldIndex{},newIndex{};VkDeviceSize oldIndexOffset=0;VkIndexType oldIndexType=VK_INDEX_TYPE_UINT16,newIndexType=VK_INDEX_TYPE_UINT16;
  VkDeviceSize oldIndexSize=VK_WHOLE_SIZE;BindIndexRange oldIndexRange=nullptr;
  ms::Submesh slot{};bool skip=false,overlayUsed=false;unsigned textures=0;
@@ -15009,8 +15070,7 @@ bool prepareBranchEffects(VkDevice logical,TintDevice& dev,TintCmd& cmd,TintDraw
  }
  return ready;
 }
-bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& plan,
-                     const migoto::DrawArguments& caller,unsigned profile,unsigned slot=~0u){
+bool ensureSkinGatePage(VkDevice device,TintDevice& dev,TintCmd& state){
  if(!state.skinGates){
   auto available=std::find_if(dev.skinGatePages.begin(),dev.skinGatePages.end(),[](const auto& page){return page.use_count()==1;});
   if(available==dev.skinGatePages.end()){
@@ -15028,6 +15088,128 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
   state.skinGates->page=*available;
   state.skinGates->catalog=dev.skinVersion;
  }
+ return true;
+}
+// Only reorder a state-only, fractional source-over blend. INI commands,
+// texture lookups and animation decisions remain in their original order.
+bool constantSourceOver(const customShader::Shader& shader){
+ const auto& s=shader.state;
+ if(shader.vertex||shader.fragment||shader.compute||shader.geometry||shader.disabledStages||
+    shader.regexEffect||shader.offsetPatch||s.depthTouched||s.rasterTouched||s.topology||
+    s.sampleMask||s.coverage||!s.blendTouched)return false;
+ for(unsigned i=0;i<3;i++){
+  const auto factor=s.blendFactors[i];
+  if(!factor||!(*factor>0&&*factor<1)||factor!=s.blendFactors[0])return false;
+ }
+ const auto& b=s.blend.front();
+ return !b.disable&&!b.mask&&!b.alpha&&b.color&&b.color->op==VK_BLEND_OP_ADD&&
+        b.color->src==VK_BLEND_FACTOR_CONSTANT_COLOR&&b.color->dst==VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+}
+bool plainSkinPass(const TintDraw& plan){
+ if(!plan.bindings||!plan.newIndex||!plan.original||!plan.layout||!plan.originalPipeline||
+    plan.draws.size()!=1||plan.originalAfter||plan.restoreCompute||!plan.attachments.empty()||
+    plan.callerShader.pipeline||plan.overlayUsed||plan.layerVotes||plan.deformInput)return false;
+ const auto& pass=plan.draws.front();
+ return pass.instances.packedGeometry()&&pass.instances.count==1&&!pass.instances.first&&
+        pass.range.count&&pass.material&&!pass.dispatch&&!pass.parameters&&!pass.parameterScope&&
+        !pass.layerCall&&!pass.writesStorage&&pass.viewports.original.empty()&&pass.vertices.empty()&&
+        !pass.shader.transparency&&!pass.shader.descriptor.replacement&&bool(pass.shader.pipeline)==plan.constantBlend;
+}
+bool compatibleSolid(const BlendCandidate& outer,const BlendCandidate& solid){
+ return outer.profile==solid.profile&&outer.slot!=solid.slot&&outer.native==solid.native&&
+        outer.layout==solid.layout&&outer.bindings==solid.bindings&&outer.vertices==solid.vertices&&
+        outer.offsets==solid.offsets&&outer.source==solid.source&&outer.index==solid.index&&outer.type==solid.type&&
+        outer.uniforms.handle==solid.uniforms.handle&&outer.uniforms.generation==solid.uniforms.generation&&
+        outer.uniforms.version==solid.uniforms.version&&outer.uniforms.count==solid.uniforms.count&&
+        outer.gated==solid.gated&&outer.pose.second==solid.pose.second&&
+        (outer.gated||(outer.pose.first&&outer.pose.first==solid.pose.first));
+}
+struct BlendOrder {
+ VkBuffer indirect{};
+ VkDeviceSize offset=0;
+ VkPipeline replay{};
+ VkDescriptorSet material{};
+ ms::vkcap::Tracker::DrawUniforms before{},after{};
+};
+BlendOrder planBlendOrder(VkCommandBuffer command,const TintDraw& plan,ms::vkcap::SkinHit hit,uint64_t previous){
+ BlendOrder result;
+ const bool eligible=gpuCmdDrawIndexedIndirect.load()&&plainSkinPass(plan);
+ const auto uniforms=eligible?T().drawUniforms(gpuHandle(command),gpuHandle(plan.layout),gpuHandle(plan.original)):std::nullopt;
+ if(!uniforms&&!T().inspectShaders)return result;
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end())return;
+  auto& cmd=at->second.second;
+  auto& dev=state.devices.at(at->second.first);
+  auto report=[&](const char* event){reportBlendOrder(dev,plan.originalPipeline,hit.profile,hit.slot,event);};
+  if(!uniforms)return report(eligible?"descriptor snapshot unavailable":"complex draw");
+  if(cmd.conditionalRendering||cmd.openQueries||cmd.queryStateUnknown||dev.transformFeedback)return report("query or feedback");
+  const auto source=dev.shaders.originals.find(plan.originalPipeline);
+  if(source==dev.shaders.originals.end())return report("unknown pipeline");
+  auto& recipe=*source->second;
+  if(!recipe.layout||recipe.layout->sets.size()!=2||!recipe.layout->push.empty()||
+     !recipe.depthPresent||!recipe.depth.depthTestEnable||recipe.blends.empty()||recipe.blends.front().blendEnable||
+     recipe.blend.logicOpEnable||!readOnlySceneShaders(recipe))return report("incompatible native state");
+  for(const auto dynamic:recipe.dynamicStates){
+   if(dynamic==VK_DYNAMIC_STATE_DEPTH_BIAS&&!recipe.raster.depthBiasEnable)continue;
+   if(dynamic==VK_DYNAMIC_STATE_DEPTH_BOUNDS&&!recipe.depth.depthBoundsTestEnable)continue;
+   if(dynamic==VK_DYNAMIC_STATE_LINE_WIDTH&&recipe.raster.polygonMode==VK_POLYGON_MODE_FILL&&
+      recipe.assembly.topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)continue;
+   if(dynamic!=VK_DYNAMIC_STATE_VIEWPORT&&dynamic!=VK_DYNAMIC_STATE_SCISSOR&&
+      dynamic!=VK_DYNAMIC_STATE_STENCIL_REFERENCE&&dynamic!=VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR&&
+      dynamic!=VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT&&dynamic!=VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)return report("dynamic state");
+  }
+  if(!cmd.skinGates&&(!plan.constantBlend||!ensureSkinGatePage(at->second.first,dev,cmd)))return;
+  auto& recording=*cmd.skinGates;
+  if(recording.entries>=SkinGatePage::entries||recording.catalog!=dev.skinVersion||recording.submitted)return;
+  const auto& pass=plan.draws.front();
+  BlendCandidate current;
+  current.native=plan.originalPipeline;current.layout=plan.layout;current.profile=hit.profile;current.slot=hit.slot;
+  current.blend=pass.shader.pipeline;current.material=pass.material;current.uniforms=*uniforms;
+  current.vertices=plan.newVertex;current.offsets=plan.newOffsets;current.bindings=plan.bindings;
+  current.source=cmd.vertex[0];current.index=plan.newIndex;current.type=plan.newIndexType;
+  current.gated=bool(plan.gateBuffer);current.pose=plan.skinUse;
+  auto& page=*recording.page;
+  auto* args=static_cast<uint8_t*>(page.mapped);
+  constexpr auto stride=sizeof(VkDrawIndexedIndirectCommand);
+  if(current.gated){
+   if(recording.gates.empty()||page.gpu.buffer!=plan.gateBuffer)return;
+   current.gate=recording.gates.size()-1;
+   const auto& gate=recording.gates.back();
+   if(gate.first*stride!=plan.gateOffset||gate.instances.size()!=2||gate.instances[1]!=1)return;
+   current.first=gate.first+1;
+  }
+  if(plan.constantBlend){
+   static std::atomic<uint64_t> sequence{0};
+   if(!recording.outer)recording.outer=std::make_unique<BlendCandidate>();
+   if(!current.gated){
+    current.first=recording.entries++;
+    const VkDrawIndexedIndirectCommand early{pass.range.count,1,pass.range.start,plan.vertexBase,0};
+    std::memcpy(args+stride*current.first,&early,stride);
+    result.indirect=page.gpu.buffer;result.offset=stride*current.first;
+   }
+   current.token=sequence.fetch_add(1,std::memory_order_relaxed)+1;
+   *recording.outer=current;adjacentBlend=current.token;
+   return report("outer staged");
+  }
+  if(!recording.outer||recording.outer->token!=previous)return;
+  if(!compatibleSolid(*recording.outer,current))return report("unrelated sibling");
+  const auto& outer=*recording.outer;
+  const size_t late=recording.entries;
+  if(current.gated)recording.pairs.push_back({outer.gate,current.gate,late});
+  // The first command stays live unless a complete replay can be recorded.
+  // For cross-CB draws both arguments start disabled until queue submission.
+  std::memcpy(args+stride*late,args+stride*outer.first,stride);
+  ++recording.entries;
+  if(!current.gated)setBlendInstances(page,outer.first,0);
+  result={page.gpu.buffer,late*stride,outer.blend,outer.material,outer.uniforms,current.uniforms};
+  report(current.gated?"pair awaiting submit":"recorded solid-first");
+ });
+ return result;
+}
+bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& plan,
+                     const migoto::DrawArguments& caller,unsigned profile,unsigned slot=~0u){
+ if(!ensureSkinGatePage(device,dev,state))return false;
  auto& recording=*state.skinGates;
  if(recording.catalog!=dev.skinVersion||recording.submitted)return false;
  std::vector<BranchKernel*> kernels;
@@ -15485,8 +15667,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      reportSkinRange(d,shared.profile,shared.slot,shared.first,shared.count,packedSkinUse(plan),false,plan.attributeStride);
      plan.packedMesh.reset();
     }
+    plan.skinUse={drawnPose->revision,skinKey(shared.profile)};
     if(T().inspectShaders){
-     plan.skinUse={drawnPose->revision,skinKey(shared.profile)};
      plan.packedMesh=sharedSkins[shared.profile].mesh;
     }
    }
@@ -15779,7 +15961,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        reportSkinIni(pendingLogic,shared.profile,"实时 INI 绘制的几何、索引范围或材质没有可验证的转换记录");
        miss(SkinMiss::Logic);return;
       }
-      for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift,row.sparseDiffuse});}
+      for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv,{},row.vertices,row.attributeShift});}
      }
     }
     if(selection.deformed.buffer){
@@ -16041,27 +16223,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       if(!shader.pipeline&&!plan.attachments.empty())return;
       regexPlanned|=bool(shader.pipeline);
      }
-     // Retain the MOD and original pipeline while the optional variant
-     // builds, or when its native alpha test cannot be identified.
-     if(row.sparseDiffuse&&live&&set&&bindings[0]!=~0u&&!shader.pipeline&&!target&&states.empty()&&
-        instance.packedGeometry()&&!selection.deformed.buffer&&selection.slotMaterials.empty()&&
-        selection.texFxRequests.empty()&&(drawIndex>=selection.effects.size()||!selection.effects[drawIndex])&&
-        tintCmdBindPipeline.load()){
-      ShaderPipelines::Cached* cached=nullptr;
-      std::string reason;
-      shader.pipeline=queueShaderPipeline(d,state.pipeline,{diffuseCoverageShader()},reason,cached);
-      if(shader.pipeline)state.pinPipeline(shader.pipeline);
-      if(T().inspectShaders&&cached&&!cached->coverageReported&&cached->source){
-       cached->coverageReported=true;
-       const auto& fragment=cached->source->stages[1].module;
-       char key[80];
-       std::snprintf(key,sizeof key," slot=%u fragment=%08x pipeline=0x%llx ",unsigned(shared.slot),
-                     fragment?fragment->capturedHash.value_or(0):0u,(unsigned long long)gpuHandle(state.pipeline));
-       T().noteTextureEvent(shader.pipeline?"vulkan-skin-coverage":"vulkan-skin-coverage-skip",
-                            T().skinMods[shared.profile]+key+(shader.pipeline?"已规划稀疏 Alpha 裁切修正":reason));
-      }
-     }
      if(!shader.pipeline&&(target||!states.empty())){
+      plan.constantBlend=!target&&states.size()==1&&constantSourceOver(*states.front());
       ShaderPipelines::Cached* cached=nullptr;
       std::string reason;
       shader.pipeline=queueShaderPipeline(d,state.pipeline,std::move(states),reason,cached,target);
@@ -16220,6 +16383,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  auto draw=cmdDrawIndexed.load();
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
+ const uint64_t previousBlend=std::exchange(adjacentBlend,0);
  DeferredNativeCall scene{command};
  if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(command,render);}
  PublicPass observation(command,false);observation.draw(render);
@@ -16258,6 +16422,8 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   }
   if((active||plan.gateBuffer)&&(plan.callerShader.pipeline||plan.replacement||!plan.attachments.empty()||
              (shared&&((plan.bindings&&plan.slot.count)||!plan.draws.empty())))){
+   const auto order=shared&&(previousBlend||plan.constantBlend)&&(!texture||texture->passive())?
+    planBlendOrder(command,plan,shared,previousBlend):BlendOrder{};
    VkDeviceSize indirectOffset=plan.gateOffset;
    if(plan.gateBuffer){
     gpuCmdDrawIndexedIndirect.load()(command,plan.gateBuffer,indirectOffset,1,sizeof(VkDrawIndexedIndirectCommand));
@@ -16270,13 +16436,15 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
    };
    auto drawWithShader=[&](const RegexDraw& shader,const ms::vkcap::RenderDraw& requested){
     ms::vkcap::RenderDraw guarded;
-    if(plan.gateBuffer){
+    const bool staged=order.indirect&&!order.replay;
+    if(plan.gateBuffer||staged){
      using Indirect=ms::vkcap::NativeIndirectDraw;
      guarded.indexed=requested.indexed;
-     guarded.indirect={Indirect::Indirect,gpuHandle(plan.gateBuffer),indirectOffset,0,0,1,sizeof(VkDrawIndexedIndirectCommand)};
+     guarded.indirect={Indirect::Indirect,gpuHandle(staged?order.indirect:plan.gateBuffer),
+                       staged?order.offset:indirectOffset,0,0,1,sizeof(VkDrawIndexedIndirectCommand)};
      indirectOffset+=sizeof(VkDrawIndexedIndirectCommand);
     }
-    const auto& call=plan.gateBuffer?guarded:requested;
+    const auto& call=plan.gateBuffer||staged?guarded:requested;
     if(shader.transparency){recordTexFxDraw(command,call,*shader.transparency,[]{});}
     else if(shader.pipeline){recordRegexDraw(command,call,shader);}
     else{recordRenderDraw(command,call);}
@@ -16341,6 +16509,18 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       }else if(pass.instances.callerGeometry){drawWithShader(pass.shader,render);}
       else{drawWithShader(pass.shader,{true,pass.range.count,pass.instances.count,pass.range.start,pass.instances.first,plan.vertexBase});}
       pass.viewports.apply(command,false);
+      if(order.replay){
+       const auto uniforms=[&](const auto& snapshot){
+        const auto set=reinterpret_cast<VkDescriptorSet>(uintptr_t(snapshot.handle));
+        bind(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.layout,1,1,&set,snapshot.count,snapshot.offsets.data());
+       };
+       bindMaterial(order.material);uniforms(order.before);
+       const auto pipeline=tintCmdBindPipeline.load();
+       pipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,order.replay);
+       gpuCmdDrawIndexedIndirect.load()(command,order.indirect,order.offset,1,sizeof(VkDrawIndexedIndirectCommand));
+       pipeline(command,VK_PIPELINE_BIND_POINT_GRAPHICS,plan.originalPipeline);
+       uniforms(order.after);
+      }
       bindVertexOverrides(command,pass.vertices,false);
       if(pass.writesStorage)finishStorageDraw(command,*pass.parameterScope);
       if(pass.shader.report){
@@ -18785,60 +18965,6 @@ struct AnimationCatalogFrame {
  const AnimationFrame& frame;
  const std::shared_ptr<const LogicSpec>& logic;
 };
-// Inspect a small existing mip once at catalogue load, even when uploading
-// compressed pixels. The draw path never decodes or scans a texture.
-struct DiffuseCoverage {
- unsigned width=0,height=0;
- Bytes pixels;
- bool sparse()const{
-  if(width<16||height<16||pixels.size()!=uint64_t(width)*height*4)return false;
-  uint64_t alpha=0,colored=0;
-  unsigned peak=0,lo=255,hi=0;
-  for(size_t i=0;i<pixels.size();i+=4){
-   const unsigned value=std::max({pixels[i],pixels[i+1],pixels[i+2]});
-   alpha+=pixels[i+3];peak=std::max(peak,unsigned(pixels[i+3]));
-   colored+=value>16;lo=std::min(lo,value);hi=std::max(hi,value);
-  }
-  // A detailed, almost fully coloured atlas with small bright islands.
-  // Uniformly invisible resources and black cutout padding fail.
-  const auto n=uint64_t(width)*height;
-  return peak>=128&&alpha<n*4&&colored*16>=n*15&&hi-lo>=32;
- }
- bool missingCoverage(const VulkanSkinPayload& mesh,Submesh range)const{
-  if(!width||!height||pixels.size()!=uint64_t(width)*height*4||!range.count||mesh.attributeStride<12||
-     (mesh.indexBytes!=2&&mesh.indexBytes!=4)||
-     uint64_t(range.start)+range.count>mesh.indices.size()/mesh.indexBytes||
-     uint64_t(mesh.vertices)*mesh.attributeStride>mesh.attributes.size())return false;
-  const auto count=std::min(range.count,2048u);
-  uint64_t alpha=0;
-  for(uint32_t i=0;i<count;++i){
-   const auto index=range.start+uint64_t(i)*range.count/count;
-   uint32_t v=0;std::memcpy(&v,mesh.indices.data()+index*mesh.indexBytes,mesh.indexBytes);
-   if(v>=mesh.vertices)return false;
-   const auto* attr=mesh.attributes.data()+size_t(v)*mesh.attributeStride;
-   const float u=f32(attr+4),t=f32(attr+8);
-   if(!(u>=0&&u<=1&&t>=0&&t<=1))return false;
-   const auto x=std::min(unsigned(u*width),width-1),y=std::min(unsigned(t*height),height-1);
-   alpha+=pixels[(y*width+x)*4+3];
-  }
-  return alpha<uint64_t(count)*4;
- }
-};
-DiffuseCoverage probeCoverage(detail::Blob& blob,const TexRef& ref){
- auto w=ref.w,h=ref.h;
- uint64_t off=ref.off;
- for(unsigned level=0;level<ref.mips;++level){
-  const uint64_t bytes=uint64_t(w)*h*4;
-  if(off>blob.size()||bytes>blob.size()-off)return {};
-  if(std::max(w,h)<=64){
-   DiffuseCoverage result{w,h,blob.read(off,bytes)};
-   if(result.sparse())return result;
-   break;
-  }
-  off+=bytes;w=std::max(w/2,1u);h=std::max(h/2,1u);
- }
- return {};
-}
 bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const ModelFile& model,const std::string& dir,
                      const std::string& name,const std::string& persistFile,Catalog& catalog,size_t& budget,
                      std::map<std::pair<uint64_t,bool>,unsigned>* animationImages=nullptr,
@@ -18988,8 +19114,6 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    catalog.notes.push_back("Vulkan "+name+" 独立 TexFx 透明几何超过预加载预算，使用已转换的普通绘制");
   }
  }
- std::optional<detail::Blob> coverageBlob;
- std::map<uint64_t,DiffuseCoverage> coverage;
  for(size_t i=0;i<model.parts.size();i++){
   const auto& part=model.parts[i];const auto& explicitRules=summary.parts[i].sourceDraws;const auto& source=explicitRules.empty()?legacy:explicitRules;
   const auto profile=unsigned(catalog.skins.size()+skins.size());
@@ -19089,21 +19213,6 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
    auto row=packedDraw(draw.sub,draw.row.name,draw.when);
    row.resourceKeys=draw.resourceKeys;
    if(!skin.rigid){
-    const auto& mat=model.materials.at(draw.row.name);
-    if(skin.logic&&model.blobSize&&mat.mainRef.present()&&mat.lightRef.present()&&mat.mainRef.mips>1&&
-       !part.splitAttributes&&!mat.mainRef.linear(false)){
-     auto [probe,fresh]=coverage.try_emplace(mat.mainRef.off);
-     if(fresh){
-      try{
-       if(!coverageBlob)coverageBlob.emplace(dir+"/model.bin",model.blobSize,0,false);
-       probe->second=probeCoverage(*coverageBlob,mat.mainRef);
-      }catch(const std::runtime_error&){
-       // Optional probe only. Keep the normal material on a package swap.
-       coverageBlob.reset();
-      }
-     }
-     row.sparseDiffuse=probe->second.missingCoverage(*skin.mesh,row.range);
-    }
     row.vertices=rowVertices(row.range);
    }
    skin.iniDraws[size_t(slot)].push_back(std::move(row));

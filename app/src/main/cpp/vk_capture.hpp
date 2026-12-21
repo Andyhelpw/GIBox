@@ -1298,6 +1298,31 @@ public:
  std::optional<uint32_t> observedResource(uintptr_t command,bool compute,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,compute,slot,false);
  }
+ // Snapshot the native per-draw set in Vulkan dynamic descriptor order. A
+ // material clone only replaces set 0, not the uniforms in subsequent sets.
+ struct DrawUniforms {
+  uint64_t handle=0,generation=0,version=0;
+  std::array<uint32_t,16> offsets{};
+  unsigned count=0;
+ };
+ std::optional<DrawUniforms> drawUniforms(uintptr_t command,uint64_t layout,uint64_t material){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);if(cmd==commands.end())return {};
+  const auto& graphics=cmd->second.graphics;
+  if(graphics.layout!=layout||graphics.sets[0].handle!=material||!graphics.sets[0].offsets.empty())return {};
+  const auto& bound=graphics.sets[1];
+  const auto it=descriptors.find(bound.handle);
+  if(it==descriptors.end()||it->second.generation!=bound.generation||!it->second.layout)return {};
+  DrawUniforms result{bound.handle,bound.generation,it->second.readVersion};
+  const auto& dynamic=it->second.layout->dynamic;
+  if(dynamic.size()>result.offsets.size()||bound.offsets.size()!=dynamic.size())return {};
+  for(const auto& key:dynamic){
+   const auto offset=bound.offsets.find(key);
+   if(offset==bound.offsets.end())return {};
+   result.offsets[result.count++]=offset->second;
+  }
+  return result;
+ }
  std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot,bool compute=false){
   std::lock_guard<std::mutex> lock(m);
   const auto cmd=commands.find(command);if(cmd==commands.end())return {};
