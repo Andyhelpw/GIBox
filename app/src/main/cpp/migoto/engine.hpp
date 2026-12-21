@@ -3186,17 +3186,6 @@ inline DrawResult Engine::planPublicCpuPresent(const DrawInfo& context,DrawUndo&
  return result;
 }
 inline void Engine::advanceFrame(){
- if(sampleKeyGuards){
-  sampleKeyGuards=false;
-  for(auto& key:keys){
-   key.available=-1;
-   if(key.presets.empty())continue;
-   auto& guard=key.presets.front();
-   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
-   if(!guard.conditional){key.available=1;continue;}
-   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
-  }
- }
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
   const auto result=[&](bool applied){
@@ -3207,8 +3196,10 @@ inline void Engine::advanceFrame(){
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
     // Each position carries its own guard, including a repeated single condition.
-    k.current=in.index;
-    note(Event::Key,k.name,"select -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
+    note(Event::Key,k.name,"select -> "+std::to_string(in.index));
+    const bool applied=activate(k.name,k.presets[size_t(in.index)],false);
+    if(applied)k.current=in.index;
+    result(applied);continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
    int n=int(k.presets.size());
@@ -3232,6 +3223,19 @@ inline void Engine::advanceFrame(){
   preset.triggers={};
  }
  updateTransitions();
+ // Report committed key/transition state, before Present post clears
+ // per-draw flags. The input itself always uses its actual execution guard.
+ if(sampleKeyGuards){
+  sampleKeyGuards=false;
+  for(auto& key:keys){
+   key.available=-1;
+   if(key.presets.empty())continue;
+   auto& guard=key.presets.front();
+   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
+   if(!guard.conditional){key.available=1;continue;}
+   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
+  }
+ }
  frameNumber++;   // G->frame_no++ at the end of RunFrameActions, before the game's Present
 }
 inline void Engine::finishFrame(){

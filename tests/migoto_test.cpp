@@ -1567,6 +1567,46 @@ static void keys(){
 // A single physical shortcut initializes several independent conditional cycles on first use.
 // Later presses must only change the enabled group, even at positions after the first.
 static void sharedShortcut(){
+ // The mobile selector is a request, not a physical step. A failed request
+ // must not move the cursor used by the next non-smart keyboard cycle.
+ {
+  auto palette=loaded({{"",R"ini([Constants]
+global $visible = 0
+global $palette = 0
+global $open = 1
+[KeyColour]
+key = C
+type = cycle
+smart = false
+condition = $visible == 1 && $open == 1
+$palette = 0,1,2
+[KeyZClose]
+key = Z
+$open = 0
+[Present]
+post $visible = 0
+)ini"}});
+  auto choose=[&](int value,unsigned seq){
+   palette.sampleKeyGuards=true;
+   CHECK(palette.appKey(palette.keys[0],Engine::KeyInput::Select,value,seq));
+   palette.frame(seq*.01);
+  };
+  palette.globals["$visible"].value=1;
+  choose(0,1);
+  CHECK(palette.appResult==Engine::KeyResult::Applied&&palette.keyStates()[0].available==1);
+  choose(2,2);
+  CHECK(palette.appResult==Engine::KeyResult::Blocked&&palette.keyStates()[0].available==0);
+  CHECK_EQ(palette.keys[0].current,0);
+  CHECK_EQ(var(palette,"$palette"),0.f);
+  palette.globals["$visible"].value=1;
+  palette.keyDown("KeyColour");palette.frame(.03);
+  CHECK_EQ(var(palette,"$palette"),1.f);
+  palette.globals["$visible"].value=1;
+  palette.sampleKeyGuards=true;
+  CHECK(palette.appKey(palette.keys[1],Engine::KeyInput::Press,-1,3));palette.frame(.04);
+  CHECK_EQ(var(palette,"$open"),0.f);
+  CHECK_EQ(palette.keyStates()[0].available,0);
+ }
  const std::string ini=R"ini([Constants]
 global persist $first = 1
 global persist $left = -1
