@@ -1885,20 +1885,26 @@ public:
     if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
     ++visits[call.pipeline];
    }
-   if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
-   auto& ticket=evidenceOwn[call.command];
-   if(!ticket){
-    ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
-    evidenceCommands[call.command].push_back(ticket);
-   }
-   call.windowCall=windowCall;call.recording=ticket;
+   if(!attachEvidenceReceipt(call))return false;
+   call.windowCall=windowCall;
   }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
   evidenceBindingsLocked(call,compute,fill,false);
   return true;
  }
+ bool attachEvidenceReceipt(EvidenceCall& call){
+  if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
+  auto& ticket=evidenceOwn[call.command];
+  if(!ticket){
+   ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
+   evidenceCommands[call.command].push_back(ticket);
+  }
+  call.recording=ticket;
+  return true;
+ }
  void evidenceBindingsLocked(EvidenceCall& call,bool compute,bool fill,bool matched){
   call.bindings.clear();
+  size_t matchedBytes=0;
   const auto found=commands.find(call.command);
   if(found==commands.end())return;
   const auto& state=found->second;
@@ -1934,17 +1940,19 @@ public:
     item.writer=newest?newest->serial:buffers.at(binding.handle).writer;
    }
    if(slot.kind==ResourceKind::Constant){
-    const auto max=std::min<uint64_t>(binding.size/4,256);
-    auto& uniformBytes=fill?fillUniformBytes:evidenceUniformBytes;
+    // A material block can exceed 1 KiB. Bound the additional diagnostics
+    // per matched sample, independently of the scene audit window.
+    const auto max=std::min<uint64_t>(binding.size/4,matched?512:256);
+    auto& uniformBytes=matched?matchedBytes:fill?fillUniformBytes:evidenceUniformBytes;
     const bool targeted=call.waterMode&&call.waterMode->slot==slot;
     const auto& receipt=call.recording;
     if(item.writer){
      for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
      if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
-    }else if(publicAudit.enabled&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
+    }else if((matched||publicAudit.enabled)&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
              max&&(targeted||binding.size==max*4)&&
              (targeted?receipt->probeUniforms<probeLimit:
-              uniformBytes+binding.size<=16384&&(fill?receipt->fillUniforms<80:
+              uniformBytes+binding.size<=(matched?4096u:16384u)&&(fill?receipt->fillUniforms<80:
                receipt->uniforms.size()-receipt->fillUniforms-receipt->probeUniforms<128))&&
              !call.recording->submitUs.load()){
      auto request=std::make_shared<EvidenceUniform>();
@@ -2475,13 +2483,14 @@ public:
   const auto bytes=words*sizeof(uint32_t);
   if(shaderDrawCount>=maxShaderDrawSamples||bytes>maxBytes-shaderDrawBytes)return;
   // The broad scene window may be over before the first matching skin.
-  // Attach the exact recorded bindings to its bounded module sample. Only
-  // command-visible bytes are known here, never a later mapped snapshot.
+  // Capture command-visible updates now. For mapped constants the same
+  // validated submission receipt as public evidence owns the snapshot.
   if(inspectShaders&&!publicAudit.enabled&&call.command&&call.pipeline){
    const auto cmd=commands.find(call.command);
    if(cmd!=commands.end()&&cmd->second.graphics.pipeline==call.pipeline){
     call.atUs=evidenceNow();
     call.window=std::make_shared<EvidenceWindow>(EvidenceWindow{"matched-draw",call.atUs,call.atUs});
+    attachEvidenceReceipt(call);
     evidenceBindingsLocked(call,false,false,true);
     sample.evidence=std::move(call);
    }
@@ -2700,11 +2709,11 @@ public:
  }
  void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
   if(lodWatching)lodRecorded.erase(command);
-  if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
+  if(!evidenceCommands.empty()){evidenceCommands.erase(command);evidenceOwn.erase(command);}
   drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
-  if(publicAudit.enabled&&primary!=secondary&&evidenceCommands.size()<512){
+  if(!evidenceCommands.empty()&&primary!=secondary&&evidenceCommands.size()<512){
    if(auto it=evidenceCommands.find(secondary);it!=evidenceCommands.end()){
     auto& tickets=evidenceCommands[primary];
     for(const auto& receipt:it->second)if(tickets.size()<64)tickets.push_back(receipt);
@@ -2772,7 +2781,7 @@ public:
  }
  void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
   if(lodWatching&&queue)submitLodDraws(command);
-  if(publicAudit.enabled){
+  if(publicAudit.enabled||!evidenceCommands.empty()){
    const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
     const auto now=evidenceNow();

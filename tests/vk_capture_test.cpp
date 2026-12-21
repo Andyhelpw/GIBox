@@ -586,6 +586,32 @@ int main(){
   assert(source.set==34&&source.words.size()==2&&source.words[0]==11&&source.words[1]==13);
   assert(samples[1].evidence->bindings.front().words.empty());
  }
+ {Tracker matched;matched.hotReload=true;matched.inspectShaders=true;
+  std::array<uint32_t,512> data{};
+  matched.created(31,sizeof data,0x10);matched.bound(31,32,0);
+  matched.allocatedCoherent(32);matched.mapped(32,0,sizeof data,data.data());
+  matched.descriptorLayout(33,{{0,0}},{{0,1}});matched.descriptorAllocated(34,35,33);
+  matched.pipelineCreated(36,37,{});
+  matched.descriptorWrite(34,0,0,{ResourceKind::Constant,31,0,1536});
+  const uint64_t set=34;const uint32_t offset=256;
+  const auto sample=[&](uintptr_t command){
+   matched.bindPipeline(command,false,36);
+   matched.bindDescriptors(command,false,37,0,&set,1,&offset,1);
+   EvidenceCall call{};call.command=command;call.pipeline=36;
+   matched.noteShaderDraw({},call);
+   return *matched.takeShaderDraws().front().evidence;
+  };
+  auto first=sample(40);auto block=first.bindings.at(0).uniform;
+  assert(block&&block->words.size()==384&&!first.recording->submitUs.load());
+  data[64+300]=99;
+  matched.executeCommands(41,40);matched.submitted(41,4);
+  assert(first.recording->submitUs.load()&&std::string_view(block->source)=="coherent-submit"&&block->words[300]==99);
+  data[64+300]=0;matched.submitted(41,4);assert(block->words[300]==99);
+  auto reset=sample(42);matched.beginCommands(42);matched.submitted(42,4);
+  assert(!reset.recording->submitUs.load());
+  auto stale=sample(43);matched.unmapped(32);matched.submitted(43,4);
+  assert(std::string_view(stale.bindings.at(0).uniform->source)=="unmapped");
+ }
  {Tracker audit;audit.hotReload=true;audit.publicAudit.enabled=true;audit.inspectShaders=true;
   uint32_t data[]={0,1,2,3};
   audit.created(31,sizeof data,0x10);audit.bound(31,32,0);

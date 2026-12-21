@@ -620,6 +620,33 @@ struct Patch : Module {
   replaceAt(site.outputWrite,site.operand,color);
  }
 
+ // An earlier read of an individual channel (e.g. for emission) does
+ // not overwrite the sampled vector. Track the pointer, not just the
+ // appearance of an access chain. Require the store on every path.
+ bool sampledVectorAt(uint32_t pixel,size_t read,const std::set<uint32_t>& samples)const{
+  if(valueType(pixel,SpvStorageClassPrivate)!=vec4)return false;
+  size_t stored=0;
+  uint32_t block=0,writer=0;
+  std::set<uint32_t> aliases{pixel};
+  for(size_t j=function+1;j<read;++j){
+   const auto& op=instructions[j];
+   const auto kind=op[0]&0xffff;
+   if(kind==SpvOpLabel)block=op[1];
+   if(kind==SpvOpFunctionCall||kind==SpvOpLoopMerge)return false;
+   if((kind==SpvOpAccessChain||kind==SpvOpInBoundsAccessChain||kind==SpvOpCopyObject)&&aliases.count(op[3])){
+    aliases.insert(op[2]);
+   }else if(kind==SpvOpStore&&aliases.count(op[1])){
+    stored=op.is(SpvOpStore,3)&&op[1]==pixel&&samples.count(op[2])?j:0;
+    writer=block;
+   }else if((kind==SpvOpCopyMemory||kind==SpvOpCopyMemorySized)&&aliases.count(op[1])){
+    stored=0;
+   }else if(kind==SpvOpPhi||kind==SpvOpSelect||kind==SpvOpPtrAccessChain||kind==SpvOpInBoundsPtrAccessChain){
+    for(unsigned k=3;k<op.length;++k)if(aliases.count(op[k]))return false;
+   }
+  }
+  return stored&&block&&(block==writer||dominates(stored,block));
+ }
+
  // Android may treat a PC diffuse data channel as opacity. Only neutralise
  // the comparison of sampled MainTex.a with the material cutoff. Other alpha
  // consumers (emission, dither, visibility, and explicit masks) stay intact.
@@ -639,13 +666,7 @@ struct Patch : Module {
    const auto& alpha=ops[i-1];const auto& ptr=ops[i-2];const auto& cutoff=ops[i+1];
    if(!alpha.is(SpvOpLoad,4)||alpha[1]!=floatType||!cutoff.is(SpvOpLoad,4)||cutoff[1]!=floatType||cutoff[3]!=x[2])continue;
    if(ptr.is(SpvOpAccessChain,5)&&ptr[2]==alpha[3]&&constant(ptr[4],3)){
-    bool stored=false;
-    for(size_t j=i-2;j>sample;){
-     const auto& write=ops[--j];
-     if(write.is(SpvOpStore,3)&&write[1]==ptr[3]){stored=samples.count(write[2]);break;}
-     if(write.is(SpvOpAccessChain,5)&&write[3]==ptr[3])break;
-    }
-    if(!stored)continue;
+    if(!sampledVectorAt(ptr[3],i-2,samples))continue;
    }else{
     const auto& extract=ops[i-3];
     if(!ptr.is(SpvOpStore,3)||ptr[1]!=alpha[3]||!extract.is(SpvOpCompositeExtract,5)||

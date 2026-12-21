@@ -2082,6 +2082,7 @@ struct ShaderPipelines {
   customShader::Variant variant;
   uint64_t used=0;
   bool done=false;
+  bool coverageReported=false;
   using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout,VkBufferView,VkDeviceSize,uint64_t>,customShader::maxExtraDescriptors>;
   std::map<Values,TintSet::Cache> descriptors{};
  };
@@ -4889,7 +4890,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
  const auto result=upAllocateMemory.load()(device,info,allocator,memory);
  if(result!=VK_SUCCESS||!info||!memory)return result;
  const auto* next=static_cast<const VkBaseInStructure*>(info->pNext);
- const bool observe=T().publicAudit.enabled||T().observeUniforms.load(std::memory_order_relaxed)||T().observeAtlases.load(std::memory_order_relaxed);
+ const bool observe=T().inspectShaders||T().publicAudit.enabled||T().observeUniforms.load(std::memory_order_relaxed)||T().observeAtlases.load(std::memory_order_relaxed);
  if((T().allSkins||observe)&&(!next||
     (next->sType==VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO&&!next->pNext))){
   tintObserve([&](auto& state){
@@ -16049,15 +16050,15 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       ShaderPipelines::Cached* cached=nullptr;
       std::string reason;
       shader.pipeline=queueShaderPipeline(d,state.pipeline,{diffuseCoverageShader()},reason,cached);
-      if(shader.pipeline){
-       state.pinPipeline(shader.pipeline);
-       if(T().inspectShaders&&pendingLogic&&!(pendingLogic->reportedFallbacks&32)){
-        pendingLogic->reportedFallbacks|=32;
-        T().noteTextureEvent("vulkan-skin-coverage",T().skinMods[shared.profile]+"：稀疏 Alpha 数据保留原色，已隔离原生裁切比较，槽 "+std::to_string(shared.slot));
-       }
-      }else if(cached&&T().inspectShaders&&pendingLogic&&!(pendingLogic->reportedFallbacks&64)){
-       pendingLogic->reportedFallbacks|=64;
-       T().noteTextureEvent("vulkan-skin-coverage-skip",T().skinMods[shared.profile]+"："+reason);
+      if(shader.pipeline)state.pinPipeline(shader.pipeline);
+      if(T().inspectShaders&&cached&&!cached->coverageReported&&cached->source){
+       cached->coverageReported=true;
+       const auto& fragment=cached->source->stages[1].module;
+       char key[80];
+       std::snprintf(key,sizeof key," slot=%u fragment=%08x pipeline=0x%llx ",unsigned(shared.slot),
+                     fragment?fragment->capturedHash.value_or(0):0u,(unsigned long long)gpuHandle(state.pipeline));
+       T().noteTextureEvent(shader.pipeline?"vulkan-skin-coverage":"vulkan-skin-coverage-skip",
+                            T().skinMods[shared.profile]+key+(shader.pipeline?"已规划稀疏 Alpha 裁切修正":reason));
       }
      }
      if(!shader.pipeline&&(target||!states.empty())){

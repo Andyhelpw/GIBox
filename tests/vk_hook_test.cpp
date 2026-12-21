@@ -433,6 +433,27 @@ OpFunctionEnd
    assert(edits==1&&Patch(result,"main").preserveDiffuseCoverage().empty());
   };
   checkCoverage(fragment,true);
+  // The material can use the same alpha in another expression before
+  // testing coverage, including on the far side of a selection merge.
+  auto reread=fragment;
+  reread.insert(reread.find("%alphaPtr ="),R"spv(
+%before = OpAccessChain %channelPtr %pixel %c3
+%readOnly = OpLoad %float %before
+%scaled = OpFMul %float %readOnly %one
+OpSelectionMerge %end None
+OpBranchConditional %enabled %useColor %end
+%useColor = OpLabel
+OpBranch %end
+%end = OpLabel
+)spv");
+  checkCoverage(reread,true);
+  auto overwritten=reread;
+  overwritten.insert(overwritten.find("OpBranch %end"),"OpStore %before %zero\n");
+  checkCoverage(overwritten,false);
+  auto conditional=reread;
+  conditional.insert(conditional.find("OpBranch %end"),"OpStore %pixel %sample\n");
+  conditional.replace(conditional.find("OpStore %pixel %sample"),strlen("OpStore %pixel %sample"),"OpStore %pixel %black");
+  checkCoverage(conditional,false);
   auto foreign=fragment;
   foreign.replace(foreign.find("_MainTexAlphaCutoff"),19,"_OtherCutoff");
   checkCoverage(foreign,false);
