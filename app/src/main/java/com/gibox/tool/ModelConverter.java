@@ -85,6 +85,7 @@ public final class ModelConverter {
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
         // Logical provider ID -> the one TextureOverride which writes both inputs.
         final Map<String,String> pairedTriggers=new HashMap<>();
+        final Map<String,List<String>> providerGuards=new HashMap<>();
         boolean independentProviders,splitAttributes;
         String geometrySelector;
         int geometryValue;
@@ -624,8 +625,11 @@ public final class ModelConverter {
                 if(ini.independentProviders){
                     // Only distinct file views used by this draw, never a product of Key/Present values.
                     List<Draw> rows=new ArrayList<>();rows.add(draw);
-                    String trigger=ini.pairedTriggers.get(draw.bindings.get(providerKey(0)));
-                    boolean paired=trigger!=null&&trigger.equals(ini.pairedTriggers.get(draw.bindings.get(providerKey(1))));
+                    String pos=draw.bindings.get(providerKey(0)),blend=draw.bindings.get(providerKey(1));
+                    String trigger=ini.pairedTriggers.get(pos);
+                    List<String> guards=ini.providerGuards.get(pos);
+                    boolean paired=(trigger!=null&&trigger.equals(ini.pairedTriggers.get(blend)))||
+                        (guards!=null&&guards.equals(ini.providerGuards.get(blend)));
                     if(paired){
                         // The same branch selected both files. Preserve the pair even when
                         // several exits share one Position or Blend. A pinned slot above
@@ -3433,6 +3437,44 @@ public final class ModelConverter {
         }
         return result;
     }
+    // GIMI checks the position and weight overrides in one skin pass.
+    // A flat if/else chain on globals has the same exit on both checks only
+    // if neither list can write variables, invoke other effects or sample
+    // draw state. Match the guards structurally, never by filenames or counts.
+    private static final Pattern PROVIDER_TEST=Pattern.compile(
+        "(if|else if|elseif|elif)\\s+(\\$[a-z_][a-z_0-9]*)\\s*(==|!=|>=|<=|>|<)\\s*(-?[0-9]+)");
+    private static List<String> providerGuards(Ini ini,List<String> lines,String slot,Set<String> files,String first){
+        if(files.size()<2)return null;
+        List<String> guards=new ArrayList<>();
+        boolean closed=false,otherwise=false;
+        for(String line:lines){
+            String low=lower(line);
+            Matcher test=PROVIDER_TEST.matcher(low);
+            if(test.matches()){
+                if(closed||otherwise||test.group(1).equals("if")!=guards.isEmpty()||!ini.vars.containsKey(test.group(2)))return null;
+                guards.add(test.group(2)+test.group(3)+test.group(4));
+            }else if(low.equals("else")){
+                if(guards.isEmpty()||otherwise||closed)return null;
+                otherwise=true;
+            }else if(low.equals("endif")){
+                if(guards.isEmpty()||closed)return null;
+                closed=true;
+            }else{
+                String[] pair=kv(low);
+                if(pair==null)return null;
+                if(pair[0].equals(slot)){
+                    if(closed||!bindingSource(pair[1]).startsWith("resource"))return null;
+                }else if(pair[0].equals("draw")){
+                    if(!closed||!pair[1].matches("[0-9]+\\s*,\\s*0"))return null;
+                }else if(!pair[0].matches("hash|handling|match_priority|filter_index"))return null;
+            }
+        }
+        // GeometryBranch retains exits in source order. A collapsed duplicate
+        // would lose that order, so leave it on the independent path.
+        if(!closed||guards.size()+1!=files.size())return null;
+        guards.add(Integer.toString(new ArrayList<>(files).indexOf(first)));
+        return guards;
+    }
     private static boolean pairedProvider(Ini ini,Section section,String hash,List<String> lines,
             Set<String> slots,Set<Map<String,String>> exits,Map<String,Resource> assets,Section projection,
             Map<String,Map<String,String>> providers,Map<String,String> paired){
@@ -3497,6 +3539,8 @@ public final class ModelConverter {
         Map<String,Map<String,String>> providerViews=new LinkedHashMap<>();
         Map<String,String> paired=new HashMap<>();
         Set<String> triggerHashes=new HashSet<>(),duplicates=new HashSet<>();
+        Map<String,List<String>> guards=new HashMap<>();
+        Map<String,String> guardHashes=new HashMap<>();
         int[] remaining={MAX_PROJECTION_LINES};
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             String name=entry.getKey();Section section=entry.getValue();
@@ -3650,12 +3694,15 @@ public final class ModelConverter {
                     kind=next;files.add(file);
                 }
                 String first=new Evaluated(ini,section,ini.vars,assets).bindings.get(slot);
-                if(unbound(first)||!files.remove(lower(first)))return null;
+                if(unbound(first)||!files.contains(lower(first)))return null;
                 first=lower(first);
+                String id=providerId(section.name.substring(15),kind);
+                List<String> selector=kind<2&&hash.matches("[0-9a-f]{8}")?providerGuards(ini,lines,slot,files,first):null;
+                if(selector!=null){guards.put(id,selector);guardHashes.put(id,hash);}
+                files.remove(first);
                 projection.lines.add(slot+" = "+first);
                 Map<String,String> choices=new LinkedHashMap<>();
-                for(String file:files)choices.put(file,file);
-                String id=providerId(section.name.substring(15),kind);
+                for(String file:files)choices.put(selector==null?file:Integer.toString(choices.size()),file);
                 Map<String,String> prior=providerViews.putIfAbsent(id,choices);
                 if(prior!=null&&!prior.equals(choices))return null;
             }
@@ -3679,6 +3726,8 @@ public final class ModelConverter {
             // recognised Present loops. Other programs can still use live slots.
             try{if(Animation.parse(ini)!=null)return null;}
             catch(IllegalArgumentException ignored){/* not a fixed-frame loop */}
+            guards.keySet().removeIf(id->duplicates.contains(guardHashes.get(id)));
+            ini.providerGuards.putAll(guards);
             ini.pairedTriggers.putAll(paired);
             ini.providerChoices.putAll(providerViews);ini.independentProviders=true;
             // Keep the complete rows for shaders/layers which address a packed
@@ -3762,7 +3811,7 @@ public final class ModelConverter {
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
             catch(IllegalArgumentException ex){
                 if(o.review!=null)o.review.links=before;
-                ini.runtimeDraws.clear();ini.coreDraws=null;ini.providerChoices.clear();ini.pairedTriggers.clear();ini.independentProviders=false;ini.splitAttributes=false;
+                ini.runtimeDraws.clear();ini.coreDraws=null;ini.providerChoices.clear();ini.pairedTriggers.clear();ini.providerGuards.clear();ini.independentProviders=false;ini.splitAttributes=false;
                 log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         }
         return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);

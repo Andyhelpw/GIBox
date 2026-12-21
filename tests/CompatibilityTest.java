@@ -533,6 +533,32 @@ public final class CompatibilityTest {
             Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
             ok(check.waitFor()==0,"native provider layout");
         }
+        // Separate input hashes are still separate checks. Both guards read
+        // the same global in the same skin pass without intervening writes.
+        String synced=text.replace("if "+flags,"if $v0 == 1")
+            .replace("if $v18 == 0\nvb1 = ResourceCitlaliBlend\nelse\nvb1 = ResourceB",
+                     "if $v0==1\nvb1 = ResourceB\nelse\nvb1 = ResourceCitlaliBlend");
+        GimiPatternsTest.put(src,"Citlali.ini",synced);
+        File locked=new File(base,"live-lockstep");
+        ModelConverter.convert(src,null,locked,0,options,DECODE,new StringBuilder());
+        Map<String,Object> lockPart=Fixtures.part(locked,0);
+        List<Object> lockRows=Json.arr(lockPart.get("runtimeDraws"),"correlated guards",6,6);
+        System.out.println("Provider packing: independent="+new File(out,"model.bin").length()+" paired="+new File(locked,"model.bin").length());
+        for(Object row:lockRows)ok(row.toString().contains("first.buf")==row.toString().contains("second.buf"),"unreachable pair "+row);
+        ok(Json.obj(lockPart.get("sourceSkin"),"separate inputs").equals(Json.of("position","11111111","blend","22222222")),
+            "preserve both source hashes");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",locked.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired inputs from separate checks");
+        String mutated=synced.replace("if $v0==1","$v0 = 0\nif $v0==1");
+        GimiPatternsTest.put(src,"Citlali.ini",mutated);
+        File uncertain=new File(base,"live-uncertain");
+        ModelConverter.convert(src,null,uncertain,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(uncertain,0).get("runtimeDraws"),"mutable guards must remain independent",10,10);
+        // Equal initial values and exit counts alone cannot correlate two selectors.
+        GimiPatternsTest.put(src,"Citlali.ini",synced.replace("if $v0==1","if $v18==1"));
+        File distinct=new File(base,"live-distinct");
+        ModelConverter.convert(src,null,distinct,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(distinct,0).get("runtimeDraws"),"distinct guards must remain independent",10,10);
         // A single checked override can write both skin inputs. Its exits are
         // tuples; mixing A with the original weights is never a legal choice.
         String joint=text.substring(0,text.indexOf("[TextureOverrideCitlaliPosition]"))

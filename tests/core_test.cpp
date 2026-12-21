@@ -330,9 +330,11 @@ int main(int argc,char**argv){
     migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
     for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
     if(!m->logic.parts.count(pass.name)){
-     assert(pass.bindings.size()==1&&pass.checks.size()==1&&pass.pairedOutput==(shared?"vb5":"vb1"));
+     const auto outputs=pass.pairedOutput.empty()?2u:1u;
+     assert(pass.bindings.size()==outputs&&pass.checks.size()==outputs);
+     if(outputs==1){assert(pass.pairedOutput==(shared?"vb5":"vb1"));}
      auto related=driver.observe(d);
-     assert(related.unsupported.empty()&&related.selected.count(pass.checks.front())&&related.selected.count(pass.pairedOutput));
+     assert(related.unsupported.empty()&&related.selected.count(shared?"vb3":"vb0")&&related.selected.count(shared?"vb5":"vb1"));
      driver.useRelated(pass.name,related);++inputs;continue;
     }
     const auto draw=driver.drawLive(pass.name,d);
@@ -343,7 +345,7 @@ int main(int argc,char**argv){
    }
    assert(inputs==1&&segments==2);
   }
-  std::cout<<"Paired VB: PASS (one trigger, correlated outputs, live restore)\n";
+  std::cout<<"Paired VB: PASS (source checks, correlated outputs, live restore)\n";
   return 0;
  }
  // Drive a converted model through the same live passes as the Vulkan path.
