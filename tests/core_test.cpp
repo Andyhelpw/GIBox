@@ -313,7 +313,8 @@ int main(int argc,char**argv){
   std::cout<<"Live slots: PASS (filter_index switches materials, packed geometry preserved)\n";
   return 0;
  }
- if(argc==3&&std::string(argv[1])=="--live-paired"){
+ if(argc==3&&(std::string(argv[1])=="--live-paired"||std::string(argv[1])=="--live-tree")){
+  const bool tree=std::string(argv[1])=="--live-tree";
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
   LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
   assert(m->logic.choices.size()==1&&m->parts.size()==1);
@@ -323,8 +324,10 @@ int main(int argc,char**argv){
   }
   const auto& input=m->logic.passes.front();
   const bool shared=input.pairedOutput=="vb5";
-  for(int value:{0,1,2,0}){
-   assert(driver.set("$v0",value==1)&&driver.set("$v18",value==2));
+  for(int value:{0,1,2,3,4,0}){
+   if(value>2&&!tree)continue;
+   assert(driver.set("$v0",value==1||value==4)&&driver.set("$v18",value==2));
+   if(tree){assert(driver.set("$v3",value==3)&&driver.set("$v4",value==4));}
    unsigned inputs=0,segments=0;
    for(const auto& pass:m->logic.passes){
     migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
@@ -339,8 +342,9 @@ int main(int argc,char**argv){
     }
     const auto draw=driver.drawLive(pass.name,d);
     assert(draw.packed==1&&signatures.count(draw.signature));
-    assert((draw.signature.find("position=file:first.buf")!=std::string::npos)==(value==1));
-    assert((draw.signature.find("blend=file:second.buf")!=std::string::npos)==(value==1||(value==2&&shared)));
+    const bool alternate=value==1||value>2;
+    assert((draw.signature.find("position=file:first.buf")!=std::string::npos)==alternate);
+    assert((draw.signature.find("blend=file:second.buf")!=std::string::npos)==(alternate||(value==2&&(tree||shared))));
     ++segments;
    }
    assert(inputs==1&&segments==2);

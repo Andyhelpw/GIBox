@@ -635,12 +635,17 @@ public final class ModelConverter {
                         // several exits share one Position or Blend. A pinned slot above
                         // has no provider and therefore only expands the other stream.
                         Map<String,String> weights=alternatives(ini,draw,1);
+                        Set<List<String>> seen=new HashSet<>();
+                        seen.add(Arrays.asList(draw.bindings.get(streamKey(0)),draw.bindings.get(streamKey(1))));
                         for(Map.Entry<String,String> choice:alternatives(ini,draw,0).entrySet()){
+                            String blendView=weights.get(choice.getKey());
+                            check(blendView!=null,"蒙皮分支缺少对应的 Blend 资源");
+                            if(!seen.add(Arrays.asList(choice.getValue(),blendView)))continue;
                             check(draws.size()+extra.size()+rows.size()<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
                             Draw copy=new Draw(draw.part,draw.bindings,draw.count,draw.start);
                             copy.base=draw.base;copy.hash=draw.hash;copy.issuer=draw.issuer;
                             copy.bindings.put(streamKey(0),choice.getValue());
-                            copy.bindings.put(streamKey(1),weights.get(choice.getKey()));
+                            copy.bindings.put(streamKey(1),blendView);
                             rows.add(copy);
                         }
                     }
@@ -3174,13 +3179,17 @@ public final class ModelConverter {
 
     private static final int MAX_RUNTIME_ROWS=1024; // model::maxPartDraws
     static final int MAX_PROJECTION_LINES=65536;
-    // These are sets of distinct resource bindings, never assignments of INI variables.
-    // A branch can replace several slots together. Keep those correlations at a join.
+    // Normally merge identical bindings at joins. For two independent
+    // providers, keep each leaf until its corresponding input is known.
+    private static Collection<Map<String,String>> geometryViews(boolean ordered){
+        return ordered?new ArrayList<>():new LinkedHashSet<>();
+    }
     private static final class GeometryBranch {
-        final Set<Map<String,String>> entry;
-        final Set<Map<String,String>> exit=new LinkedHashSet<>();
+        final Collection<Map<String,String>> entry,exit;
         boolean otherwise;
-        GeometryBranch(Set<Map<String,String>> entry){this.entry=entry;}
+        GeometryBranch(Collection<Map<String,String>> entry,boolean ordered){
+            this.entry=entry;exit=geometryViews(ordered);
+        }
     }
     // Follow local run calls in the packing view only. The original INI, scopes, and
     // pre/post execution stay with the runtime engine. Bound expansion even for an
@@ -3424,7 +3433,7 @@ public final class ModelConverter {
     private static boolean scratchReference(String key){
         return scratchView(key)||key.startsWith("resource")&&key.indexOf('\\')<0;
     }
-    private static Set<Map<String,String>> joinedViews(GeometryBranch branch,Map<String,Integer> lastRead,int line){
+    private static Collection<Map<String,String>> joinedViews(GeometryBranch branch,Map<String,Integer> lastRead,int line){
         Set<Map<String,String>> result=new LinkedHashSet<>();
         for(Map<String,String> state:branch.exit){
             Map<String,String> live=state;
@@ -3437,46 +3446,57 @@ public final class ModelConverter {
         }
         return result;
     }
-    // GIMI checks the position and weight overrides in one skin pass.
-    // A flat if/else chain on globals has the same exit on both checks only
-    // if neither list can write variables, invoke other effects or sample
-    // draw state. Match the guards structurally, never by filenames or counts.
-    private static final Pattern PROVIDER_TEST=Pattern.compile(
-        "(if|else if|elseif|elif)\\s+(\\$[a-z_][a-z_0-9]*)\\s*(==|!=|>=|<=|>|<)\\s*(-?[0-9]+)");
-    private static List<String> providerGuards(Ini ini,List<String> lines,String slot,Set<String> files,String first){
-        if(files.size()<2)return null;
+    // GIMI checks the Position and Blend overrides in one skin pass. Compare
+    // their control flow without evaluating it or enumerating variable values.
+    // Only pure tests on declared globals and one VB destination qualify.
+    private static final Pattern PROVIDER_TOKEN=Pattern.compile(
+        "\\$[a-z_][a-z_0-9]*|[0-9]+|===|!==|==|!=|>=|<=|&&|\\|\\||[!<>()+-]");
+    private static List<String> providerGuards(Ini ini,List<String> lines){
         List<String> guards=new ArrayList<>();
-        boolean closed=false,otherwise=false;
+        String slot=null;
+        int depth=0,leaves=1;
+        boolean joined=false,drawn=false;
         for(String line:lines){
             String low=lower(line);
-            Matcher test=PROVIDER_TEST.matcher(low);
-            if(test.matches()){
-                if(closed||otherwise||test.group(1).equals("if")!=guards.isEmpty()||!ini.vars.containsKey(test.group(2)))return null;
-                guards.add(test.group(2)+test.group(3)+test.group(4));
-            }else if(low.equals("else")){
-                if(guards.isEmpty()||otherwise||closed)return null;
-                otherwise=true;
-            }else if(low.equals("endif")){
-                if(guards.isEmpty()||closed)return null;
-                closed=true;
+            if(low.startsWith("if ")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+                boolean start=low.startsWith("if ");
+                // No sequential branch products. At most one subtree per arm
+                // keeps the number of ordered exits linear in the INI size.
+                if(drawn||start&&joined||++leaves>MAX_RUNTIME_ROWS)return null;
+                if(start)depth++;
+                String test=low.substring(low.startsWith("else if ")?8:low.indexOf(' ')+1);
+                StringBuilder guard=new StringBuilder(start?"if":"elif");
+                Matcher token=PROVIDER_TOKEN.matcher(test);
+                for(int i=0;i<test.length();){
+                    if(Character.isWhitespace(test.charAt(i))){i++;continue;}
+                    if(!token.region(i,test.length()).lookingAt())return null;
+                    String value=token.group();
+                    if(value.startsWith("$")&&!ini.vars.containsKey(value))return null;
+                    guard.append(' ').append(value);
+                    i=token.end();
+                }
+                guards.add(guard.toString());
+                joined=false;
+            }else if(low.equals("else")||low.equals("endif")){
+                joined=low.equals("endif");
+                if(joined)depth--;
+                guards.add(low);
             }else{
                 String[] pair=kv(low);
                 if(pair==null)return null;
-                if(pair[0].equals(slot)){
-                    if(closed||!bindingSource(pair[1]).startsWith("resource"))return null;
+                if(pair[0].matches("vb[0-9]+")){
+                    if(drawn||slot!=null&&!slot.equals(pair[0])||!bindingSource(pair[1]).startsWith("resource"))return null;
+                    slot=pair[0];
                 }else if(pair[0].equals("draw")){
-                    if(!closed||!pair[1].matches("[0-9]+\\s*,\\s*0"))return null;
+                    if(drawn||depth!=0||!pair[1].matches("[0-9]+\\s*,\\s*0"))return null;
+                    drawn=true;
                 }else if(!pair[0].matches("hash|handling|match_priority|filter_index"))return null;
             }
         }
-        // GeometryBranch retains exits in source order. A collapsed duplicate
-        // would lose that order, so leave it on the independent path.
-        if(!closed||guards.size()+1!=files.size())return null;
-        guards.add(Integer.toString(new ArrayList<>(files).indexOf(first)));
-        return guards;
+        return guards.isEmpty()||depth!=0?null:guards;
     }
     private static boolean pairedProvider(Ini ini,Section section,String hash,List<String> lines,
-            Set<String> slots,Set<Map<String,String>> exits,Map<String,Resource> assets,Section projection,
+            Set<String> slots,Collection<Map<String,String>> exits,Map<String,Resource> assets,Section projection,
             Map<String,Map<String,String>> providers,Map<String,String> paired){
         if(!hash.matches("[0-9a-f]{8}")||paired.containsValue(hash))return false;
         boolean drawn=false;
@@ -3579,7 +3599,8 @@ public final class ModelConverter {
             }
             Section projection=new Section(section.name);
             Deque<GeometryBranch> branches=new ArrayDeque<>();
-            Set<Map<String,String>> bindings=Collections.singleton(Collections.emptyMap());
+            List<String> selector=provider&&hash.matches("[0-9a-f]{8}")?providerGuards(ini,lines):null;
+            Collection<Map<String,String>> bindings=Collections.singleton(Collections.emptyMap());
             Map<String,String> emitted=new LinkedHashMap<>();
             Map<String,Integer> vertexKinds=new HashMap<>();
             Map<String,Integer> lastRead=new HashMap<>();
@@ -3592,11 +3613,11 @@ public final class ModelConverter {
             }
             for(int i=0;i<lines.size();i++){
                 String line=lines.get(i),low=lower(line);
-                if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
+                if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings,selector!=null));continue;}
                 if(low.equals("endif")){
                     GeometryBranch branch=branches.poll();if(branch==null)return null;
                     branch.exit.addAll(bindings);if(!branch.otherwise)branch.exit.addAll(branch.entry);
-                    bindings=joinedViews(branch,lastRead,i);
+                    bindings=selector!=null?branch.exit:joinedViews(branch,lastRead,i);
                     if(bindings.size()>MAX_RUNTIME_ROWS)return null;
                     continue;
                 }
@@ -3656,7 +3677,7 @@ public final class ModelConverter {
                     String source=bindingSource(pair[1]);
                     if(!shaderView(source)&&!source.matches("resource[^\\s]+|null|vb[0-9]+|ib"))return null;
                     conditionalGeometry|=conditional;
-                    Set<Map<String,String>> next=new LinkedHashSet<>();
+                    Collection<Map<String,String>> next=geometryViews(selector!=null);
                     for(Map<String,String> state:bindings){
                         Map<String,String> updated=new LinkedHashMap<>(state);
                         String resolved=snapshotSource(state,pair[1]);
@@ -3697,12 +3718,15 @@ public final class ModelConverter {
                 if(unbound(first)||!files.contains(lower(first)))return null;
                 first=lower(first);
                 String id=providerId(section.name.substring(15),kind);
-                List<String> selector=kind<2&&hash.matches("[0-9a-f]{8}")?providerGuards(ini,lines,slot,files,first):null;
-                if(selector!=null){guards.put(id,selector);guardHashes.put(id,hash);}
-                files.remove(first);
                 projection.lines.add(slot+" = "+first);
                 Map<String,String> choices=new LinkedHashMap<>();
-                for(String file:files)choices.put(selector==null?file:Integer.toString(choices.size()),file);
+                if(selector!=null&&kind<2&&files.size()>1){
+                    guards.put(id,selector);guardHashes.put(id,hash);
+                    for(Map<String,String> leaf:bindings)choices.put(Integer.toString(choices.size()),leaf.get(slot));
+                }else{
+                    files.remove(first);
+                    for(String file:files)choices.put(file,file);
+                }
                 Map<String,String> prior=providerViews.putIfAbsent(id,choices);
                 if(prior!=null&&!prior.equals(choices))return null;
             }

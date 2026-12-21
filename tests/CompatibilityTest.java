@@ -559,6 +559,23 @@ public final class CompatibilityTest {
         File distinct=new File(base,"live-distinct");
         ModelConverter.convert(src,null,distinct,0,options,DECODE,new StringBuilder());
         Json.arr(Fixtures.part(distinct,0).get("runtimeDraws"),"distinct guards must remain independent",10,10);
+        // Two separate checks have the same decision tree. The first two
+        // leaves repeat a complete pair, and the last two share Position.
+        String nested=synced.replace("if $v0 == 1\nvb0 = ResourceA\nelse\nvb0 = ResourceCitlaliPosition\nendif",
+            "vb0 = ResourceCitlaliPosition\nif ($v0 == 1 || $v3 == 1)\nif $v4\nvb0 = ref ResourceA\nelse\nvb0 = ResourceA\nendif\nelse if $v18 == 1\nvb0 = ResourceCitlaliPosition\nendif")
+            .replace("if $v0==1\nvb1 = ResourceB\nelse\nvb1 = ResourceCitlaliBlend\nendif",
+            "vb1 = ResourceCitlaliBlend\nif ($v0==1||$v3==1)\nif $v4\nvb1 = ResourceB\nelse\nvb1 = ref ResourceB\nendif\nelse if $v18==1\nvb1 = ResourceB\nendif");
+        GimiPatternsTest.put(src,"Citlali.ini",nested);
+        File tree=new File(base,"live-tree");
+        ModelConverter.convert(src,null,tree,0,options,DECODE,new StringBuilder());
+        List<Object> treeRows=Json.arr(Fixtures.part(tree,0).get("runtimeDraws"),"three reachable pairs plus UV",8,8);
+        for(Object row:treeRows)ok(!row.toString().contains("first.buf")||row.toString().contains("second.buf"),"crossed exits "+row);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-tree",tree.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"nested shared input playback");
+        GimiPatternsTest.put(src,"Citlali.ini",nested.replace("$v18==1","$v17==1"));
+        File divergent=new File(base,"live-divergent");
+        ModelConverter.convert(src,null,divergent,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(divergent,0).get("runtimeDraws"),"different nested selectors",10,10);
         // A single checked override can write both skin inputs. Its exits are
         // tuples; mixing A with the original weights is never a legal choice.
         String joint=text.substring(0,text.indexOf("[TextureOverrideCitlaliPosition]"))
