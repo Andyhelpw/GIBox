@@ -595,6 +595,49 @@ public final class CompatibilityTest {
             Process p=new ProcessBuilder(nativeChecker,"--live-branches",out.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
             ok(p.waitFor()==0,"native live branch selection failed");
         }
+        // A shader mask can be captured through a temporary SRV. Only the
+        // view at the read belongs to the effect, not the later slot write.
+        String routed=text.replace("ps-t69 = ResourceMask",
+            "ps-t7 = ResourceMask\nrun = CommandListSnapshot\nps-t7 = ResourceCitlaliBodyDiffuse\n"
+            +"ps-t7 = null\nps-t69 = no_view_cache ref ResourceSaved\nps-t70 = ref ps-t69")
+            +"\n[CommandListSnapshot]\nResourceSaved = ref ps-t7\n[ResourceSaved]\n";
+        File routedOut=new File(base,"nested-effects");
+        GimiPatternsTest.put(src,"Citlali.ini",routed);
+        ModelConverter.convert(src,null,routedOut,0,options,DECODE,new StringBuilder());
+        Map<String,Object> routedManifest=Fixtures.manifest(routedOut);
+        Map<String,Object> images=Json.obj(routedManifest.get("shaderTextures"),"referenced effect views");
+        for(String prefix:new String[]{"69:","70:"})ok(images.keySet().stream().anyMatch(key->key.startsWith(prefix)&&key.contains("\\mask")),
+            "secondary effect source missing "+images.keySet());
+        ok(!images.keySet().toString().contains("bodydiffuse"),"late slot assignment changed a captured resource");
+        Json.arr(Fixtures.part(routedOut,0).get("runtimeDraws"),"temporary slots should not add geometry",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-effects",routedOut.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live mask via temporary SRV");
+        // Saving a register and restoring it after rebind must also work
+        // when the final destination is a packed material slot.
+        File saved=new File(base,"nested-srv-material");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("ps-t0 = ResourceCitlaliHeadDiffuse\nps-t69",
+            "ps-t7 = ResourceCitlaliHeadDiffuse\nResourceTemp = ref ps-t7\nps-t7 = null\nps-t0 = ref ResourceTemp\nps-t69")
+            +"\n[ResourceTemp]\n");
+        ModelConverter.convert(src,null,saved,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(saved,0).get("runtimeDraws"),"material views",3,3);
+        ok(Arrays.equals(Files.readAllBytes(new File(saved,"model.bin").toPath()),Files.readAllBytes(new File(out,"model.bin").toPath())),
+            "equivalent SRV paths should preserve material and mask bytes");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-branches",saved.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live material reference");
+        // A helper INI may own the only effect references. A second
+        // command list with the same temporary slot is not its caller.
+        File helpers=GimiPatternsTest.mod(base,"peer-effects",GimiPatternsTest.ini("","","",""));
+        GimiPatternsTest.put(helpers,"helper.ini","namespace = Overlay\n[CommandListSelect]\n"
+            +"if $pick\nps-t9 = ResourceA\nelse\nps-t9 = ResourceB\nendif\n"
+            +"ps-t9 = ref unless_null null\npre ps-t69 = ref ps-t9\n"
+            +"[CommandListUnrelated]\nps-t9 = ResourceC\n[Constants]\nglobal $pick = 0\n"
+            +"[ResourceA]\nfilename = A.dds\n[ResourceB]\nfilename = B.dds\n[ResourceC]\nfilename = C.dds\n");
+        for(String letter:new String[]{"A","B","C"})GimiPatternsTest.put(helpers,letter+".dds",new byte[128]);
+        File peers=new File(base,"peer-effects-out");
+        ModelConverter.convert(helpers,null,peers,0,options,DECODE,new StringBuilder());
+        String views=Json.obj(Fixtures.manifest(peers).get("shaderTextures"),"helper views").keySet().toString();
+        ok(views.contains("69:resource\\overlay\\a")&&views.contains("69:resource\\overlay\\b")
+            &&!views.contains("69:resource\\overlay\\c"),"section-local slot reachability "+views);
         // The instance range belongs to the live call, not to the packed mesh.
         String instanced=text.replace("drawindexed = auto","drawindexedinstanced = auto")
             .replace("drawindexed = 3,0,0","drawindexedinstanced = 3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2");

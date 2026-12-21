@@ -109,12 +109,8 @@ public final class ModelConverter {
         Map<String,List<String[]>> pcTextures=new HashMap<>();
         final File file;
         File shaderLibraryRoot,managedShaderLibraryRoot;
-        Ini(File root)throws Exception {this(root,null);}
-        /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
-        Ini(File root,File chosen)throws Exception {
-            file=chosen!=null?chosen:ModConfig.mainIni(root);List<Section> blocks=new ArrayList<>();
-            String iniSource=ModConfig.source(file);
-            TextureIni.diagnose(file,iniSource,compatibility);
+        private static void readSections(String iniSource,Map<String,Section> sections,Set<String> compatibility){
+            List<Section> blocks=new ArrayList<>();
             Section current=null;for(String raw:iniSource.split("\\r?\\n")) {
                 String l=clean(raw);if(l.isEmpty())continue;
                 if(l.startsWith("[")){
@@ -133,6 +129,14 @@ public final class ModelConverter {
                 // 3DMigoto (IniHandler) parses only the first of two sections with one name and warns about the rest.
                 else compatibility.add("重复的 INI 段 ["+s.name+"]：与 3DMigoto 一样只用第一个，后面的忽略");
             }
+        }
+        Ini(File root)throws Exception {this(root,null);}
+        /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
+        Ini(File root,File chosen)throws Exception {
+            file=chosen!=null?chosen:ModConfig.mainIni(root);
+            String iniSource=ModConfig.source(file);
+            TextureIni.diagnose(file,iniSource,compatibility);
+            readSections(iniSource,sections,compatibility);
             Pattern decl=Pattern.compile("(?i)^(?:global\\s+)?(?:persist\\s+)?(\\$[a-z_][a-z0-9_]*)(?:\\s*=\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?))?\\s*$");
             Pattern cmp=Pattern.compile("(\\$[A-Za-z_][A-Za-z0-9_]*)\\s*(?:===|!==|==|!=|<=|>=|<|>)\\s*(-?\\d+)(?![.\\w])");
             Pattern local=Pattern.compile("(?i)^(?:(?:pre|post)\\s+)?local\\s+(\\$[a-z_][a-z0-9_]*)\\s*(?:=|$)");
@@ -1935,13 +1939,10 @@ public final class ModelConverter {
                     int e=l.indexOf(']');String n=(e<0?l.substring(1):l.substring(1,e)).trim();boolean res=lower(n).startsWith("resource")&&n.length()>8;name=res?n:null;kv=res?new LinkedHashMap<>():null;continue;}
                 if(kv!=null){String[] a=kv(l);if(a!=null&&!kv.containsKey(a[0]))kv.put(a[0],a[1].trim());}}}
         return out;}
+    private static final Pattern EFFECT_WRITE=Pattern.compile("(?im)^[ \\t]*(?:(?:pre|post)[ \\t]+)?ps-t(?:69|70)[ \\t]*=");
     private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log)throws Exception{
-        return shaderAssets(ini,root,log,false);
-    }
-    private static Map<String,Resource> shaderAssets(Ini ini,File root,StringBuilder log,boolean scanAllInis)throws Exception{
-        if(!scanAllInis&&ini.transparencyMaterialFields.isEmpty()&&ini.sections.values().stream().noneMatch(s->s.lines.stream().anyMatch(l->{
-            String[] a=kv(l);return a!=null&&a[0].matches("(?:pre\\s+|post\\s+)?ps-t(69|70)");
-        })))return Collections.emptyMap();
+        // Inspect original sources, including helper INIs. The packing view
+        // may already have stripped the shader-only registers.
         List<File> files=new ArrayList<>();
         List<String> texts=new ArrayList<>(),namespaces=new ArrayList<>();
         for(File raw:logicSet(ini,root)){
@@ -1949,21 +1950,35 @@ public final class ModelConverter {
             String body=ModConfig.source(raw);
             files.add(placed);texts.add(body);namespaces.add(lower(logicNamespace(root,placed,body)));
         }
+        if(texts.stream().noneMatch(text->EFFECT_WRITE.matcher(text).find()))return Collections.emptyMap();
         Map<String,String> resources=logicResources(root,files,namespaces,texts);
         Map<String,Set<String>> aliases=new LinkedHashMap<>();
         Map<String,Set<String>> requested=new LinkedHashMap<>();
         requested.put("69",new LinkedHashSet<>());requested.put("70",new LinkedHashSet<>());
+        Set<Integer> slotReads=new LinkedHashSet<>();
         for(int i=0;i<texts.size();i++)for(String raw:texts.get(i).split("\\R")){
             String[] a=kv(clean(raw));
             if(a==null)continue;
             String key=a[0].replaceFirst("^(?:pre|post)\\s+","");
-            String value=effectResource(lower(a[1]),namespaces.get(i),resources);
+            if(!key.startsWith("resource")&&!shaderView(key))continue;
+            String source=bindingSource(a[1]);
+            if(shaderView(source)){slotReads.add(i);continue;}
+            String value=effectResource(source,namespaces.get(i),resources);
             if(value==null)continue;
             if(key.equals("ps-t69")||key.equals("ps-t70"))requested.get(key.substring(4)).add(value);
             else if(key.startsWith("resource")){
                 String alias=effectResource(key,namespaces.get(i),resources);
                 if(alias!=null)aliases.computeIfAbsent(alias,k->new LinkedHashSet<>()).add(value);
             }
+        }
+        // A resource reference may take its value from an intermediate SRV.
+        // Never merge unrelated callers just because they use the same register.
+        int[] remaining={MAX_PROJECTION_LINES};
+        for(int i:slotReads){
+            Map<String,Section> sections=new LinkedHashMap<>();
+            Ini.readSections(texts.get(i),sections,new LinkedHashSet<>());
+            collectEffectViews(sections,namespaces.get(i),resources,aliases,requested,remaining);
+            if(remaining[0]<0){log.append("特效贴图引用分析超过命令展开上限，未确认的资源保留原版绘制\n");break;}
         }
         Map<String,Resource> result=new LinkedHashMap<>();
         for(Map.Entry<String,Set<String>> slot:requested.entrySet()){
@@ -1988,8 +2003,46 @@ public final class ModelConverter {
         }
         return result;
     }
-    private static String effectResource(String token,String namespace,Map<String,String> resources){
-        String name=token.replaceFirst("^(?:ref(?:erence)?\\s+)?(?:unless_null\\s+)?","");
+    private static final Pattern SHADER_VIEW=Pattern.compile("(?:ps|vs)-t[0-9]+");
+    private static boolean shaderView(String key){return SHADER_VIEW.matcher(key).matches();}
+    private static void collectEffectViews(Map<String,Section> sections,String ns,Map<String,String> resources,
+            Map<String,Set<String>> aliases,Map<String,Set<String>> requested,int[] remaining){
+        for(Map.Entry<String,Section> entry:sections.entrySet()){
+            if(entry.getKey().startsWith("resource"))continue;
+            List<String> lines=new ArrayList<>();
+            if(!geometryLines(sections,entry.getValue(),lines,new HashSet<>(),remaining)){
+                if(remaining[0]<0)return;
+                continue;
+            }
+            SlotSources views=new SlotSources();
+            for(String line:lines){
+                String low=lower(line);
+                if(low.startsWith("if ")){views.begin();continue;}
+                if(low.equals("endif")){views.end();continue;}
+                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+                    views.alternative(low.equals("else"));continue;
+                }
+                String[] pair=kv(line);if(pair==null)continue;
+                String key=pair[0];
+                if(!key.startsWith("resource")&&!shaderView(key))continue;
+                String src=bindingSource(pair[1]);
+                Set<String> candidates=views.bind(key,src,retainNull(pair[1]));
+                if(!shaderView(src))continue;
+                Set<String> target;
+                if(key.equals("ps-t69")||key.equals("ps-t70"))target=requested.get(key.substring(4));
+                else{
+                    String alias=effectResource(key,ns,resources);
+                    if(alias==null)continue;
+                    target=aliases.computeIfAbsent(alias,k->new LinkedHashSet<>());
+                }
+                for(String candidate:candidates){
+                    String file=effectResource(candidate,ns,resources);
+                    if(file!=null)target.add(file);
+                }
+            }
+        }
+    }
+    private static String effectResource(String name,String namespace,Map<String,String> resources){
         if(!name.startsWith("resource"))return null;
         if(resources.containsKey(name))return name;
         String local="resource\\"+namespace+"\\"+name.substring(8);
@@ -2030,7 +2083,7 @@ public final class ModelConverter {
                 if(key!=null&&entered.add(key)&&calls.containsKey(key))pending.addAll(calls.get(key));
                 continue;
             }
-            String source=effectResource(line[2],line[0],resources);
+            String source=effectResource(bindingSource(line[2]),line[0],resources);
             if(source==null||assets.containsKey(source))continue;
             String identity=resources.get(source);
             if(!identity.startsWith("file:"))continue;
@@ -2951,7 +3004,7 @@ public final class ModelConverter {
                 log.append("动画权重固定排列：").append(animation.stableWeights?"所有帧一致；动态模式不改写权重":"存在实际权重变化；请使用缓存帧网格模式").append('\n');
                 Resource face=faceTexture(ini,src,frameVars,log);List<Object> swaps=face==null?null:faceSwap(face,registry);
                 weights.clear();
-                TextureTables tables=emitTextures(registry,decoder,blob,liveEffects?shaderAssets(ini,src,log,true):Collections.emptyMap(),presentAssets(ini,src),log);
+                TextureTables tables=emitTextures(registry,decoder,blob,liveEffects?shaderAssets(ini,src,log):Collections.emptyMap(),presentAssets(ini,src),log);
                 List<Object> materials=tables.materials;
                 Map<String,Object> shaderTextures=tables.shader,presentTextures=tables.present;
                 String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
@@ -3100,7 +3153,7 @@ public final class ModelConverter {
     // Follow local run calls in the packing view only. The original INI, scopes, and
     // pre/post execution stay with the runtime engine. Bound expansion even for an
     // acyclic graph of repeated calls to empty lists.
-    private static boolean geometryLines(Ini ini,Section section,List<String> out,Set<Section> stack,int[] remaining){
+    private static boolean geometryLines(Map<String,Section> sections,Section section,List<String> out,Set<Section> stack,int[] remaining){
         if(stack.size()>=16||!stack.add(section))return false;
         int depth=0;
         for(String line:section.lines){
@@ -3120,9 +3173,9 @@ public final class ModelConverter {
             }
             if(pair!=null&&pair[0].equals("run")){
                 String name=lower(pair[1]);
-                Section target=ini.sections.get(name);
+                Section target=sections.get(name);
                 if(target!=null&&name.startsWith("commandlist")){
-                    if(name.contains("\\")||!geometryLines(ini,target,out,stack,remaining))return false;
+                    if(name.contains("\\")||!geometryLines(sections,target,out,stack,remaining))return false;
                     continue;
                 }
             }
@@ -3232,7 +3285,7 @@ public final class ModelConverter {
             if(!entry.getKey().startsWith("textureoverride"))continue;
             Section section=entry.getValue(),packed=new Section(section.name);
             List<String> lines=new ArrayList<>();
-            if(!geometryLines(ini,section,lines,new HashSet<>(),remaining))return null;
+            if(!geometryLines(ini.sections,section,lines,new HashSet<>(),remaining))return null;
             boolean draws=lines.stream().map(ModelConverter::kv).anyMatch(a->a!=null&&a[0].startsWith("drawindexed"));
             Set<String> assigned=new HashSet<>();
             Map<String,Integer> destinations=new LinkedHashMap<>();
@@ -3333,8 +3386,11 @@ public final class ModelConverter {
     // Local references are values, not links. Once their final read has
     // passed, the file identities already captured in VB/IB/SRV slots survive.
     // Keep public resources: a material CommandList can read them implicitly.
+    private static boolean scratchView(String key){
+        return shaderView(key)&&!key.matches("ps-t[0-3]");
+    }
     private static boolean scratchReference(String key){
-        return key.startsWith("resource")&&key.indexOf('\\')<0;
+        return scratchView(key)||key.startsWith("resource")&&key.indexOf('\\')<0;
     }
     private static Set<Map<String,String>> joinedViews(GeometryBranch branch,Map<String,Integer> lastRead,int line){
         Set<Map<String,String>> result=new LinkedHashSet<>();
@@ -3366,7 +3422,7 @@ public final class ModelConverter {
             }
             if(!name.startsWith("textureoverride"))continue;
             List<String> lines=new ArrayList<>();
-            if(!geometryLines(ini,section,lines,new HashSet<>(),remaining))return null;
+            if(!geometryLines(ini.sections,section,lines,new HashSet<>(),remaining))return null;
             List<String[]> commands=new ArrayList<>();
             for(String line:lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
@@ -3442,7 +3498,7 @@ public final class ModelConverter {
                         for(Map.Entry<String,String> bind:state.entrySet()){
                             String slot=bind.getKey(),value=bind.getValue();
                             // The file bound at the draw is authoritative. Local
-                            // Resource names are scratch references, not slots.
+                            // aliases and temporary views are resolved before packing.
                             if(scratchReference(slot))continue;
                             if(value.equals(emitted.get(slot)))continue;
                             if(slot.startsWith("vb")||slot.equals("ib")){
@@ -3464,13 +3520,13 @@ public final class ModelConverter {
                     conditionalGeometry|=conditional;
                     continue;
                 }else if((provider&&(command.startsWith("resource")||command.matches("vb[0-9]+")))||
-                         explicitDraw&&(command.equals("ib")||command.startsWith("resource")||command.matches("ps-t(?:[0123]|69|70)|vb[0-9]+"))){
+                         explicitDraw&&(command.equals("ib")||command.startsWith("resource")||shaderView(command)||command.matches("vb[0-9]+"))){
+                    // The runtime owns auxiliary shader views. Only retain a
+                    // snapshot when another command reads the slot later.
+                    if(scratchView(command)&&lastRead.getOrDefault(command,-1)<=i)continue;
                     String source=bindingSource(pair[1]);
-                    if(!source.matches("resource[^\\s]+|null|ps-t[0-3]|vb[0-9]+|ib"))return null;
+                    if(!shaderView(source)&&!source.matches("resource[^\\s]+|null|vb[0-9]+|ib"))return null;
                     conditionalGeometry|=conditional;
-                    // shaderAssets collects effect masks. The runtime binds them per issued
-                    // draw, so they must not multiply the packed geometry alternatives.
-                    if(command.equals("ps-t69")||command.equals("ps-t70"))continue;
                     Set<Map<String,String>> next=new LinkedHashSet<>();
                     for(Map<String,String> state:bindings){
                         Map<String,String> updated=new LinkedHashMap<>(state);

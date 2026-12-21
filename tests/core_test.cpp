@@ -315,8 +315,8 @@ int main(int argc,char**argv){
  }
  // Drive a converted model through the same live passes as the Vulkan path.
  if(argc==5&&(std::string(argv[1])=="--live-branches"||std::string(argv[1])=="--live-instances"||
-              std::string(argv[1])=="--live-auto-instances")){
-  const bool instanced=std::string(argv[1])!="--live-branches";
+              std::string(argv[1])=="--live-auto-instances"||std::string(argv[1])=="--live-effects")){
+  const bool instanced=std::string(argv[1])=="--live-instances"||std::string(argv[1])=="--live-auto-instances";
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
   const std::string target=argv[3];
   LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
@@ -337,6 +337,15 @@ int main(int argc,char**argv){
     const auto draw=driver.drawLive(pass.name,d);
     assert(draw.total==1&&draw.effects.size()==1&&keys.count(draw.signature));
     assert((draw.effects[0].textures[0].kind==migoto::Ref::Mod)==(value&&pass.name==target));
+    if(std::string(argv[1])=="--live-effects"){
+     for(unsigned slot=0;slot<2;slot++){
+      const auto& ref=draw.effects[0].textures[slot];
+      if(!value||pass.name!=target){assert(ref.kind!=migoto::Ref::Mod);continue;}
+      assert(ref.kind==migoto::Ref::Mod&&m->logic.resources.at(ref.resource)=="file:mask.dds");
+      const auto key=std::to_string(69+slot)+":"+ref.resource;
+      assert(m->shaderTextures.count(key)||m->shaderTextures.count(key+":flip"));
+     }
+    }
     if(instanced){
      assert(draw.instances.size()==1);
      const auto& range=draw.instances.front();
