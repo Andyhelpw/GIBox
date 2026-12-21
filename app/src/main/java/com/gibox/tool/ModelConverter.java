@@ -154,7 +154,7 @@ public final class ModelConverter {
                 scopes.push(new HashSet<>());
                 for(String l:section.lines){
                     String line=lower(l);
-                    boolean alternative=line.equals("else")||line.startsWith("elif ")||line.startsWith("else if ")||line.startsWith("elseif ");
+                    boolean alternative=line.equals("else")||elseIfOffset(line)>0;
                     if((alternative||line.equals("endif"))&&scopes.size()>1)scopes.pop();
                     Matcher declaration=local.matcher(l);
                     if(declaration.find()){
@@ -236,7 +236,7 @@ public final class ModelConverter {
         Set<Integer> unmatched(Section s){Set<Integer> out=new HashSet<>();Deque<List<Integer>> open=new ArrayDeque<>();
             for(int i=0;i<s.lines.size();i++){String a=lower(s.lines.get(i));
                 if(a.startsWith("if ")){List<Integer> f=new ArrayList<>();f.add(i);open.push(f);}
-                else if(a.startsWith("else if ")||a.startsWith("elseif ")||a.equals("else")){if(open.isEmpty())out.add(i);else open.peek().add(i);}
+                else if(elseIfOffset(a)>0||a.equals("else")){if(open.isEmpty())out.add(i);else open.peek().add(i);}
                 else if(a.equals("endif")){if(open.isEmpty())out.add(i);else open.pop();}}
             for(List<Integer> f:open)out.addAll(f);
             if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对：与 3DMigoto 一样，多余的 endif / else 忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
@@ -246,12 +246,17 @@ public final class ModelConverter {
             Deque<Branch> stack=new ArrayDeque<>();List<String> out=new ArrayList<>();boolean on=true;Set<Integer> skip=unmatched(s);
             for(int i=0;i<s.lines.size();i++){String l=s.lines.get(i),a=lower(l);
                 if(skip.contains(i))continue;
-                if(a.startsWith("if ")){boolean yes;try{yes=new Expr(l.substring(3),v).eval()!=0;}
+                if(a.startsWith("if ")){boolean yes;try{yes=on&&new Expr(l.substring(3),v).eval()!=0;}
                     // A condition on the clock or the game (time - $lastload < 1.5) cannot be evaluated here. When its
                     // whole block only sets variables, nothing the converter reads depends on it: the block is left out.
                     catch(IllegalArgumentException ex){int end=onlyAssigns(s.lines,i);if(end<0)throw ex;i=end;continue;}
                     Branch b=new Branch(on,yes);stack.push(b);on=b.enabled;}
-                else if(a.startsWith("else if ")||a.startsWith("elseif ")){check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");boolean yes=new Expr(l.substring(a.startsWith("else if ")?8:7),v).eval()!=0;b.enabled=b.parent&&!b.taken&&yes;b.taken|=yes;on=b.enabled;}
+                else if(elseIfOffset(a)>0){
+                    check(!stack.isEmpty(),"elseif 缺少 if");Branch b=stack.peek();check(!b.otherwise,"elseif 位于 else 后");
+                    // XXMI only visits the next condition through the false branch.
+                    b.enabled=b.parent&&!b.taken&&new Expr(condition(a),v).eval()!=0;
+                    b.taken|=b.enabled;on=b.enabled;
+                }
                 else if(a.equals("else")){check(!stack.isEmpty(),"else 缺少 if");Branch b=stack.peek();check(!b.otherwise,"重复 else");b.otherwise=true;b.enabled=b.parent&&!b.taken;b.taken=true;on=b.enabled;}
                 else if(a.equals("endif")){check(!stack.isEmpty(),"endif 缺少 if");stack.pop();on=stack.isEmpty()||stack.peek().enabled;}
                 else if(on)out.add(l);
@@ -262,7 +267,7 @@ public final class ModelConverter {
         static int onlyAssigns(List<String> lines,int i){int depth=0;
             for(int k=i;k<lines.size();k++){String a=lower(lines.get(k)).trim();
                 if(a.startsWith("if ")){depth++;continue;}if(a.equals("endif")){if(--depth==0)return k;continue;}
-                if(a.equals("else")||a.startsWith("else if ")||a.startsWith("elseif "))continue;
+                if(a.equals("else")||elseIfOffset(a)>0)continue;
                 if(!a.replaceFirst("^(pre|post)\\s+","").startsWith("$"))return -1;}
             return -1;}
         List<Map<String,Integer>> variants(boolean all){List<Map<String,Integer>> o=new ArrayList<>();o.add(new LinkedHashMap<>(vars));if(!all)return o;
@@ -828,7 +833,16 @@ public final class ModelConverter {
         return out;}
     private static void conversionSections(Ini ini,Section s,Set<Section> out){if(!out.add(s))return;
         for(String l:s.lines){String[] a=kv(l);if(a!=null&&(a[0].equals("run")||a[0].equals("pre run"))){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null)conversionSections(ini,t,out);}}}
-    private static String condition(String line){String a=lower(line);return a.startsWith("if ")?a.substring(3):a.startsWith("else if ")?a.substring(8):a.startsWith("elseif ")?a.substring(7):null;}
+    // ParseCommandListFlowControl accepts "elif" and "else if". Keep the
+    // converter's legacy "elseif" spelling for existing packages.
+    static int elseIfOffset(String low){
+        return low.startsWith("elif ")?5:low.startsWith("else if ")?8:low.startsWith("elseif ")?7:0;
+    }
+    private static String condition(String line){
+        String low=lower(line);
+        int offset=low.startsWith("if ")?3:elseIfOffset(low);
+        return offset==0?null:low.substring(offset);
+    }
     /** Variables an if / else if of one section reads, with the CommandLists it runs (this INI's own). */
     private static Set<String> sectionVars(Ini ini,Section s,Set<String> visited){Set<String> out=new HashSet<>();if(!visited.add(lower(s.name)))return out;
         for(String l:s.lines){String c=condition(l);if(c!=null){Matcher m=CONDITION_VAR.matcher(c);while(m.find())out.add(m.group());}
@@ -1487,7 +1501,7 @@ public final class ModelConverter {
                     if(!line.matches("\\[(?:textureoverride|resource|key|commandlist)[^\\]]+\\]|\\[(?:constants|present)\\]")){ordinary=false;break outer;}
                     continue;
                 }
-                if(line.startsWith("if ")||line.startsWith("else if ")||line.equals("else")||line.equals("endif"))continue;
+                if(line.startsWith("if ")||line.startsWith("elif ")||line.startsWith("else if ")||line.equals("else")||line.equals("endif"))continue;
                 String[] assignment=kv(line);
                 if(assignment==null){
                     if(line.matches("(?:global |persist )+\\$[a-z0-9_]+"))continue;
@@ -2051,7 +2065,7 @@ public final class ModelConverter {
                 String low=lower(line);
                 if(low.startsWith("if ")){views.begin();continue;}
                 if(low.equals("endif")){views.end();continue;}
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+                if(low.equals("else")||elseIfOffset(low)>0){
                     views.alternative(low.equals("else"));continue;
                 }
                 String[] pair=kv(line);if(pair==null)continue;
@@ -3139,7 +3153,7 @@ public final class ModelConverter {
                     continue;
                 }
                 if(low.equals("endif")){if(--depth<0)return;continue;}
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")){
+                if(low.equals("else")||elseIfOffset(low)>0){
                     if(depth<=1)guard=null;
                     continue;
                 }
@@ -3205,7 +3219,7 @@ public final class ModelConverter {
                 if(depth==0)return false;
                 depth--;
             }
-            if(depth==0&&(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")))return false;
+            if(depth==0&&(low.equals("else")||elseIfOffset(low)>0))return false;
             String[] pair=kv(line);
             // Explicit pre commands are part of the normal packing pass. Never
             // fold a post command into a draw that precedes it.
@@ -3337,8 +3351,8 @@ public final class ModelConverter {
             for(String line:lines){
                 String low=lower(line);
                 if(low.startsWith("if ")){sources.begin();path.push(low.substring(3).trim());continue;}
-                if(low.startsWith("elif ")||low.startsWith("else if ")||low.startsWith("elseif ")){
-                    sources.alternative(false);path.pop();path.push(low.substring(low.startsWith("elif ")?5:low.startsWith("elseif ")?7:8).trim());continue;
+                if(elseIfOffset(low)>0){
+                    sources.alternative(false);path.pop();path.push(condition(low).trim());continue;
                 }
                 if(low.equals("else")){sources.alternative(true);path.push("!("+path.pop()+")");continue;}
                 if(low.equals("endif")){sources.end();path.pop();continue;}
@@ -3458,13 +3472,13 @@ public final class ModelConverter {
         boolean joined=false,drawn=false;
         for(String line:lines){
             String low=lower(line);
-            if(low.startsWith("if ")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+            if(low.startsWith("if ")||elseIfOffset(low)>0){
                 boolean start=low.startsWith("if ");
                 // No sequential branch products. At most one subtree per arm
                 // keeps the number of ordered exits linear in the INI size.
                 if(drawn||start&&joined||++leaves>MAX_RUNTIME_ROWS)return null;
                 if(start)depth++;
-                String test=low.substring(low.startsWith("else if ")?8:low.indexOf(' ')+1);
+                String test=condition(low);
                 StringBuilder guard=new StringBuilder(start?"if":"elif");
                 Matcher token=PROVIDER_TOKEN.matcher(test);
                 for(int i=0;i<test.length();){
@@ -3505,7 +3519,7 @@ public final class ModelConverter {
             // An inherited register cannot be reconstructed from one trigger.
             // Explicit references to an already written slot are validated by
             // snapshotSource before the provider exits are collected.
-            if(low.startsWith("if ")||low.startsWith("elif ")||low.startsWith("else if ")||low.startsWith("elseif ")){
+            if(low.startsWith("if ")||elseIfOffset(low)>0){
                 if(low.matches(".*\\b(?:this|vb[0-9]+)\\b.*"))return false;
                 continue;
             }
@@ -3621,7 +3635,7 @@ public final class ModelConverter {
                     if(bindings.size()>MAX_RUNTIME_ROWS)return null;
                     continue;
                 }
-                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elseif ")||low.startsWith("elif ")){
+                if(low.equals("else")||elseIfOffset(low)>0){
                     GeometryBranch branch=branches.peek();if(branch==null||branch.otherwise)return null;
                     branch.otherwise=low.equals("else");branch.exit.addAll(bindings);
                     if(branch.exit.size()>MAX_RUNTIME_ROWS)return null;

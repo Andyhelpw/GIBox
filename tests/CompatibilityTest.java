@@ -565,7 +565,21 @@ public final class CompatibilityTest {
             "vb0 = ResourceCitlaliPosition\nif ($v0 == 1 || $v3 == 1)\nif $v4\nvb0 = ref ResourceA\nelse\nvb0 = ResourceA\nendif\nelse if $v18 == 1\nvb0 = ResourceCitlaliPosition\nendif")
             .replace("if $v0==1\nvb1 = ResourceB\nelse\nvb1 = ResourceCitlaliBlend\nendif",
             "vb1 = ResourceCitlaliBlend\nif ($v0==1||$v3==1)\nif $v4\nvb1 = ResourceB\nelse\nvb1 = ref ResourceB\nendif\nelse if $v18==1\nvb1 = ResourceB\nendif");
+        nested=nested.replace("else if $v18==1","elif $v18==1");
         GimiPatternsTest.put(src,"Citlali.ini",nested);
+        ModelConverter.Ini checked=new ModelConverter.Ini(src);
+        ModelConverter.Section blendCheck=checked.section("TextureOverrideCitlaliBlend");
+        Map<String,Integer> state=new HashMap<>(checked.vars);
+        state.put("$v18",1);
+        ok(checked.active(blendCheck,state).contains("vb1 = ResourceB"),"elif missed its selected weight");
+        ModelConverter.Section flow=new ModelConverter.Section("CommandListFlow");
+        Collections.addAll(flow.lines,"if $v0 == 0","vb0 = ResourceA","elif 1 / $v0 == 1","vb0 = ResourceB",
+            "else if $v0 == 2","vb0 = ResourceC","else","if 1 / $v0","vb0 = null","endif","endif");
+        for(int i=0;i<3;i++){
+            state.put("$v0",i);
+            ok(checked.active(flow,state).equals(Collections.singletonList("vb0 = Resource"+"ABC".charAt(i))),
+                "only evaluate and bind the first matching arm "+i);
+        }
         File tree=new File(base,"live-tree");
         ModelConverter.convert(src,null,tree,0,options,DECODE,new StringBuilder());
         List<Object> treeRows=Json.arr(Fixtures.part(tree,0).get("runtimeDraws"),"three reachable pairs plus UV",8,8);

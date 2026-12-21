@@ -28,7 +28,11 @@ final class TextureDiag {
     private static String lower(String s) { return s.toLowerCase(Locale.ROOT); }
     private static String[] kv(String l) { int p = l.indexOf('='); return p < 0 ? null : new String[]{lower(l.substring(0, p).trim()), l.substring(p + 1).trim()}; }
     private static String condition(String line) { String a = lower(line); return a.startsWith("if ") ? a.substring(3).trim() : null; }
-    private static String elseCondition(String line) { String a = lower(line); return a.startsWith("else if ") ? a.substring(8).trim() : a.startsWith("elif ") ? a.substring(5).trim() : a.startsWith("elseif ") ? a.substring(7).trim() : null; }
+    private static String elseCondition(String line) {
+        String low=lower(line);
+        int offset=ModelConverter.elseIfOffset(low);
+        return offset==0?null:low.substring(offset).trim();
+    }
     /** The diagnostic file of a model name (the folder name a successful conversion would have had). */
     static File file(File dir, String name) { return new File(dir, name + ".json"); }
 
