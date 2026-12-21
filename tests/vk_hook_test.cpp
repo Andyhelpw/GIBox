@@ -5888,6 +5888,23 @@ static void selectedSkinVerticesTrial(){
   const auto a=pair.inputWindows.at({"file:p","file:a"}),b=pair.inputWindows.at({"file:p","file:b"});
   assert(a.covers({0,64})&&a.covers({240,256})&&!a.covers({400,512}));
   assert(b.covers({400,512})&&b.covers({240,256})&&!b.covers({0,64}));
+  // One override can write two inputs. Keep the output slot observable,
+  // without enrolling the model for a fictitious two-hash match.
+  spec->passes[0].bindings={{"vb0",1}};spec->passes[0].pairedOutput="vb1";
+  spec->passes[1].bindings={{"ib",0x1234abcdu}};
+  const ms::SourceDraw sourceDraw{"1234abcd",0};
+  auto paired=ms::vkhook::findSkinLogicPass(*spec,sourceDraw);
+  assert(paired.inputPass==&spec->passes[0]);
+  ms::vkhook::readSkinInputs(pair,ms::PartSummary{},*spec,{sourceDraw});
+  assert(!pair.pcSkinInputs);
+  auto checked=skinInputDraw(pair,paired,input,rules);
+  assert(checked.bindings.size()==1&&checked.bindings.at("vb0").hash==1);
+  input.blendIdentity.hash=17;
+  assert(skinInputDraw(pair,paired,input,rules).bindings.empty());
+  pair.inputWindows.clear();indexSkinWindows(pair);
+  assert(pair.inputWindows.size()==2&&pair.inputSlots.second=="vb1");
+  spec->passes[0].pairedOutput.clear();
+  assert(!ms::vkhook::findSkinLogicPass(*spec,sourceDraw).inputPass);
   spec->passes[0].bindings={{"vb3",1},{"vb5",2}};
   spec->parts["draw"]={{"position","input","vb3"},{"blend","input","vb5"}};
   pair.inputWindows.clear();indexSkinWindows(pair);

@@ -83,6 +83,8 @@ public final class ModelConverter {
         boolean packingAlternates;
         final Map<String,Integer> liveTextures=new LinkedHashMap<>(),filterChannels=new LinkedHashMap<>();
         final Map<String,Map<String,String>> providerChoices=new LinkedHashMap<>();
+        // Logical provider ID -> the one TextureOverride which writes both inputs.
+        final Map<String,String> pairedTriggers=new HashMap<>();
         boolean independentProviders,splitAttributes;
         String geometrySelector;
         int geometryValue;
@@ -622,11 +624,28 @@ public final class ModelConverter {
                 if(ini.independentProviders){
                     // Only distinct file views used by this draw, never a product of Key/Present values.
                     List<Draw> rows=new ArrayList<>();rows.add(draw);
-                    for(int k=0;k<3;k++){
+                    String trigger=ini.pairedTriggers.get(draw.bindings.get(providerKey(0)));
+                    boolean paired=trigger!=null&&trigger.equals(ini.pairedTriggers.get(draw.bindings.get(providerKey(1))));
+                    if(paired){
+                        // The same branch selected both files. Preserve the pair even when
+                        // several exits share one Position or Blend. A pinned slot above
+                        // has no provider and therefore only expands the other stream.
+                        Map<String,String> weights=alternatives(ini,draw,1);
+                        for(Map.Entry<String,String> choice:alternatives(ini,draw,0).entrySet()){
+                            check(draws.size()+extra.size()+rows.size()<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
+                            Draw copy=new Draw(draw.part,draw.bindings,draw.count,draw.start);
+                            copy.base=draw.base;copy.hash=draw.hash;copy.issuer=draw.issuer;
+                            copy.bindings.put(streamKey(0),choice.getValue());
+                            copy.bindings.put(streamKey(1),weights.get(choice.getKey()));
+                            rows.add(copy);
+                        }
+                    }
+                    for(int k=paired?2:0;k<3;k++){
                         String field=streamKey(k),first=draw.bindings.get(field);
                         if(unbound(first))continue;
                         int bases=k==2&&ini.splitAttributes?1:rows.size();
                         for(String next:new LinkedHashSet<>(alternatives(ini,draw,k).values())){
+                            if(first.equals(next))continue;
                             check(draws.size()+extra.size()+rows.size()-1+bases<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
                             for(int i=0;i<bases;i++){
                                 Draw copy=new Draw(draw.part,rows.get(i).bindings,draw.count,draw.start);
@@ -1499,6 +1518,10 @@ public final class ModelConverter {
         if(group.pcMatrixView==null)group.pcMatrixView=view;
         else if(group.pcMatrixView!=view)group.pcMatrixView=0;
         Map<String,Object> evidence=new LinkedHashMap<>();
+        // One checked override writing two slots is not evidence of two original VB hashes.
+        if(positions.size()==1&&positions.equals(blends)&&ini.pairedTriggers.containsValue(positions.iterator().next())){
+            positions.clear();blends.clear();
+        }
         if(positions.size()==1&&blends.size()==1){
             evidence.put("position",positions.iterator().next());evidence.put("blend",blends.iterator().next());
         }
@@ -2624,7 +2647,7 @@ public final class ModelConverter {
             layout.probes.add(section.name);
         }
     }
-    private static String addSkinInput(LogicLayout layout,Map<Map<String,String>,String> passes,List<Object> inputs,
+    private static String addSkinInput(Ini ini,LogicLayout layout,Map<Map<String,String>,String> passes,List<Object> inputs,
                                        String[] hashes,String[] slots){
         Map<String,String> bindings=new LinkedHashMap<>();
         for(int k=0;k<2;k++)if(hashes[k]!=null){
@@ -2636,7 +2659,12 @@ public final class ModelConverter {
         name=passes.isEmpty()?"skin":"skin"+passes.size();
         while(layout.firstDraw.containsKey(name)||passes.containsValue(name))name+="_";
         passes.put(bindings,name);
-        inputs.add(Json.of("name",name,"bindings",bindings,"checks",new ArrayList<>(bindings.keySet())));
+        if(hashes[0]!=null&&hashes[0].equals(hashes[1])&&ini.pairedTriggers.containsValue(hashes[0])){
+            // The override never reads either original VB. Seed a single check
+            // and let the command list write both views, exactly once.
+            inputs.add(Json.of("name",name,"bindings",Json.of(slots[0],hashes[0]),
+                "checks",Collections.singletonList(slots[0]),"pairedOutput",slots[1]));
+        }else inputs.add(Json.of("name",name,"bindings",bindings,"checks",new ArrayList<>(bindings.keySet())));
         return name;
     }
     static LogicLayout layout(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,StringBuilder why)throws Exception{
@@ -2693,7 +2721,7 @@ public final class ModelConverter {
         Map<Map<String,String>,String> skinPasses=new LinkedHashMap<>();
         List<Object> skinInputs=new ArrayList<>();
         // Layer-only packages discover their first IB during the transparency probe.
-        String commonSkin=multiple?null:addSkinInput(L,skinPasses,skinInputs,hash,slot);
+        String commonSkin=multiple?null:addSkinInput(ini,L,skinPasses,skinInputs,hash,slot);
         Map<String,Set<String>> captured=new HashMap<>();
         // A material snapshot may only exist on a non-default branch.
         List<List<Draw>> materialDraws=new ArrayList<>(L.drawn);
@@ -2724,7 +2752,7 @@ public final class ModelConverter {
                     }
                 }
             }
-            String skinPass=multiple?addSkinInput(L,skinPasses,skinInputs,hash,slot):commonSkin;
+            String skinPass=multiple?addSkinInput(ini,L,skinPasses,skinInputs,hash,slot):commonSkin;
             addLogicPass(L,d.part,d.hash,first,count,hash,slot);
             Map<String,Object> r=new LinkedHashMap<>();
             if(d.layerFields!=null)r.putAll(d.layerFields);
@@ -3405,6 +3433,60 @@ public final class ModelConverter {
         }
         return result;
     }
+    private static boolean pairedProvider(Ini ini,Section section,String hash,List<String> lines,
+            Set<String> slots,Set<Map<String,String>> exits,Map<String,Resource> assets,Section projection,
+            Map<String,Map<String,String>> providers,Map<String,String> paired){
+        if(!hash.matches("[0-9a-f]{8}")||paired.containsValue(hash))return false;
+        boolean drawn=false;
+        for(String line:lines){
+            String low=lower(line);
+            // An inherited register cannot be reconstructed from one trigger.
+            // Explicit references to an already written slot are validated by
+            // snapshotSource before the provider exits are collected.
+            if(low.startsWith("if ")||low.startsWith("elif ")||low.startsWith("else if ")||low.startsWith("elseif ")){
+                if(low.matches(".*\\b(?:this|vb[0-9]+)\\b.*"))return false;
+                continue;
+            }
+            if(low.equals("else")||low.equals("endif"))continue;
+            String[] pair=kv(line);if(pair==null)return false;
+            String key=pair[0];
+            if(key.equals("draw")){
+                if(drawn)return false;
+                drawn=true;
+            }else if(slots.contains(key)||scratchReference(key)){
+                if(drawn)return false;
+            }else if(!key.matches("hash|handling|match_priority|filter_index"))return false;
+        }
+        Map<String,String> initial=new Evaluated(ini,section,ini.vars,assets).bindings;
+        String[] at=new String[2];
+        for(String slot:slots){
+            if(!slot.matches("vb(?:[0-9]|[12][0-9]|3[01])"))return false;
+            Resource asset=assets.get(initial.get(slot));
+            if(asset==null)return false;
+            int kind=streamKind(asset,slot);
+            if(kind<0||kind>1||at[kind]!=null)return false;
+            at[kind]=slot;
+        }
+        String first=initial.get(at[0]),second=initial.get(at[1]);
+        Set<List<String>> tuples=new LinkedHashSet<>();
+        for(Map<String,String> state:exits){
+            String a=state.get(at[0]),b=state.get(at[1]);
+            if(unbound(a)||unbound(b)||!assets.containsKey(a)||!assets.containsKey(b)||
+               streamKind(assets.get(a),at[0])!=0||streamKind(assets.get(b),at[1])!=1)return false;
+            tuples.add(Arrays.asList(a,b));
+        }
+        if(!tuples.remove(Arrays.asList(first,second)))return false;
+        for(int kind=0;kind<2;kind++){
+            String id=providerId(section.name.substring(15),kind);
+            Map<String,String> choices=new LinkedHashMap<>();
+            int index=0;
+            for(List<String> tuple:tuples)choices.put(Integer.toString(index++),tuple.get(kind));
+            providers.put(id,choices);paired.put(id,hash);
+        }
+        projection.lines.add(at[0]+" = "+first);
+        projection.lines.add(at[1]+" = "+second);
+        return true;
+    }
     /** Collect explicit draw snapshots along branches without evaluating their conditions. */
     static Map<String,Section> runtimeGeometrySections(Ini ini,File src)throws Exception{
         Map<String,Section> projected=new LinkedHashMap<>(ini.sections);
@@ -3413,6 +3495,8 @@ public final class ModelConverter {
         Map<String,Resource> assets=null;
         boolean conditionalGeometry=false;
         Map<String,Map<String,String>> providerViews=new LinkedHashMap<>();
+        Map<String,String> paired=new HashMap<>();
+        Set<String> triggerHashes=new HashSet<>(),duplicates=new HashSet<>();
         int[] remaining={MAX_PROJECTION_LINES};
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             String name=entry.getKey();Section section=entry.getValue();
@@ -3425,6 +3509,7 @@ public final class ModelConverter {
             if(!geometryLines(ini.sections,section,lines,new HashSet<>(),remaining))return null;
             List<String[]> commands=new ArrayList<>();
             for(String line:lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
+            for(String[] field:commands)if(field[0].equals("hash")&&!triggerHashes.add(lower(field[1])))duplicates.add(lower(field[1]));
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
             if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
             boolean provider=!indexed&&lines.stream().anyMatch(l->lower(l).startsWith("if "))&&
@@ -3544,11 +3629,15 @@ public final class ModelConverter {
             }
             if(!branches.isEmpty())return null;
             if(provider){
-                // Only project a standalone, single-slot provider with a file-backed
-                // binding on every exit. Keep all original conditions in logicData.
+                // Every exit must identify the file-backed input(s).
                 if(assets==null)assets=resources(ini,src,ini.vars);
                 Set<String> slots=new LinkedHashSet<>();
                 for(Map<String,String> state:bindings)for(String key:state.keySet())if(key.matches("vb[0-9]+"))slots.add(key);
+                if(slots.size()==2){
+                    if(!pairedProvider(ini,section,hash,lines,slots,bindings,assets,projection,providerViews,paired))return null;
+                    projected.put(name,projection);
+                    continue;
+                }
                 if(slots.size()!=1)return null;
                 String slot=slots.iterator().next();
                 Set<String> files=new LinkedHashSet<>();
@@ -3572,7 +3661,8 @@ public final class ModelConverter {
             }
             projected.put(name,projection);
         }
-        if(!conditionalGeometry||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry))return null;
+        if(!conditionalGeometry||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry)||
+            !Collections.disjoint(duplicates,paired.values()))return null;
         if(!inheritedAuto.isEmpty()){
             List<LogicSection> sections=logicSections(ini,new StringBuilder());
             if(sections==null)return null;
@@ -3589,6 +3679,7 @@ public final class ModelConverter {
             // recognised Present loops. Other programs can still use live slots.
             try{if(Animation.parse(ini)!=null)return null;}
             catch(IllegalArgumentException ignored){/* not a fixed-frame loop */}
+            ini.pairedTriggers.putAll(paired);
             ini.providerChoices.putAll(providerViews);ini.independentProviders=true;
             // Keep the complete rows for shaders/layers which address a packed
             // vertex ID themselves. Ordinary indexed consumers can rebase VB1.
@@ -3671,7 +3762,7 @@ public final class ModelConverter {
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
             catch(IllegalArgumentException ex){
                 if(o.review!=null)o.review.links=before;
-                ini.runtimeDraws.clear();ini.coreDraws=null;ini.providerChoices.clear();ini.independentProviders=false;ini.splitAttributes=false;
+                ini.runtimeDraws.clear();ini.coreDraws=null;ini.providerChoices.clear();ini.pairedTriggers.clear();ini.independentProviders=false;ini.splitAttributes=false;
                 log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         }
         return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);

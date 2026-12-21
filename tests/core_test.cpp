@@ -313,6 +313,39 @@ int main(int argc,char**argv){
   std::cout<<"Live slots: PASS (filter_index switches materials, packed geometry preserved)\n";
   return 0;
  }
+ if(argc==3&&std::string(argv[1])=="--live-paired"){
+  auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
+  LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
+  assert(m->logic.choices.size()==1&&m->parts.size()==1);
+  std::set<std::string> signatures;
+  for(const auto& row:m->parts.front().runtimeDraws){
+   signatures.insert(row.resourceKeys.begin(),row.resourceKeys.end());
+  }
+  const auto& input=m->logic.passes.front();
+  const bool shared=input.pairedOutput=="vb5";
+  for(int value:{0,1,2,0}){
+   assert(driver.set("$v0",value==1)&&driver.set("$v18",value==2));
+   unsigned inputs=0,segments=0;
+   for(const auto& pass:m->logic.passes){
+    migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
+    for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
+    if(!m->logic.parts.count(pass.name)){
+     assert(pass.bindings.size()==1&&pass.checks.size()==1&&pass.pairedOutput==(shared?"vb5":"vb1"));
+     auto related=driver.observe(d);
+     assert(related.unsupported.empty()&&related.selected.count(pass.checks.front())&&related.selected.count(pass.pairedOutput));
+     driver.useRelated(pass.name,related);++inputs;continue;
+    }
+    const auto draw=driver.drawLive(pass.name,d);
+    assert(draw.packed==1&&signatures.count(draw.signature));
+    assert((draw.signature.find("position=file:first.buf")!=std::string::npos)==(value==1));
+    assert((draw.signature.find("blend=file:second.buf")!=std::string::npos)==(value==1||(value==2&&shared)));
+    ++segments;
+   }
+   assert(inputs==1&&segments==2);
+  }
+  std::cout<<"Paired VB: PASS (one trigger, correlated outputs, live restore)\n";
+  return 0;
+ }
  // Drive a converted model through the same live passes as the Vulkan path.
  if(argc==5&&(std::string(argv[1])=="--live-branches"||std::string(argv[1])=="--live-instances"||
               std::string(argv[1])=="--live-auto-instances"||std::string(argv[1])=="--live-effects")){

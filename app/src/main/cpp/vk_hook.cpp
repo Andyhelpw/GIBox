@@ -1941,7 +1941,7 @@ void indexSkinWindows(SharedSkin& skin){
   for(const auto& f:fields->second){
    if(f.pass!=input->name||(f.name!="position"&&f.name!="blend"))continue;
    auto& slotName=f.name=="position"?current.first:current.second;
-   if(!slotName.empty()||!input->bindings.count(f.slot))return;
+   if(!slotName.empty()||!input->provides(f.slot))return;
    slotName=f.slot;
   }
   if(current.first.empty()||current.second.empty()||current.first==current.second)return;
@@ -9204,6 +9204,21 @@ uint32_t skinVertexHash(const migoto::Engine& engine,std::optional<uint32_t> raw
 migoto::DrawInfo skinInputDraw(const SharedSkin& profile,const SkinLogicPass& route,const SkinSource& source,const migoto::Engine& engine){
  const auto& pass=*route.inputPass;
  migoto::DrawInfo d;d.live=true;d.checks=pass.checks;d.call.emplace("vertex_count",float(source.vertices));
+ // A paired pass records one trigger, even if a draw-local VB hides
+ // that field. Both output identities come from the executed override.
+ if(!pass.pairedOutput.empty()){
+  if(pass.bindings.size()!=1)return d;
+  const auto& trigger=*pass.bindings.begin();
+  // An IB-derived alias cannot overrule positive evidence for a different
+  // declared input. An empty selection will fail the packed row lookup.
+  const auto conflicts=[&](const auto& input,uint64_t stride){
+   const uint64_t bytes=uint64_t(source.vertices)*stride;
+   return input.bytes==bytes&&skinVertexHash(engine,input.hash,bytes,trigger.second)!=trigger.second;
+  };
+  if(conflicts(source.restIdentity,40)||conflicts(source.blendIdentity,32))return d;
+  d.bindings.emplace(trigger.first,migoto::Ref::game(trigger.second));
+  return d;
+ }
  for(const auto& field:profile.logic->parts.at(route.pass->name)){
   if(field.pass!=pass.name||(field.name!="position"&&field.name!="blend"))continue;
   const auto alias=pass.bindings.find(field.slot);
@@ -18923,7 +18938,7 @@ SkinLogicPass findSkinLogicPass(const LogicSpec& logic,const SourceDraw& draw){
   if((field.name!="position"&&field.name!="blend")||field.pass==selected->name)continue;
   if(route.inputPass&&route.inputPass->name!=field.pass)return {};
   const auto source=std::find_if(logic.passes.begin(),logic.passes.end(),[&](const auto& p){return p.name==field.pass;});
-  if(source==logic.passes.end()||!source->bindings.count(field.slot))return {};
+  if(source==logic.passes.end()||!source->provides(field.slot))return {};
   route.inputPass=&*source;
  }
  return route;

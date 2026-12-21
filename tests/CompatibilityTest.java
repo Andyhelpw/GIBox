@@ -533,6 +533,53 @@ public final class CompatibilityTest {
             Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
             ok(check.waitFor()==0,"native provider layout");
         }
+        // A single checked override can write both skin inputs. Its exits are
+        // tuples; mixing A with the original weights is never a legal choice.
+        String joint=text.substring(0,text.indexOf("[TextureOverrideCitlaliPosition]"))
+            +"[TextureOverrideInput]\nhash = 11111111\nrun = CommandListBoth\nhandling = skip\ndraw = 6,0\n"
+            +"[CommandListBoth]\nif "+flags+"\nResourceView = ref ResourceA\nvb0 = ref ResourceView\nvb1 = ResourceB\n"
+            +"else\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceCitlaliBlend\nendif\n"
+            +text.substring(text.indexOf("[TextureOverrideCitlaliTexcoord]"));
+        GimiPatternsTest.put(src,"Citlali.ini",joint);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"joint provider fell back to enumeration");
+        File paired=new File(base,"paired-output");
+        ModelConverter.convert(src,null,paired,0,options,DECODE,new StringBuilder());
+        Map<String,Object> pairedPart=Fixtures.part(paired,0);
+        ok(!pairedPart.containsKey("sourceSkin"),"one override is not evidence for two PC input hashes");
+        List<Object> pairedRows=Json.arr(pairedPart.get("runtimeDraws"),"two pairs plus independent UV per part",6,6);
+        for(Object row:pairedRows){
+            String sig=row.toString();
+            ok(sig.contains("first.buf")==sig.contains("second.buf"),"mixed mutually exclusive inputs "+sig);
+        }
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",paired.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired input playback");
+        // The same Position may legitimately have two Blend views. Do not
+        // infer the missing fourth pair. Moving the slots changes no layout.
+        String triples=joint.replace("else\nvb0 = ResourceCitlaliPosition",
+            "else if $v18 == 1\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceB\nelse\nvb0 = ResourceCitlaliPosition");
+        int attributes=triples.indexOf("[TextureOverrideCitlaliTexcoord]");
+        triples=triples.substring(0,attributes).replace("vb0 =","vb3 =").replace("vb1 =","vb5 =")+triples.substring(attributes);
+        File moved=new File(base,"paired-moved");
+        GimiPatternsTest.put(src,"Citlali.ini",triples);
+        ModelConverter.convert(src,null,moved,0,options,DECODE,new StringBuilder());
+        List<Object> movedRows=Json.arr(Fixtures.part(moved,0).get("runtimeDraws"),"three pairs plus UV per part",8,8);
+        for(Object row:movedRows)ok(!row.toString().contains("first.buf")||row.toString().contains("second.buf"),
+            "invented a fourth combination "+row);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",moved.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"non-default slots and shared position");
+        GimiPatternsTest.put(src,"Citlali.ini",joint.replace("ib = ResourceCitlaliHeadIB",
+            "ib = ResourceCitlaliHeadIB\nvb0 = ResourceCitlaliPosition"));
+        File fixedPart=new File(base,"paired-fixed");
+        ModelConverter.convert(src,null,fixedPart,0,options,DECODE,new StringBuilder());
+        List<Object> fixedRows=Json.arr(Fixtures.part(fixedPart,0).get("runtimeDraws"),"one local slot",6,6);
+        for(Object row:fixedRows)if(Fixtures.number(Json.obj(row,"pinned"),"sourceSlot")==0)
+            ok(!row.toString().contains("first.buf"),"pinned Position switched with the paired Blend");
+        GimiPatternsTest.put(src,"Citlali.ini",joint+"\n[TextureOverrideOther]\nhash = 11111111\nhandling = skip\n");
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"do not synthesize ambiguous triggers");
+        for(String unsafe:new String[]{"vb1 = null","vb1 = ResourceC","vb1 = ResourceA","vb1 = ref vb7","vb1 = ResourceB\nvb2 = ResourceC"}){
+            GimiPatternsTest.put(src,"Citlali.ini",joint.replace("vb1 = ResourceB",unsafe));
+            ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"invalid stream pair "+unsafe);
+        }
         // A draw can pin the default Position even when its provider switches.
         // Sharing the initial file must not import the provider's other views.
         String fixed=text.replace("ib = ResourceCitlaliHeadIB","ib = ResourceCitlaliHeadIB\nvb0 = ResourceCitlaliPosition");

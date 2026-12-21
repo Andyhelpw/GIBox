@@ -320,7 +320,11 @@ struct LogicSpec {
  std::optional<Selector> geometrySelector{};
  MaterialCalls materialCalls;
  struct File {std::string ns,file,text;};
- struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;};
+ struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;
+  // A single checked override may produce a second VB without a second input hash.
+  std::string pairedOutput{};
+  bool provides(const std::string& slot)const{return bindings.count(slot)||(!pairedOutput.empty()&&pairedOutput==slot);}
+ };
  struct Field {std::string name,pass,slot;};
  std::vector<File> files;std::map<std::string,std::string> resources;std::vector<Pass> passes;
  std::map<std::string,std::vector<Field>> parts;            // part -> its fields; the part's pass is the one named like it
@@ -372,6 +376,17 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
   for(auto& kv:b.object){require(logicSlot(kv.first)&&kv.second.type==Json::String&&!kv.second.string.empty()&&kv.second.string.size()<=8&&kv.second.string.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos,"logic：绑定无效："+x.name+" "+kv.first);
    x.bindings[kv.first]=uint32_t(std::stoul(kv.second.string,nullptr,16));}
   for(auto& c:jarr(p,"checks",1,32)){require(c.type==Json::String&&logicSlot(c.string),"logic：检查项无效："+x.name);x.checks.push_back(c.string);}
+  if(p.at("pairedOutput").type!=Json::Null){
+   x.pairedOutput=jstr(p,"pairedOutput",16);
+   const auto vertexSlot=[](const std::string& slot){
+    return slot.size()>=3&&slot.size()<=4&&slot.compare(0,2,"vb")==0&&
+           slot.find_first_not_of("0123456789",2)==slot.npos&&
+           (slot.size()==3||(slot[2]!='0'&&slot.compare(2,2,"31")<=0));
+   };
+   require(x.bindings.size()==1&&x.checks.size()==1&&x.bindings.count(x.checks.front())&&
+           vertexSlot(x.checks.front())&&vertexSlot(x.pairedOutput)&&x.checks.front()!=x.pairedOutput,
+           "logic：成对蒙皮输出槽位无效："+x.name);
+  }
   const auto& call=p.at("call");if(call.type!=Json::Null){require(call.type==Json::Object&&call.object.size()<=6,"logic：调用参数无效："+x.name);
    static const std::set<std::string> keys={"vertex_count","index_count","instance_count","first_vertex","first_index","first_instance"};
    for(auto& kv:call.object){require(keys.count(kv.first),"logic：未知的调用参数："+kv.first);x.call[kv.first]=float(jnum(kv.second,0,0xffffffffull,"logic 调用参数 "+kv.first));}}
