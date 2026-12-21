@@ -3589,9 +3589,13 @@ public final class ModelConverter {
             for(String line:lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
             for(String[] field:commands)if(field[0].equals("hash")&&!triggerHashes.add(lower(field[1])))duplicates.add(lower(field[1]));
             boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
-            if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
-            boolean provider=!indexed&&lines.stream().anyMatch(l->lower(l).startsWith("if "))&&
-                commands.stream().anyMatch(a->a[0].matches("vb[0-9]+"));
+            // A single override may bind both skin streams unconditionally.
+            // It must pass the same layout and trigger checks even when only
+            // the UV provider (or no provider) changes between draws.
+            long outputs=indexed?0:commands.stream().map(a->a[0])
+                .filter(key->key.matches("vb[0-9]+")).distinct().limit(3).count();
+            if(!indexed&&outputs==0)continue;
+            boolean provider=outputs==2||outputs!=0&&lines.stream().anyMatch(l->lower(l).startsWith("if "));
             boolean explicitDraw=commands.stream().anyMatch(pair->indexedCommand(pair[0]));
             String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
             if(explicitDraw&&!hash.isEmpty()){
@@ -3746,7 +3750,7 @@ public final class ModelConverter {
             }
             projected.put(name,projection);
         }
-        if(!conditionalGeometry||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry)||
+        if((!conditionalGeometry&&paired.isEmpty())||!Collections.disjoint(unboundAuto.keySet(),explicitGeometry)||
             !Collections.disjoint(duplicates,paired.values()))return null;
         if(!inheritedAuto.isEmpty()){
             List<LogicSection> sections=logicSections(ini,new StringBuilder());

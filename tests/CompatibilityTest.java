@@ -610,6 +610,24 @@ public final class CompatibilityTest {
         }
         if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",paired.getAbsolutePath())
             .inheritIO().start().waitFor()==0,"paired input playback");
+        // A static pair is still a single check, including when only the
+        // independently supplied UV stream has a selector.
+        String constant=joint.substring(0,joint.indexOf("[CommandListBoth]"))
+            +"[CommandListBoth]\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceCitlaliBlend\n"
+            +joint.substring(joint.indexOf("[TextureOverrideCitlaliTexcoord]"));
+        for(boolean uv:new boolean[]{true,false}){
+            String cfg=uv?constant:constant.replace("if $v19 == 1\nResourceView = ref ResourceC\nvb1 = ref ResourceView\nelse\nvb1 = ResourceCitlaliTexcoord\nendif","vb1 = ResourceCitlaliTexcoord");
+            GimiPatternsTest.put(src,"Citlali.ini",cfg);
+            File fixedPair=new File(base,"constant-pair-"+uv);
+            ModelConverter.convert(src,null,fixedPair,0,options,DECODE,new StringBuilder());
+            ok(!Fixtures.part(fixedPair,0).containsKey("sourceSkin"),"constant pair invented a second hash, UV selector="+uv);
+            Map<String,Object> logic=Json.obj(Fixtures.manifest(fixedPair).get("logic"),"constant logic");
+            Map<String,Object> pass=Json.obj(Json.arr(logic.get("passes"),"passes",1,64).get(0),"skin");
+            ok("vb1".equals(pass.get("pairedOutput"))&&Json.obj(pass.get("bindings"),"bindings").size()==1,
+                "constant pair checked twice "+pass);
+            if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,uv?"--live-pair-uv":"--live-pair-fixed",fixedPair.getAbsolutePath())
+                .inheritIO().start().waitFor()==0,"static input pair playback");
+        }
         // The same Position may legitimately have two Blend views. Do not
         // infer the missing fourth pair. Moving the slots changes no layout.
         String triples=joint.replace("else\nvb0 = ResourceCitlaliPosition",

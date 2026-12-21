@@ -313,8 +313,11 @@ int main(int argc,char**argv){
   std::cout<<"Live slots: PASS (filter_index switches materials, packed geometry preserved)\n";
   return 0;
  }
- if(argc==3&&(std::string(argv[1])=="--live-paired"||std::string(argv[1])=="--live-tree")){
+ if(argc==3&&(std::string(argv[1])=="--live-paired"||std::string(argv[1])=="--live-tree"||
+              std::string(argv[1])=="--live-pair-uv"||std::string(argv[1])=="--live-pair-fixed")){
   const bool tree=std::string(argv[1])=="--live-tree";
+  const bool uv=std::string(argv[1])=="--live-pair-uv";
+  const bool fixed=uv||std::string(argv[1])=="--live-pair-fixed";
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
   LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
   assert(m->logic.choices.size()==1&&m->parts.size()==1);
@@ -327,6 +330,7 @@ int main(int argc,char**argv){
   for(int value:{0,1,2,3,4,0}){
    if(value>2&&!tree)continue;
    assert(driver.set("$v0",value==1||value==4)&&driver.set("$v18",value==2));
+   if(fixed){assert(driver.set("$v19",value==1));}
    if(tree){assert(driver.set("$v3",value==3)&&driver.set("$v4",value==4));}
    unsigned inputs=0,segments=0;
    for(const auto& pass:m->logic.passes){
@@ -342,7 +346,8 @@ int main(int argc,char**argv){
     }
     const auto draw=driver.drawLive(pass.name,d);
     assert(draw.packed==1&&signatures.count(draw.signature));
-    const bool alternate=value==1||value>2;
+    const bool alternate=!fixed&&(value==1||value>2);
+    if(fixed){assert((draw.signature.find("texcoord=file:third.buf")!=std::string::npos)==(uv&&value==1));}
     assert((draw.signature.find("position=file:first.buf")!=std::string::npos)==alternate);
     assert((draw.signature.find("blend=file:second.buf")!=std::string::npos)==(alternate||(value==2&&(tree||shared))));
     ++segments;
