@@ -233,6 +233,8 @@ struct DrawInfo {
  bool offsetRegex=false;
  // Device-proven equivalents of public API lists. Author lists retain their original identity.
  const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
+ // A verified material-only replacement. Never changes shader filter values.
+ const std::map<const ListSection*,ListSection*>* materialLists=nullptr;
  bool packedMaterials=false;
  unsigned reflectedMaterials=0;
  std::array<unsigned,3> sampledRoles{~0u,~0u,~0u};
@@ -1256,6 +1258,10 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
   if(s.draw&&s.draw->nativeLists){
    const auto at=s.draw->nativeLists->find(target);
    if(at!=s.draw->nativeLists->end())list=at->second;
+  }
+  if(s.draw&&s.draw->materialLists&&s.shaderStack.empty()&&list==target){
+   const auto at=s.draw->materialLists->find(target);
+   if(at!=s.draw->materialLists->end())list=at->second;
   }
   if(s.draw&&s.draw->isolateComposites&&!together&&planIndependentComposite(s,*list))return;
   if(together){bool saved=s.post;s.post=false;s.e.runList(list->pre,s);s.post=true;s.e.runList(list->post,s);s.post=saved;}

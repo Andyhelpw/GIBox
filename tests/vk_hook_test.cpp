@@ -2857,6 +2857,119 @@ drawindexed = 3, 0, 0
  assert(skin.value("$\\TexFx\\alpha")==0);
  std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, Component ranges and instances, draw snapshots and rollback)\n";
 }
+static void reflectedMaterialTrial(){
+ using namespace ms::vkcap;
+ const auto folder=std::filesystem::path(__FILE__).parent_path().parent_path()/"third_party/gimi-libraries/Libraries";
+ const std::string source=R"ini(
+[ResourceN]
+[ResourceD]
+[ResourceL]
+[ResourceD2]
+[TextureOverrideMaterial]
+hash = 1234abcd
+ps-t0 = ResourceN
+ps-t1 = ResourceD
+ps-t2 = ResourceL
+run = CommandList\global\ORFix\ORFix
+drawindexed = 3,0,0
+ps-t0 = ResourceD2
+ps-t1 = ResourceL
+run = CommandList\global\ORFix\NNFix
+drawindexed = 6,3,0
+)ini";
+ const std::vector<migoto::IniFile> files{{"",source},{"ORFix.ini",ms::text((folder/"ORFix.ini").string())},
+                                         {"ORFixAPI.ini",ms::text((folder/"ORFixAPI.ini").string())}};
+ migoto::IniSet ini;for(const auto& file:files)ini.add(file);
+ const auto* fix=ini.find(materialFixList);assert(fix);
+ auto routes=materialReorders(ini,*fix);
+ assert(routes.count(6)&&routes.count(9)&&routes.count(30)&&routes.count(57)&&!routes.count(0));
+ migoto::Engine engine;engine.load(files,true);engine.start();
+ BoundMaterialReorders active(engine,routes);
+ for(auto key:{6,9,30,57})assert(active.targets.count(key)&&active.targets.at(key).size()==2);
+ auto test=[&](unsigned order){
+  migoto::DrawInfo draw;draw.live=true;
+  draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  draw.checks={"ib"};
+  for(unsigned i=0;i<3;i++)draw.bindings["ps-t"+std::to_string(i)]=migoto::Ref::game(100+i);
+  draw.materialLists=&active.targets.at(order);
+  draw.hasModAsset=[](const auto&){return true;};
+  const auto result=engine.draw(draw);
+  for(auto& why:result.unsupportedCommands)std::cerr<<why<<std::endl;
+  assert(!result.unsupported&&result.draws.size()==2);
+  for(unsigned i=0;i<3;i++){
+   auto slot="ps-t"+std::to_string(i);
+   unsigned role=(order>>(2*i))&3;
+   const auto original=draw.bindings.at(slot);
+   const auto expected=role==1?migoto::Ref::mod("resourced"):role==2?migoto::Ref::mod("resourcel"):role==3?migoto::Ref::mod("resourcen"):original;
+   const auto next=role==1?migoto::Ref::mod("resourced2"):role==2?migoto::Ref::mod("resourcel"):original;
+   assert(result.draws[0].bindings.at(slot)==expected);
+   assert(result.draws[1].bindings.at(slot)==next);
+  }
+ };
+ for(unsigned key:{6u,9u,30u,57u})test(key);
+ // Without PC input-layout evidence, do not reinterpret a fourth input as
+ // a standard triple, or source an absent lightmap from a game descriptor.
+ for(bool extra:{false,true}){
+  auto altered=files;
+  auto at=altered[0].text.find("ps-t2 = ResourceL");
+  assert(at!=std::string::npos);
+  altered[0].text.replace(at,std::strlen("ps-t2 = ResourceL"),extra?"ps-t2 = ResourceL\nps-t3 = ResourceD2":"ps-t2 = null");
+  migoto::Engine guarded;guarded.load(altered,true);guarded.start();
+  BoundMaterialReorders views(guarded,routes);
+  migoto::DrawInfo input;input.live=true;input.materialLists=views.index[30];
+  input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  assert(guarded.draw(input).unsupported);
+ }
+ // Enter through the Vulkan INI planner as well, with a cold and a warm
+ // engine. A missing descriptor must not activate the material projection.
+ {
+  assert(texturePrograms.empty());
+  TextureProgram program;auto& iniProgram=program.original.emplace();
+  iniProgram.files=files;iniProgram.hashes.insert(0x1234abcd);iniProgram.reorders=routes;
+  for(auto name:{"resourced","resourced2","resourcel","resourcen"})iniProgram.images[name]=name;
+  texturePrograms.push_back(std::move(program));T().renderMods.push_back("material-routing");
+  auto dev=std::make_unique<TintDevice>();
+  TintSet set;set.shape=3;set.written=7;
+  for(unsigned i=0;i<3;i++)set.images[i].imageView=fake<VkImageView>(0xa001+i);
+  std::array<TintSet*,8> sets{};sets[0]=&set;
+  MaterialTextureSlots slots{};
+  for(unsigned i=0;i<3;i++)slots[i]=ResourceSlot{ResourceKind::Texture,0,i};
+  slots.order=57;
+  TintCmd bind{};
+  RenderDraw call;call.indexed=true;call.instances=1;call.count=9;call.indices.push_back({0x1234abcd,0,9});
+  auto run=[&](bool ready){
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   assert(out&&out->unsupported!=ready);
+   if(!ready)return;
+   assert(out->draws.size()==2&&targets.at("ps-t0").second==0);
+   assert(out->draws[0].bindings.at("ps-t0")==migoto::Ref::mod("resourced"));
+   assert(out->draws[0].bindings.at("ps-t1")==migoto::Ref::mod("resourcel"));
+   assert(out->draws[0].bindings.at("ps-t2")==migoto::Ref::mod("resourcen"));
+   assert(!out->draws[1].bindings.count("ps-t2"));
+  };
+  run(true);set.images[1].imageView=VK_NULL_HANDLE;run(false);
+  set.images[1].imageView=fake<VkImageView>(0xa002);run(true);
+  slots.order=0;run(false);
+  T().renderMods.pop_back();texturePrograms.clear();
+ }
+ if(const char* paths=std::getenv("GIBOX_TEST_MATERIAL_MODULES")){
+  std::ifstream input(paths);assert(input);
+  unsigned matched=0,unknown=0;
+  std::string path;
+  while(std::getline(input,path)){
+   std::ifstream f(path,std::ios::binary|std::ios::ate);assert(f);
+   const auto size=size_t(f.tellg());assert(size&&size%4==0&&size<=(1u<<20));
+   std::vector<uint32_t> words(size/4);f.seekg(0);f.read(reinterpret_cast<char*>(words.data()),size);assert(f);
+   const auto slots=materialTextureSlots(words.data(),words.size());
+   if(!slots.order||!routes.count(slots.order)){unknown++;continue;}
+   for(unsigned i=0;i<3;i++)if(slots[i])assert(((slots.order>>(2*slots[i]->binding))&3)==i+1);
+   test(slots.order);matched++;
+  }
+  std::cout<<"ORFix captured PS: "<<matched<<" material permutations, "<<unknown<<" unclassified"<<std::endl;
+ }
+ std::cout<<"ORFix reflected materials PASS (stock lists, ordered draws, NNFix, caller slot preservation)"<<std::endl;
+}
 static void defaultLibraryPackTrial(){
  const char* path=std::getenv("GIBOX_TEST_LIBRARY_PACK");
  if(!path)return;
@@ -7039,6 +7152,7 @@ int main(){
  indirectRecordingTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
+ reflectedMaterialTrial();
  defaultLibraryPackTrial();
  publicRuntimeTrial();
  publicObservationTrial();

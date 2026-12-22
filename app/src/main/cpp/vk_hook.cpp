@@ -1140,6 +1140,125 @@ struct ControlStream {
  unsigned role;
  std::vector<std::pair<unsigned,unsigned>> ranges;
 };
+// Resolve only permutations explicitly used by the installed ORFix. Multiple
+// PC filters can share one permutation, so never publish an invented vs/ps ID.
+constexpr char materialFixList[]="commandlist\\global\\orfix\\fixlogic";
+using MaterialReorders=std::map<uint8_t,std::string>;
+MaterialReorders materialReorders(const migoto::IniSet& ini,const migoto::Section& fix){
+ MaterialReorders routes;
+ for(const auto& line:fix.lines){
+  if(migoto::lower(line.key)!="run")continue;
+  std::string target;
+  if(!migoto::namespacedSection(migoto::lower(line.val),fix.ns,target))continue;
+  const auto* list=ini.find(target);
+  if(!list||list->path!=fix.path||list->lines.size()!=3)continue;
+  unsigned key=0,used=0;
+  for(unsigned i=0;i<3;i++){
+   const auto& write=list->lines[i];
+   if(migoto::lower(write.key)!="ps-t"+std::to_string(i)){key=0;break;}
+   const auto rhs=migoto::lower(write.val);
+   const unsigned role=rhs=="ref resourcediffuse unless_null"?1:
+                       rhs=="ref resourcelightmap unless_null"?2:
+                       rhs=="ref resourcenormalmap unless_null"?3:0;
+   if(i==2&&rhs=="ref resourcepst2 unless_null")break;
+   if(!role||(used&(1u<<role))){key=0;break;}
+   used|=1u<<role;
+   key|=role<<(i*2);
+  }
+  if(key&&(used&6)==6)routes.emplace(uint8_t(key),migoto::lower(target));
+ }
+ return routes;
+}
+// Reference already took its snapshots. A missing input must not be taken
+// from a game descriptor whose role can differ from the PC input register.
+struct RestoreMaterialSlots final:migoto::Command {
+ bool normal;
+ explicit RestoreMaterialSlots(bool withNormal):normal(withNormal){}
+ void run(migoto::RunState& state)override{
+  if(!state.bindings||!state.draw)return;
+  const auto mod=[&](const char* slot){
+   const auto at=state.bindings->find(slot);
+   return at!=state.bindings->end()&&at->second.kind==migoto::Ref::Mod;
+  };
+  if(!mod("ps-t0")||!mod("ps-t1")||(normal&&(!mod("ps-t2")||mod("ps-t3")))){
+   migoto::resourceUnsupported(state,normal?"ORFix":"NNFix","无法确认标准材质输入，保留原版绘制");
+   return;
+  }
+  // Spare destinations, e.g. a shadow ramp in the third slot, keep the
+  // caller's descriptor. Never reuse the previous draw's normal on NNFix.
+  for(const auto* slot:{"ps-t0","ps-t1","ps-t2"}){
+   auto at=state.bindings->find(slot);
+   if(at==state.bindings->end()||at->second.kind!=migoto::Ref::Mod)continue;
+   const auto original=state.draw->bindings.find(slot);
+   if(original==state.draw->bindings.end())state.bindings->erase(at);
+   else at->second=original->second;
+  }
+ }
+};
+struct BoundMaterialReorders {
+ using Redirects=std::map<const migoto::ListSection*,migoto::ListSection*>;
+ std::map<uint8_t,Redirects> targets;
+ std::array<const Redirects*,64> index{};
+ std::deque<migoto::ListSection> views;
+ // Reuse the actual compiled reference, permutation and cleanup commands.
+ // Do not run PC-only VS/VB probes or expose the PS scratch register x70.
+ static void collect(const migoto::CommandList& list,std::map<std::string,migoto::CommandPtr>& writes){
+  for(const auto& op:list.commands){
+   if(op->kind()==migoto::Kind::If){
+    const auto& branch=static_cast<const migoto::If&>(*op);
+    collect(branch.falsePre,writes);
+   }else if(op->kind()==migoto::Kind::Bind){writes.emplace(migoto::lower(op->line),op);}
+  }
+ }
+ BoundMaterialReorders(migoto::Engine& engine,const MaterialReorders& routes){
+  const std::string prefix="commandlist\\global\\orfix\\";
+  const auto find=[&](const char* id){return engine.listSection(prefix+id,"");};
+  const auto* clear=find("clear");
+  if(!clear)return;
+  std::vector<migoto::CommandPtr> cleanup;
+  for(const auto& op:clear->pre.commands){
+   const auto text=migoto::lower(op->line);
+   if(text=="local $x70 = x70"||text=="x70 = ps")continue;
+   if(op->kind()==migoto::Kind::Bind&&static_cast<const migoto::Bind&>(*op).src=="null")cleanup.push_back(op);
+   else if(op->kind()==migoto::Kind::Assign){
+    const auto& a=static_cast<const migoto::Assign&>(*op);
+    if(a.param||!a.var||!a.value.root||a.value.root->kind!=migoto::Node::Value||a.value.root->value!=0)return;
+    cleanup.push_back(op);
+   }else return;
+  }
+  for(const auto& op:clear->post.commands)if(migoto::lower(op->line)!="post x70 = $x70")return;
+  for(bool normal:{false,true}){
+   const auto* entry=find(normal?"orfix":"nnfix");
+   auto* reference=find(normal?"reference":"referencenonormal");
+   if(!entry||!reference||entry->pre.commands.size()!=3)continue;
+   const auto& sequence=entry->pre.commands;
+   const auto calls=[&](size_t i,const auto* list){
+    return sequence[i]->kind()==migoto::Kind::Run&&static_cast<const migoto::RunList&>(*sequence[i]).target==list;
+   };
+   if(!calls(0,reference)||!calls(1,find("fixlogic"))||!calls(2,clear))continue;
+   std::map<std::string,migoto::CommandPtr> writes;
+   collect(reference->pre,writes);
+   const auto diffuse=writes.find(normal?"resourcediffuse = ref ps-t1 unless_null":"resourcediffuse = ref ps-t0 unless_null");
+   const auto light=writes.find(normal?"resourcelightmap = ref ps-t2 unless_null":"resourcelightmap = ref ps-t1 unless_null");
+   const auto bump=writes.find(normal?"resourcenormalmap = ref ps-t0 unless_null":"resourcenormalmap = null");
+   if(diffuse==writes.end()||light==writes.end()||bump==writes.end())continue;
+   for(const auto& [key,name]:routes){
+    const auto* list=engine.listSection(name,"");
+    if(!list||list->pre.commands.size()!=3||!list->post.commands.empty())continue;
+    auto& view=views.emplace_back();
+    view.name=entry->name;view.pre.section=entry->pre.section;view.post.post=true;
+    auto& pre=view.pre.commands;
+    pre={bump->second,diffuse->second,light->second,std::make_shared<RestoreMaterialSlots>(normal)};
+    // A third ResourcePST2 restore is D3D-specific. Its Android equivalent
+    // is the caller descriptor restored above, not another sampled texture.
+    pre.insert(pre.end(),list->pre.commands.begin(),list->pre.commands.begin()+(key>=16?3:2));
+    pre.insert(pre.end(),cleanup.begin(),cleanup.end());
+    targets[key].emplace(entry,&view);
+    index.at(key)=&targets.at(key);
+   }
+  }
+ }
+};
 struct TextureProgram {
  struct Original : ShaderResourceAssets {
   struct Override {
@@ -1153,6 +1272,7 @@ struct TextureProgram {
   std::set<std::string> publicOverrides;
   std::set<uint32_t> hashes;
   bool nativeApi=false;
+  MaterialReorders reorders;
   std::set<uint32_t> controls;
   std::vector<ControlStream> streams;
   std::set<uint32_t> sampledWidths,sampledHeights,sampledFormats,bufferSizes,bufferBindings;
@@ -2301,6 +2421,7 @@ struct TintDevice {
  int warmedFit=-1;
  bool warmDirty=true;
  struct TextureLogic {
+  std::shared_ptr<const BoundMaterialReorders> reorders;
   std::map<const migoto::ListSection*,migoto::ListSection*> nativeLists;
   std::shared_ptr<migoto::Engine> instance;
   migoto::Engine& engine(){return *instance;}
@@ -6483,7 +6604,9 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
    if(T().inspectShaders){captureEvidenceStage(dev.shaders,out[i],stage);}
    if(stage.stage==VK_SHADER_STAGE_FRAGMENT_BIT){auto images=dev.materialShaders.find(stage.module);
     if(images!=dev.materialShaders.end()){
-     dev.textureSlots[out[i]]=images->second;
+     auto& cached=dev.textureSlots[out[i]];
+     cached=images->second;
+     if(stage.pNext||stage.pSpecializationInfo||!stage.pName||std::strcmp(stage.pName,"main")!=0)cached.order=0;
      if(dev.pipelineLayouts.count(p[i].layout))dev.pipelines[out[i]]=p[i].layout;
     }}
    if(stage.stage==VK_SHADER_STAGE_VERTEX_BIT&&!stage.pNext&&!stage.pSpecializationInfo&&stage.pName&&std::strcmp(stage.pName,"main")==0){
@@ -9812,11 +9935,14 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
    if(!ready){
     logic.engine().linkPublic(publicLogic(device,program.original->publicIni));
     logic.engine().load(program.original->files,true);
-    if(program.original->nativeApi)for(const auto* name:{"SetTexture","SetTextures"}){
-     auto* source=logic.engine().listSection(std::string("commandlist\\gimi\\")+migoto::lower(name),"");
-     auto* target=logic.engine().listSection(std::string("commandlist\\gimi\\giboxnative")+migoto::lower(name),"");
-     if(source&&target)logic.nativeLists.emplace(source,target);
-    }
+   }
+   if(!program.original->reorders.empty()){
+    logic.reorders=std::make_shared<BoundMaterialReorders>(logic.engine(),program.original->reorders);
+   }
+   if(program.original->nativeApi)for(const auto* name:{"SetTexture","SetTextures"}){
+    auto* source=logic.engine().listSection(std::string("commandlist\\gimi\\")+migoto::lower(name),"");
+    auto* target=logic.engine().listSection(std::string("commandlist\\gimi\\giboxnative")+migoto::lower(name),"");
+    if(source&&target)logic.nativeLists.emplace(source,target);
    }
    logic.engine().publicOverrides.insert(program.original->publicOverrides.begin(),program.original->publicOverrides.end());
    logic.engine().preparedCopies.insert(program.original->copies.begin(),program.original->copies.end());
@@ -13424,8 +13550,17 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  for(const auto& [stage,filter]:shaderFilters){if(filter){observed.call.emplace(stage,*filter);}}
  auto& logic=device.textureLogic[{textureKey(profile),true}];
  syncTextureLogic(device,logic,program,profile,true);
- if(material&&(*material)[0]&&targets.count(gimiTextureSlot(0))&&!logic.nativeLists.empty()&&
-    !observed.call.count("ps")&&!observed.call.count("vs"))observed.nativeLists=&logic.nativeLists;
+ if(material&&shaderFilters.empty()&&observed.shaderLists.empty()){
+  if((*material)[0]&&targets.count(gimiTextureSlot(0))&&!logic.nativeLists.empty())observed.nativeLists=&logic.nativeLists;
+  if(logic.reorders&&material->order&&sets[0]){
+   const unsigned mask=(*material)[2]?7u:3u;
+   bool ready=(sets[0]->written&imageMask(*sets[0])&mask)==mask;
+   for(unsigned i=0;ready&&(mask>>i);++i){
+    ready=sets[0]->images[i].imageView&&(descriptorStages(*sets[0],i)&VK_SHADER_STAGE_FRAGMENT_BIT);
+   }
+   if(ready)observed.materialLists=logic.reorders->index[material->order];
+  }
+ }
  describeRenderTarget(observed,device,bind,original.computeImages);
  if(observed.shaderRegex){observed.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  describeDrawBuffers(observed,device,bind,command,logic.engine(),&original.buffers);
@@ -18325,9 +18460,17 @@ struct TextureImport {
      if(migoto::lower(line.key)!="run"||migoto::lower(line.val)!=std::string("commandlist\\global\\orfix\\")+step)nativeApi=false;
     }
    }
-   if(nativeApi)for(const auto& source:original.files)if(!componentPaths.count(source.path)){
-    const auto text=migoto::lower(source.text);
-    if(text.find("resource\\gimi\\natlanglow")!=std::string::npos||text.find("resource\\gimi\\natlantattoo")!=std::string::npos)nativeApi=false;
+   // Don't adapt third-party lists or passes requiring extra effect resources.
+   const auto* fix=included.find(materialFixList);
+   const bool bundledFix=fix&&componentPaths.count(fix->path)&&componentPaths.at(fix->path)==&libraries.front();
+   if(nativeApi||bundledFix){
+    const bool extended=std::any_of(original.files.begin(),original.files.end(),[&](const auto& file){
+     if(componentPaths.count(file.path))return false;
+     const auto text=migoto::lower(file.text);
+     return text.find("resource\\gimi\\natlanglow")!=text.npos||text.find("resource\\gimi\\natlantattoo")!=text.npos;
+    });
+    if(extended)nativeApi=false;
+    else if(bundledFix)original.reorders=materialReorders(included,*fix);
    }
    original.nativeApi=nativeApi;
    addGimiTextureApi(original.files,nativeApi);
