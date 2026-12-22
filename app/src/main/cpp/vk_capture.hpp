@@ -464,12 +464,97 @@ inline bool mainTextureBinding(const uint32_t* code,size_t words){
  const auto slot=namedTextureSlot(code,words,{"_MainTex"});
  return slot&&slot->set==0&&slot->binding==0;
 }
-using MaterialTextureSlots=std::array<std::optional<ResourceSlot>,4>;
+// Two bits per PS binding, in binding order. This is a material routing key,
+// never a PC shader identity or a filter for unrelated INI expressions.
+struct MaterialTextureSlots:std::array<std::optional<ResourceSlot>,4>{
+ uint8_t order=0;
+};
 inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t words){
- return {namedTextureSlot(code,words,{"_MainTex"}),
-         namedTextureSlot(code,words,{"_LightMapTex","_LightMap","_LightmapTex","_Lightmap"}),
-         namedTextureSlot(code,words,{"_BumpMap","_NormalMap","_BaseNormalMap","_NormalTex"}),
-         namedTextureSlot(code,words,{"_ShadowRamp","_ShadowRampTex","_RampTex"})};
+ MaterialTextureSlots out{};
+ if(!code||words<5||words>(1u<<18)||code[0]!=0x07230203u)return out;
+ struct Field{
+  uint32_t id=0,set=~0u,binding=~0u;
+  bool ambiguous=false,sampled=false;
+  std::optional<ResourceSlot> slot()const{
+   if(!id||ambiguous||set>=8||binding==~0u)return {};
+   return ResourceSlot{ResourceKind::Texture,set,binding};
+  }
+ };
+ // SPIR-V orders names before annotations and types before their users.
+ // Collect all material roles together, once per module.
+ std::array<Field,5> fields{};
+ bool fragment=false,unsupported=false,bump=false;
+ std::array<uint32_t,8> images{},combined{},pointers{};
+ auto insert=[&](auto& ids,uint32_t id){
+  auto free=std::find(ids.begin(),ids.end(),0u);
+  if(free==ids.end()||!id)unsupported=true;else *free=id;
+ };
+ auto contains=[](const auto& ids,uint32_t id){return id&&std::find(ids.begin(),ids.end(),id)!=ids.end();};
+ for(size_t i=5;i<words;){
+  const auto* op=code+i;
+  const size_t n=op[0]>>16;
+  if(!n||n>words-i)return {};
+  switch(op[0]&0xffff){
+   case 15: // OpEntryPoint
+    if(fragment||n<5||op[1]!=4||std::memcmp(op+3,"main",5))unsupported=true;
+    else fragment=true;
+    break;
+   case 5:if(n>=3){
+    const char* text=reinterpret_cast<const char*>(op+2);
+    const auto end=static_cast<const char*>(std::memchr(text,0,(n-2)*4));
+    if(!end)return {};
+    const std::string_view name(text,size_t(end-text));
+    unsigned role=0;
+    if(name=="_MainTex")role=0;
+    else if(name=="_LightMapTex"||name=="_LightMap"||name=="_LightmapTex"||name=="_Lightmap")role=1;
+    else if(name=="_BumpMap"||name=="_NormalMap"||name=="_BaseNormalMap"){role=2;bump=name=="_BumpMap";}
+    else if(name=="_ShadowRamp"||name=="_ShadowRampTex"||name=="_RampTex")role=3;
+    else if(name=="_NormalTex")role=4;
+    else break;
+    auto& f=fields[role];
+    if(!op[1]||(f.id&&f.id!=op[1]))f.ambiguous=true;
+    f.id=op[1];
+   }break;
+   case 71:if(n==4&&(op[2]==33||op[2]==34)){
+    for(auto& f:fields)if(f.id&&op[1]==f.id){
+     auto& value=op[2]==33?f.binding:f.set;
+     if(value!=~0u&&value!=op[3])f.ambiguous=true;
+     value=op[3];
+    }
+   }break;
+   case 74:case 75:unsupported=true;break; // grouped decorations
+   case 25:if(n>=9&&op[3]==1&&!op[5]&&!op[6]&&op[7]==1)insert(images,op[1]);break;
+   case 27:if(n==3&&contains(images,op[2]))insert(combined,op[1]);break;
+   case 32:if(n==4&&!op[2]&&contains(combined,op[3]))insert(pointers,op[1]);break;
+   case 59:if(n>=4&&!op[3]&&contains(pointers,op[1])){
+    for(auto& f:fields)if(f.id==op[2])f.sampled=true;
+   }break;
+  }
+  i+=n;
+ }
+ for(unsigned i=0;i<out.size();++i)out[i]=fields[i].slot();
+ // _NormalTex can be an additional effect texture alongside _BumpMap.
+ // Accept both only with a proven primary triple and a separate auxiliary slot.
+ const auto auxiliary=fields[4].slot();
+ if(!fields[2].id){out[2]=auxiliary;fields[2]=fields[4];}
+ const bool dual=auxiliary&&out[2]&&auxiliary->binding!=out[2]->binding;
+ const auto unverified=[&](){
+  if(fields[4].id&&fields[2].id!=fields[4].id)out[2].reset();
+  return out;
+ };
+ if(!fragment||unsupported||!out[0]||!out[1]||(fields[2].id&&!out[2]))return unverified();
+ if(fields[4].id&&fields[2].id!=fields[4].id&&
+    (!dual||!bump||!fields[4].sampled||auxiliary->set||auxiliary->binding<3))return unverified();
+ const unsigned count=out[2]?3:2;
+ unsigned order=0;
+ for(unsigned i=0;i<count;i++){
+  const auto& slot=*out[i];
+  if(!fields[i].sampled||slot.set||slot.binding>=count||(order&(3u<<(slot.binding*2))))return unverified();
+  order|=(i+1)<<(slot.binding*2);
+ }
+ if(out[3]&&!out[3]->set&&out[3]->binding<count)return unverified();
+ out.order=uint8_t(order);
+ return out;
 }
 
 // The buffers, memory bindings and host mappings needed to find index data in CPU memory: a staging buffer copied

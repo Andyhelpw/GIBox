@@ -346,6 +346,22 @@ int main(){
   roles=slots();assert(roles[0]->set==2&&roles[0]->binding==3&&roles[1]->binding==1&&roles[2]->binding==2&&!roles[3]);
   texture("_LightMap",6,0,0);
   roles=slots();assert(roles[0]->binding==3&&!roles[1]&&roles[2]->binding==2&&!roles[3]);
+  auto reflect=[&](std::vector<std::string> names,bool array=false,bool secondEntry=false,bool split=false){
+   shader={0x07230203u,0x10000,0,64,0,(5u<<16)|15u,4,1,0x6e69616d,0};
+   if(secondEntry)shader.insert(shader.end(),{(5u<<16)|15u,4,2,0x6e69616d,0});
+   for(uint32_t i=0;i<names.size();++i)texture(names[i].c_str(),10+i,split&&i==1,i);
+   shader.insert(shader.end(),{(9u<<16)|25u,3,2,1,0,uint32_t(array),0,1,0,(3u<<16)|27u,4,3,(4u<<16)|32u,5,0,4});
+   for(uint32_t i=0;i<names.size();++i)shader.insert(shader.end(),{(4u<<16)|59u,5,10+i,0});
+   return slots();
+  };
+  std::vector<std::string> lnd{"_LightMapTex","_BumpMap","_MainTex","_PackedShadowRampTex","_NormalTex"};
+  auto result=reflect(lnd);
+  assert(result.order==30&&result[2]&&result[2]->binding==1&&!result[3]);
+  assert(!reflect(lnd,true).order&&!reflect(lnd,false,true).order&&!reflect(lnd,false,false,true).order);
+  assert(reflect({"_MainTex","_LightMapTex"}).order==9);
+  assert(!reflect({"_MainTex","_LightMapTex","_LightMap"}).order);
+  assert(!reflect({"_MainTex","_LightMapTex","_NormalTex","_BumpMap"}).order);
+  assert(!reflect({"_MainTex","_LightMapTex","_BumpMap","_NormalMap"}).order);
  }
  {Tracker probe;probe.allForms=false;probe.probeOnly=true;probe.setDrawHashes({hs[1].value});
   probe.created(1,64,0x40);probe.created(2,32,0x1);probe.bound(1,10,0);probe.bound(2,9,0);probe.mapped(9,0,32,staging);
