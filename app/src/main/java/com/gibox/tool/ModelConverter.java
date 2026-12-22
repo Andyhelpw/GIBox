@@ -369,7 +369,7 @@ public final class ModelConverter {
         Map<String,String> orfix=new LinkedHashMap<>(),nn=new LinkedHashMap<>(),gimi=new LinkedHashMap<>();
         for(int i=0;i<4;i++)orfix.put("mat-or"+i,"ps-t"+i);
         nn.put("mat-nn-color","ps-t0");nn.put("mat-nn-light","ps-t1");
-        for(String role:new String[]{"diffuse","lightmap","normalmap"})gimi.put("mat-"+role,"resource\\gimi\\"+role);
+        for(String role:new String[]{"diffuse","lightmap","normalmap","natlanglow","natlantattoo"})gimi.put("mat-"+role,"resource\\gimi\\"+role);
         MATERIAL_CALLS.put("commandlist\\global\\orfix\\orfix",orfix);
         MATERIAL_CALLS.put("commandlist\\global\\orfix\\nnfix",nn);
         MATERIAL_CALLS.put("commandlist\\gimi\\settextures",gimi);
@@ -1244,7 +1244,7 @@ public final class ModelConverter {
         Group transparency;boolean vulkanOnly;
         Map<String,Object> sourceSkin;boolean ambiguousSkin;Integer pcMatrixView;
         Group(Bones b,String n){bones=b;name=n;} }
-    static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
+    static final class MaterialDef {String name;Resource diffuse,light,normal,glow,tattoo;boolean flipRows=true;}
     static final class Build {boolean indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
     /** Relative to this vertex's total: a little above one float32 ULP at 1. Unused exporter slots can contain a tiny
      * positive residue and a sentinel bone index. Remove that residue before checking indices; real weights still fail. */
@@ -1411,11 +1411,11 @@ public final class ModelConverter {
             if(!unbound(ref)){slots[slot]=ref;mask|=1<<slot;}
         }
         int[] layout=materialSlots(mask,orfix);
-        Resource[] out=new Resource[3];
-        String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap"};
+        String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap","mat-natlanglow","mat-natlantattoo"};
+        Resource[] out=new Resource[gimi.length];
         for(int k=0;k<out.length;k++){
             String ref=bindings.get(gimi[k]);
-            if(unbound(ref)&&layout[k]>=0)ref=slots[layout[k]];
+            if(k<layout.length&&unbound(ref)&&layout[k]>=0)ref=slots[layout[k]];
             if(!unbound(ref))out[k]=resource(rs,ref);
         }
         String[] viaThis={"this:diffuse","this:lightmap","this:normalmap"};
@@ -1710,10 +1710,12 @@ public final class ModelConverter {
         return streams+"|"+identity(ib)+"|"+stride+"|"+draw.start+"|"+draw.base+"|"+count;
     }
     private static MaterialDef packedMaterial(Build b,Resource[] tx,boolean flipV){
-        String key=textureIdentity(tx[0])+"|"+textureIdentity(tx[1])+"|"+textureIdentity(tx[2])+"|"+flipV;
+        Resource glow=tx.length>3?tx[3]:null,tattoo=tx.length>4?tx[4]:null;
+        String key=textureIdentity(tx[0])+"|"+textureIdentity(tx[1])+"|"+textureIdentity(tx[2])+"|"
+            +textureIdentity(glow)+"|"+textureIdentity(tattoo)+"|"+flipV;
         return b.materials.computeIfAbsent(key,k->{
             MaterialDef m=new MaterialDef();m.name="Material"+b.materials.size();
-            m.diffuse=tx[0];m.light=tx[1];m.normal=tx[2];m.flipRows=flipV;return m;
+            m.diffuse=tx[0];m.light=tx[1];m.normal=tx[2];m.glow=glow;m.tattoo=tattoo;m.flipRows=flipV;return m;
         });
     }
     /**
@@ -1835,6 +1837,8 @@ public final class ModelConverter {
                     schedule(batch,m.diffuse,m.flipRows,false,GpuTextures.COLOR);
                     schedule(batch,m.light,m.flipRows,true,GpuTextures.EXACT);
                     schedule(batch,m.normal,m.flipRows,true,GpuTextures.NORMAL);
+                    schedule(batch,m.glow,m.flipRows,false,GpuTextures.EXACT);
+                    schedule(batch,m.tattoo,m.flipRows,true,GpuTextures.EXACT);
                 }
                 for(Map.Entry<String,Resource> asset:shaders.entrySet()){
                     boolean mask=asset.getKey().startsWith("69:");
@@ -1856,10 +1860,12 @@ public final class ModelConverter {
         List<Object> materials=new ArrayList<>();Map<String,Map<String,Object>> textures=new HashMap<>();
         for(MaterialDef m:b.materials.values()){
             Map<String,Object> e=Json.of("name",m.name);boolean flipRows=m.flipRows;
-            if(m.diffuse==null&&m.light==null&&m.normal==null)e.put("original",true);
+            if(m.diffuse==null&&m.light==null&&m.normal==null&&m.glow==null&&m.tattoo==null)e.put("original",true);
             if(m.diffuse!=null)e.put("main",texture(m.diffuse,flipRows,false,GpuTextures.COLOR,decode,blob,textures));
             if(m.light!=null)e.put("lightmap",texture(m.light,flipRows,true,GpuTextures.EXACT,decode,blob,textures));
             if(m.normal!=null)e.put("normalmap",texture(m.normal,flipRows,true,GpuTextures.NORMAL,decode,blob,textures));
+            if(m.glow!=null)e.put("natlanglow",texture(m.glow,flipRows,false,GpuTextures.EXACT,decode,blob,textures));
+            if(m.tattoo!=null)e.put("natlantattoo",texture(m.tattoo,flipRows,true,GpuTextures.EXACT,decode,blob,textures));
             materials.add(e);
         }
         return materials;
@@ -3989,7 +3995,7 @@ public final class ModelConverter {
                 String call=lower(x);
                 if(nnFix(x))log.append("已按 NNFix 识别贴图：ps-t0 为颜色图，ps-t1 为材质遮罩，不使用法线图\n");
                 else if(call.equals("commandlist\\global\\orfix\\orfix"))log.append("已按 ORFix 调用时的资源引用打包材质\n");
-                else if(MATERIAL_CALLS.containsKey(call))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap 按名称对应颜色、光照和法线贴图（").append(x).append(" 由 GIMI 提供）\n");
+                else if(MATERIAL_CALLS.containsKey(call))log.append("已按 GIMI 命名空间识别贴图：Resource\\GIMI\\Diffuse / LightMap / NormalMap / NatlanGlow / NatlanTattoo 按材质用途绑定（").append(x).append(" 由 GIMI 提供）\n");
                 else if(texFxComponent(x)||texFxTransparency(x))
                     log.append("TexFx 命令由 Vulkan 实时 INI 处理：").append(x).append('\n');
                 else if(call.contains("\\")&&!texFxComponent(x))log.append("外部命令由实时 INI 查找公共组件：").append(x).append('\n');

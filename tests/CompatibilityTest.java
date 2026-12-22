@@ -196,7 +196,9 @@ public final class CompatibilityTest {
     }
     private static void materialSnapshots(File base)throws Exception{
         for(boolean named:new boolean[]{false,true}){
-            String apply=named?"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
+            String apply=named?"Resource\\GIMI\\NatlanGlow = ref ResourceGlow\n"
+                +"Resource\\GIMI\\NatlanTattoo = ref ps-t2\n"
+                +"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
                 +"Resource\\GIMI\\LightMap = ref null unless_null\nrun = CommandList\\GIMI\\SetTextures\n"
                 :"run = CommandList\\global\\ORFix\\ORFix\n";
             String draw="run = CommandListApply\nps-t2 = ResourceRamp\ndrawindexed = 3,0,0\n";
@@ -207,7 +209,7 @@ public final class CompatibilityTest {
                 .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",commands)
                 .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = auto\n")
                 +"[CommandListApply]\n"+apply+"[KeyHorns]\nkey = h\ntype = cycle\n$horns = 0,1\n";
-            String[] names={"First","Second","Ramp","Mask"};
+            String[] names={"First","Second","Ramp","Mask","Glow"};
             for(String n:names)text+="[Resource"+n+"]\nfilename = "+n+".dds\n";
             File src=GimiPatternsTest.mod(base,"material-"+named,text);
             for(int i=0;i<names.length;i++)GimiPatternsTest.put(src,names[i]+".dds",new byte[]{(byte)(71+i)});
@@ -229,7 +231,11 @@ public final class CompatibilityTest {
                     List<Integer> pixels=new ArrayList<>();
                     for(Object row:Fixtures.draws(out,0,Fixtures.set("$horns",horns))){
                         Map<String,Object> m=Fixtures.material(out,(String)Json.obj(row,"draw").get("material"));
-                        if(m.containsKey("lightmap"))pixels.add(pixel(out,m,"lightmap"));
+                        if(m.containsKey("lightmap")){
+                            int value=pixel(out,m,"lightmap");pixels.add(value);
+                            if(named)ok(pixel(out,m,"natlanglow")==75&&pixel(out,m,"natlantattoo")==value,"GIMI effect snapshot");
+                            else ok(!m.containsKey("natlanglow")&&!m.containsKey("natlantattoo"),"unexpected effect channel");
+                        }
                     }
                     ok(pixels.equals(horns==1?Arrays.asList(71,72):Collections.singletonList(71)),"packed draw masks: "+pixels);
                 }

@@ -137,7 +137,7 @@ final class TextureMod {
                 if(b.get("resource") instanceof String){
                     String role=String.valueOf(b.get("role")),resource=(String)b.get("resource");
                     if("ps-t69".equals(b.get("slot")))effectMasks.add(resource);
-                    boolean linear=role.equals("lightmap")||role.equals("normal")||role.equals("mask");
+                    boolean linear=role.equals("lightmap")||role.equals("normal")||role.equals("mask")||role.equals("natlantattoo");
                     linearRoles.merge(resource,linear,(a,c)->a&&c);
                     int use=GpuTextures.use(role);
                     uses.merge(resource,use,(a,c)->a.equals(c)?a:GpuTextures.EXACT);

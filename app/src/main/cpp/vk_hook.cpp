@@ -498,7 +498,10 @@ constexpr size_t tintBindings=12,tintSetLimit=256;
 using TintViews=std::array<VkImageView,tintBindings>;
 using TintSamplers=std::array<VkSampler,tintBindings>;
 using TintBuffers=std::array<std::tuple<VkBuffer,VkDeviceSize,VkDeviceSize>,tintBindings>;
-using SkinTextureSlots=std::array<unsigned,3>;
+struct SkinTextureSlots:std::array<unsigned,5>{
+ SkinTextureSlots(unsigned diffuse=~0u,unsigned light=~0u,unsigned normal=~0u,unsigned glow=~0u,unsigned tattoo=~0u)
+  :std::array<unsigned,5>{{diffuse,light,normal,glow,tattoo}}{}
+};
 constexpr unsigned maxSkinVertexBindings=8;
 struct SkinAttributeLayout {
  unsigned stride=0;
@@ -1143,7 +1146,10 @@ struct ControlStream {
 // Resolve only permutations explicitly used by the installed ORFix. Multiple
 // PC filters can share one permutation, so never publish an invented vs/ps ID.
 constexpr char materialFixList[]="commandlist\\global\\orfix\\fixlogic";
-using MaterialReorders=std::map<uint8_t,std::string>;
+using MaterialReorders=std::map<uint32_t,std::string>;
+// Project only the unguarded texture references in the stock default layout.
+// ResourcePSTn is the caller's own descriptor, including holes between slots.
+// Conditional writes to effect textures cannot be inferred from a permutation.
 MaterialReorders materialReorders(const migoto::IniSet& ini,const migoto::Section& fix){
  MaterialReorders routes;
  for(const auto& line:fix.lines){
@@ -1151,42 +1157,59 @@ MaterialReorders materialReorders(const migoto::IniSet& ini,const migoto::Sectio
   std::string target;
   if(!migoto::namespacedSection(migoto::lower(line.val),fix.ns,target))continue;
   const auto* list=ini.find(target);
-  if(!list||list->path!=fix.path||list->lines.size()!=3)continue;
-  unsigned key=0,used=0;
-  for(unsigned i=0;i<3;i++){
-   const auto& write=list->lines[i];
-   if(migoto::lower(write.key)!="ps-t"+std::to_string(i)){key=0;break;}
-   const auto rhs=migoto::lower(write.val);
+  if(!list||list->path!=fix.path)continue;
+  uint32_t key=0;
+  bool guarded=false,valid=true;
+  for(const auto& write:list->lines){
+   const auto dst=migoto::lower(write.key),rhs=migoto::lower(write.val);
+   if(!write.hasEquals&&migoto::istarts(write.raw,"if $")&&!guarded){guarded=true;continue;}
+   if(!write.hasEquals&&migoto::lower(write.raw)=="endif"&&guarded){guarded=false;continue;}
+   if(dst.size()<5||dst.size()>6||dst.compare(0,4,"ps-t")||dst.find_first_not_of("0123456789",4)!=dst.npos){valid=false;break;}
+   const unsigned i=unsigned(std::stoul(dst.substr(4)));
+   if(i>=16){valid=false;break;}
+   const auto caller="ref resourcepst"+std::to_string(i);
+   if(rhs==caller||rhs==caller+" unless_null"||(guarded&&rhs=="null"))continue;
    const unsigned role=rhs=="ref resourcediffuse unless_null"?1:
                        rhs=="ref resourcelightmap unless_null"?2:
                        rhs=="ref resourcenormalmap unless_null"?3:0;
-   if(i==2&&rhs=="ref resourcepst2 unless_null")break;
-   if(!role||(used&(1u<<role))){key=0;break;}
-   used|=1u<<role;
+   if(guarded||!role||(key&(3u<<(2*i)))){valid=false;break;}
    key|=role<<(i*2);
   }
-  if(key&&(used&6)==6)routes.emplace(uint8_t(key),migoto::lower(target));
+  if(valid&&!guarded&&key)routes.emplace(key,migoto::lower(target));
  }
  return routes;
 }
-// Reference already took its snapshots. A missing input must not be taken
-// from a game descriptor whose role can differ from the PC input register.
+// A missing optional normal must not be taken from a game descriptor whose
+// role can differ from the PC input register. Execute the upstream null write.
+struct MaterialNormalInput final:migoto::Command {
+ migoto::CommandPtr read,clear;
+ MaterialNormalInput(migoto::CommandPtr source,migoto::CommandPtr reset):read(std::move(source)),clear(std::move(reset)){}
+ void run(migoto::RunState& state)override{
+  if(!state.bindings)return;
+  const auto at=state.bindings->find("ps-t0");
+  (at!=state.bindings->end()&&at->second.kind==migoto::Ref::Mod?read:clear)->run(state);
+ }
+};
+// Reference already took its snapshots.
 struct RestoreMaterialSlots final:migoto::Command {
  bool normal;
- explicit RestoreMaterialSlots(bool withNormal):normal(withNormal){}
+ std::vector<std::string> restore{"ps-t0","ps-t1","ps-t2"};
+ RestoreMaterialSlots(bool withNormal,uint32_t order):normal(withNormal){
+  for(unsigned i=3;i<16;++i)if(order&(3u<<(2*i)))restore.push_back("ps-t"+std::to_string(i));
+ }
  void run(migoto::RunState& state)override{
   if(!state.bindings||!state.draw)return;
   const auto mod=[&](const char* slot){
    const auto at=state.bindings->find(slot);
    return at!=state.bindings->end()&&at->second.kind==migoto::Ref::Mod;
   };
-  if(!mod("ps-t0")||!mod("ps-t1")||(normal&&(!mod("ps-t2")||mod("ps-t3")))){
+  if(!mod("ps-t1")||(normal?(!mod("ps-t2")||mod("ps-t3")):!mod("ps-t0"))){
    migoto::resourceUnsupported(state,normal?"ORFix":"NNFix","无法确认标准材质输入，保留原版绘制");
    return;
   }
   // Spare destinations, e.g. a shadow ramp in the third slot, keep the
   // caller's descriptor. Never reuse the previous draw's normal on NNFix.
-  for(const auto* slot:{"ps-t0","ps-t1","ps-t2"}){
+  for(const auto& slot:restore){
    auto at=state.bindings->find(slot);
    if(at==state.bindings->end()||at->second.kind!=migoto::Ref::Mod)continue;
    const auto original=state.draw->bindings.find(slot);
@@ -1197,8 +1220,13 @@ struct RestoreMaterialSlots final:migoto::Command {
 };
 struct BoundMaterialReorders {
  using Redirects=std::map<const migoto::ListSection*,migoto::ListSection*>;
- std::map<uint8_t,Redirects> targets;
+ std::map<uint32_t,Redirects> targets;
  std::array<const Redirects*,64> index{};
+ const Redirects* lookup(uint32_t order)const{
+  if(order<index.size())return index[order];
+  const auto at=targets.find(order);
+  return at==targets.end()?nullptr:&at->second;
+ }
  std::deque<migoto::ListSection> views;
  // Reuse the actual compiled reference, permutation and cleanup commands.
  // Do not run PC-only VS/VB probes or expose the PS scratch register x70.
@@ -1242,19 +1270,46 @@ struct BoundMaterialReorders {
    const auto light=writes.find(normal?"resourcelightmap = ref ps-t2 unless_null":"resourcelightmap = ref ps-t1 unless_null");
    const auto bump=writes.find(normal?"resourcenormalmap = ref ps-t0 unless_null":"resourcenormalmap = null");
    if(diffuse==writes.end()||light==writes.end()||bump==writes.end())continue;
+   auto input=bump->second;
+   if(normal){
+    const auto* nn=find("referencenonormal");
+    if(!nn)continue;
+    std::map<std::string,migoto::CommandPtr> fallback;
+    collect(nn->pre,fallback);
+    const auto clearNormal=fallback.find("resourcenormalmap = null");
+    if(clearNormal==fallback.end())continue;
+    input=std::make_shared<MaterialNormalInput>(input,clearNormal->second);
+   }
    for(const auto& [key,name]:routes){
     const auto* list=engine.listSection(name,"");
-    if(!list||list->pre.commands.size()!=3||!list->post.commands.empty())continue;
+    if(!list)continue;
+    // The INI compiler also emits an empty post half for pre-only if blocks.
+    if(std::any_of(list->post.commands.begin(),list->post.commands.end(),[](const auto& op){
+     if(op->kind()!=migoto::Kind::If)return true;
+     const auto& test=static_cast<const migoto::If&>(*op);
+     return !test.truePost.commands.empty()||!test.falsePost.commands.empty();
+    }))continue;
+    std::vector<migoto::CommandPtr> refs;
+    auto remaining=key;
+    for(const auto& op:list->pre.commands){
+     if(op->kind()!=migoto::Kind::Bind)continue;
+     const auto& bind=static_cast<const migoto::Bind&>(*op);
+     for(unsigned i=0;i<16;i++){
+      if(!(remaining&(3u<<(2*i)))||bind.dst!="ps-t"+std::to_string(i))continue;
+      refs.push_back(op);
+      remaining&=~(3u<<(2*i));
+      break;
+     }
+    }
+    if(remaining)continue;
     auto& view=views.emplace_back();
     view.name=entry->name;view.pre.section=entry->pre.section;view.post.post=true;
     auto& pre=view.pre.commands;
-    pre={bump->second,diffuse->second,light->second,std::make_shared<RestoreMaterialSlots>(normal)};
-    // A third ResourcePST2 restore is D3D-specific. Its Android equivalent
-    // is the caller descriptor restored above, not another sampled texture.
-    pre.insert(pre.end(),list->pre.commands.begin(),list->pre.commands.begin()+(key>=16?3:2));
+    pre={input,diffuse->second,light->second,std::make_shared<RestoreMaterialSlots>(normal,key)};
+    pre.insert(pre.end(),refs.begin(),refs.end());
     pre.insert(pre.end(),cleanup.begin(),cleanup.end());
     targets[key].emplace(entry,&view);
-    index.at(key)=&targets.at(key);
+    if(key<index.size())index[key]=&targets.at(key);
    }
   }
  }
@@ -1312,9 +1367,13 @@ struct TextureProgram {
  bool loading=false;
  std::optional<Original> original;
 };
-constexpr std::array<const char*,3> gimiTextures{"Diffuse","LightMap","NormalMap"};
+constexpr std::array<const char*,5> gimiTextures{"Diffuse","LightMap","NormalMap","NatlanGlow","NatlanTattoo"};
 std::string gimiTextureSlot(size_t role){return "ps-t"+std::to_string(512+role);}
-bool gimiTextureSlot(const std::string& slot){return slot=="ps-t512"||slot=="ps-t513"||slot=="ps-t514";}
+std::optional<unsigned> gimiRoleIndex(std::string_view slot){
+ if(slot.size()!=7||slot.substr(0,6)!="ps-t51")return {};
+ const unsigned role=unsigned(slot.back()-'2');
+ return role<gimiTextures.size()?std::optional<unsigned>(role):std::nullopt;
+}
 void addGimiTextureApi(std::vector<migoto::IniFile>& files,bool native=false){
  const auto referencesApi=std::any_of(files.begin(),files.end(),[](const auto& f){
   return migoto::lower(f.text).find("commandlist\\gimi\\settexture")!=std::string::npos;
@@ -6606,7 +6665,7 @@ void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkP
     if(images!=dev.materialShaders.end()){
      auto& cached=dev.textureSlots[out[i]];
      cached=images->second;
-     if(stage.pNext||stage.pSpecializationInfo||!stage.pName||std::strcmp(stage.pName,"main")!=0)cached.order=0;
+     if(stage.pNext||stage.pSpecializationInfo||!stage.pName||std::strcmp(stage.pName,"main")!=0)cached.invalidateRoute();
      if(dev.pipelineLayouts.count(p[i].layout))dev.pipelines[out[i]]=p[i].layout;
     }}
    if(stage.stage==VK_SHADER_STAGE_VERTEX_BIT&&!stage.pNext&&!stage.pSpecializationInfo&&stage.pName&&std::strcmp(stage.pName,"main")==0){
@@ -13476,9 +13535,11 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   }
  }
  if(material)for(size_t role=0;role<gimiTextures.size();role++){
-  const auto& slot=(*material)[role];
+  const auto& slot=material->named(role);
   if(slot&&slot->set<sets.size()&&sets[slot->set]&&slot->binding<tintBindings&&
-     (imageMask(*sets[slot->set])&(1u<<slot->binding))){
+     (imageMask(*sets[slot->set])&(1u<<slot->binding))&&
+     (role<3||((sets[slot->set]->written&(1u<<slot->binding))&&sets[slot->set]->images[slot->binding].imageView&&
+                (descriptorStages(*sets[slot->set],slot->binding)&VK_SHADER_STAGE_FRAGMENT_BIT)))){
    targets.emplace(gimiTextureSlot(role),std::make_pair(slot->set,slot->binding));
   }
  }
@@ -13553,12 +13614,12 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  if(material&&shaderFilters.empty()&&observed.shaderLists.empty()){
   if((*material)[0]&&targets.count(gimiTextureSlot(0))&&!logic.nativeLists.empty())observed.nativeLists=&logic.nativeLists;
   if(logic.reorders&&material->order&&sets[0]){
-   const unsigned mask=(*material)[2]?7u:3u;
+   const unsigned mask=material->requiredImages();
    bool ready=(sets[0]->written&imageMask(*sets[0])&mask)==mask;
    for(unsigned i=0;ready&&(mask>>i);++i){
-    ready=sets[0]->images[i].imageView&&(descriptorStages(*sets[0],i)&VK_SHADER_STAGE_FRAGMENT_BIT);
+    if(mask&(1u<<i))ready=i<tintBindings&&sets[0]->images[i].imageView&&(descriptorStages(*sets[0],i)&VK_SHADER_STAGE_FRAGMENT_BIT);
    }
-   if(ready)observed.materialLists=logic.reorders->index[material->order];
+   if(ready)observed.materialLists=logic.reorders->lookup(material->order);
   }
  }
  describeRenderTarget(observed,device,bind,original.computeImages);
@@ -14040,16 +14101,21 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(original&&program.original->shaderRegex&&(slot=="ps-t69"||slot=="ps-t70"))continue;
      const auto target=targets.find(slot);
      if(target==targets.end()&&ref.kind==migoto::Ref::Null&&injectedDescriptorSlots.count(slot))continue;
-     if(original&&gimiTextureSlot(slot)){
-      if(!completeBindings&&target==targets.end())continue;
+     if(const auto named=gimiRoleIndex(slot);original&&named){
+      if(target==targets.end()){
+       if(!completeBindings)continue;
+       // Ignore only an absent input on a verified interface. A missing
+       // descriptor for an input that does exist must still fail preflight.
+       if(roles!=device.textureSlots.end()&&roles->second.order&&!roles->second.named(*named))continue;
+      }
       if(target!=targets.end()&&std::any_of(bindings.begin(),bindings.end(),[&](const auto& entry){
-       if(gimiTextureSlot(entry.first))return false;
+       if(gimiRoleIndex(entry.first))return false;
        const auto other=targets.find(entry.first);
        return other!=targets.end()&&other->second==target->second;
       }))continue;
      }
      if(!completeBindings&&original&&target==targets.end()&&(slot.rfind("ps-t",0)==0||slot.rfind("vs-t",0)==0))continue;
-     if(!original&&target==targets.end()&&(slot=="ps-t20"||slot=="ps-t21"||slot=="ps-t22"||slot=="ps-t23"))continue;
+     if(!original&&target==targets.end()&&(slot=="ps-t20"||slot=="ps-t21"||slot=="ps-t22"||slot=="ps-t23"||slot=="ps-t24"||slot=="ps-t25"))continue;
      reason=slot+"：没有可换绑的 Vulkan 槽位或资源";
      if(ownGeometry&&ref.kind==migoto::Ref::Mod){
       const auto asset=program.original->buffers.find(ref.resource);
@@ -16172,7 +16238,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    const auto at=d.textureSlots.find(state.pipeline);
    SkinTextureSlots bindings{~0u,~0u,~0u};
    if(at!=d.textureSlots.end())for(size_t role=0;role<bindings.size();role++){
-    const auto& slot=at->second[role];
+    const auto& slot=at->second.named(role);
     if(slot&&slot->set==0){bindings[role]=slot->binding;}
    }
    if(needsPacked&&!poseReady){
@@ -18255,7 +18321,7 @@ void indexCompanionHides(TextureProgram::Original& original,const texdiag::Doc& 
 }
 struct TextureImport {
  static int materialRole(const std::string& role){
-  return role=="diffuse"?0:role=="lightmap"?1:role=="normal"?2:role=="ramp"?3:-1;
+  return role=="diffuse"?0:role=="lightmap"?1:role=="normal"?2:role=="ramp"?3:role=="natlanglow"?4:role=="natlantattoo"?5:-1;
  }
  TextureProgram program;
  std::vector<vkcap::TextureLodSegment> lodSegments;
@@ -18460,18 +18526,12 @@ struct TextureImport {
      if(migoto::lower(line.key)!="run"||migoto::lower(line.val)!=std::string("commandlist\\global\\orfix\\")+step)nativeApi=false;
     }
    }
-   // Don't adapt third-party lists or passes requiring extra effect resources.
+   // Named effect inputs use only their reflected pass. Do not disable
+   // routing for all other draws just because the package declares them.
    const auto* fix=included.find(materialFixList);
-   const bool bundledFix=fix&&componentPaths.count(fix->path)&&componentPaths.at(fix->path)==&libraries.front();
-   if(nativeApi||bundledFix){
-    const bool extended=std::any_of(original.files.begin(),original.files.end(),[&](const auto& file){
-     if(componentPaths.count(file.path))return false;
-     const auto text=migoto::lower(file.text);
-     return text.find("resource\\gimi\\natlanglow")!=text.npos||text.find("resource\\gimi\\natlantattoo")!=text.npos;
-    });
-    if(extended)nativeApi=false;
-    else if(bundledFix)original.reorders=materialReorders(included,*fix);
-   }
+   const bool stock=fix&&!libraries.empty()&&componentPaths.count(fix->path)&&componentPaths.at(fix->path)==&libraries.front();
+   if(stock)original.reorders=materialReorders(included,*fix);
+   else nativeApi=false;
    original.nativeApi=nativeApi;
    addGimiTextureApi(original.files,nativeApi);
    addBuiltInShaders(original.files);
@@ -18673,7 +18733,7 @@ struct TextureImport {
     if(found==verifier.resources.end()||!owns(found->second,provider))continue;
     const bool linear=std::any_of(pack.doc.rules.begin(),pack.doc.rules.end(),[&](const auto& rule){
      return std::any_of(rule.textures.begin(),rule.textures.end(),[&](const auto& binding){
-      return binding.resource==asset.resource&&(binding.role=="lightmap"||binding.role=="normal");
+      return binding.resource==asset.resource&&(binding.role=="lightmap"||binding.role=="normal"||binding.role=="natlantattoo");
      });
     });
     original.images.emplace(found->first,image(asset.file,asset.width,asset.height,linear,false,0,&asset,nullptr,storage));
@@ -18852,7 +18912,7 @@ struct TextureImport {
     if(!binding.resource.empty()){
      const auto at=std::find_if(parsed.textures.begin(),parsed.textures.end(),[&](const auto& entry){return entry.resource==binding.resource;});
      require(at!=parsed.textures.end(),"转换包缺少贴图 "+binding.resource);
-     resource=image(at->file,at->width,at->height,roleName=="lightmap"||roleName=="normal",false,0,&*at);
+     resource=image(at->file,at->width,at->height,roleName=="lightmap"||roleName=="normal"||roleName=="natlantattoo",false,0,&*at);
      if(roleName=="ramp"){program.linearAlternative[resource]=image(at->file,at->width,at->height,true,false,0,&*at);}
      usedImages.insert(resource);
     }
@@ -19349,11 +19409,11 @@ bool prepareIniSkins(const std::string& shared,const ModelSummary& summary,const
   bytes+=skin.mesh->rest.size()+skin.mesh->weights.size()+skin.mesh->attributes.size()+skin.mesh->indices.size();
   const auto packedDraw=[&](Submesh range,const std::string& name,const When& when){
    const auto& material=model.materials.at(name);
-   const TexRef refs[]{material.mainRef,material.lightRef,material.normalRef};
+   const TexRef refs[]{material.mainRef,material.lightRef,material.normalRef,material.glowRef,material.tattooRef};
    SkinTextureSlots slotsForDraw{~0u,~0u,~0u};
    for(size_t role=0;role<std::size(refs);role++){
     const auto& ref=refs[role];if(!ref.present())continue;
-    const bool isLinear=ref.linear(role!=0);
+    const bool isLinear=ref.linear(role!=0&&role!=3);
     auto entry=images.try_emplace(std::make_pair(ref.off,isLinear),unsigned(catalog.images.size()+pendingImages.size()));
     slotsForDraw[role]=entry.first->second;if(!entry.second)continue;
     pendingImages.push_back({file,ref,isLinear});

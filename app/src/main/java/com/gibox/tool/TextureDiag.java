@@ -43,6 +43,8 @@ final class TextureDiag {
             case "resource\\gimi\\diffuse":return "diffuse";
             case "resource\\gimi\\lightmap":return "lightmap";
             case "resource\\gimi\\normalmap":return "normal";
+            case "resource\\gimi\\natlanglow":return "natlanglow";
+            case "resource\\gimi\\natlantattoo":return "natlantattoo";
             case "ps-t69":return "mask";
             default:return "unknown";
         }

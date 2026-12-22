@@ -466,8 +466,17 @@ inline bool mainTextureBinding(const uint32_t* code,size_t words){
 }
 // Two bits per PS binding, in binding order. This is a material routing key,
 // never a PC shader identity or a filter for unrelated INI expressions.
-struct MaterialTextureSlots:std::array<std::optional<ResourceSlot>,4>{
- uint8_t order=0;
+// D/L/N/ramp retain their original indices. The two GIMI effect inputs are
+// independent of the shadow ramp and never participate in standard permutations.
+struct MaterialTextureSlots:std::array<std::optional<ResourceSlot>,6>{
+ const auto& named(size_t role)const{return (*this)[role<3?role:role+1];}
+ void invalidateRoute(){order=0;(*this)[4].reset();(*this)[5].reset();}
+ uint32_t order=0;
+ uint32_t requiredImages()const{
+  uint32_t mask=0;
+  for(uint32_t bits=order,i=0;bits;bits>>=2,++i)if(bits&3)mask|=1u<<i;
+  return mask;
+ }
 };
 inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t words){
  MaterialTextureSlots out{};
@@ -482,7 +491,7 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
  };
  // SPIR-V orders names before annotations and types before their users.
  // Collect all material roles together, once per module.
- std::array<Field,5> fields{};
+ std::array<Field,8> fields{};
  bool fragment=false,unsupported=false,bump=false;
  std::array<uint32_t,8> images{},combined{},pointers{};
  auto insert=[&](auto& ids,uint32_t id){
@@ -507,9 +516,12 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
     unsigned role=0;
     if(name=="_MainTex")role=0;
     else if(name=="_LightMapTex"||name=="_LightMap"||name=="_LightmapTex"||name=="_Lightmap")role=1;
-    else if(name=="_BumpMap"||name=="_NormalMap"||name=="_BaseNormalMap"){role=2;bump=name=="_BumpMap";}
+    else if(name=="_BumpMap"||name=="_NormalMap"||name=="_BaseNormalMap"||name=="_NormalPackageMap"){role=2;bump=name=="_BumpMap";}
     else if(name=="_ShadowRamp"||name=="_ShadowRampTex"||name=="_RampTex")role=3;
     else if(name=="_NormalTex")role=4;
+    else if(name=="_NyxStateOutlineNoise")role=5;
+    else if(name=="_NyxStateOutlineColorRamp")role=6;
+    else if(name=="_TempNyxStatePaintMaskTex")role=7;
     else break;
     auto& f=fields[role];
     if(!op[1]||(f.id&&f.id!=op[1]))f.ambiguous=true;
@@ -532,7 +544,7 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
   }
   i+=n;
  }
- for(unsigned i=0;i<out.size();++i)out[i]=fields[i].slot();
+ for(unsigned i=0;i<4;++i)out[i]=fields[i].slot();
  // _NormalTex can be an additional effect texture alongside _BumpMap.
  // Accept both only with a proven primary triple and a separate auxiliary slot.
  const auto auxiliary=fields[4].slot();
@@ -542,18 +554,34 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
   if(fields[4].id&&fields[2].id!=fields[4].id)out[2].reset();
   return out;
  };
- if(!fragment||unsupported||!out[0]||!out[1]||(fields[2].id&&!out[2]))return unverified();
+ if(!fragment||unsupported||(!out[0]&&!out[2]))return unverified();
+ for(unsigned i=0;i<3;++i)if(fields[i].id&&!out[i])return unverified();
  if(fields[4].id&&fields[2].id!=fields[4].id&&
-    (!dual||!bump||!fields[4].sampled||auxiliary->set||auxiliary->binding<3))return unverified();
- const unsigned count=out[2]?3:2;
- unsigned order=0;
- for(unsigned i=0;i<count;i++){
+    (!dual||!bump||!out[0]||!out[1]||out[2]->binding>=3||!fields[4].sampled||
+     auxiliary->set||auxiliary->binding<3))return unverified();
+ uint32_t order=0;
+ for(unsigned i=0;i<3;i++){
+  if(!out[i])continue;
   const auto& slot=*out[i];
-  if(!fields[i].sampled||slot.set||slot.binding>=count||(order&(3u<<(slot.binding*2))))return unverified();
-  order|=(i+1)<<(slot.binding*2);
+  if(!fields[i].sampled||slot.set||slot.binding>=16||(order&(3u<<(slot.binding*2))))return unverified();
+  order|=(i+1u)<<(slot.binding*2);
  }
- if(out[3]&&!out[3]->set&&out[3]->binding<count)return unverified();
- out.order=uint8_t(order);
+ if(out[3]&&!out[3]->set&&out[3]->binding<16&&(order&(3u<<(2*out[3]->binding))))return unverified();
+ out.order=order;
+ // The outline pass reads the colour ramp. On a shaded surface only
+ // the paint mask is the tattoo input. Leave its native ramp untouched.
+ auto effects=out.requiredImages();
+ if(out[3]&&!out[3]->set&&out[3]->binding<16)effects|=1u<<out[3]->binding;
+ const auto extra=[&](unsigned i){
+  auto slot=fields[i].slot();
+  if(!slot||!fields[i].sampled||slot->set||slot->binding>=16||(effects&(1u<<slot->binding)))return false;
+  effects|=1u<<slot->binding;
+  return true;
+ };
+ if(extra(5)&&extra(6)&&out[0]){
+  if(!out[1]&&!out[2]&&!fields[7].id)out[4]=fields[6].slot();
+  else if(out[1]&&extra(7))out[5]=fields[7].slot();
+ }
  return out;
 }
 

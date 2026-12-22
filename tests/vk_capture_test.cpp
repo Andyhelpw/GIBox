@@ -359,6 +359,17 @@ int main(){
   assert(result.order==30&&result[2]&&result[2]->binding==1&&!result[3]);
   assert(!reflect(lnd,true).order&&!reflect(lnd,false,true).order&&!reflect(lnd,false,false,true).order);
   assert(reflect({"_MainTex","_LightMapTex"}).order==9);
+  assert(reflect({"_MainTex"}).order==1&&reflect({"_MainTex","_BumpMap"}).order==13);
+  auto sparse=reflect({"_LightMapTex","_MainTex","shadow","noise","detail","ramp","_NormalPackageMap"});
+  assert(sparse.order==(6u|(3u<<12))&&sparse.requiredImages()==0x43);
+  assert(!reflect({"_MainTex","_BumpMap","_NormalPackageMap"}).order);
+  auto outline=reflect({"_MainTex","_NyxStateOutlineNoise","_NyxStateOutlineColorRamp"});
+  assert(outline.named(3)&&outline.named(3)->binding==2&&!outline.named(4)&&!outline[3]);
+  auto surface=reflect({"_LightMapTex","_BumpMap","_MainTex","_NyxStateOutlineNoise","_NyxStateOutlineColorRamp","_TempNyxStatePaintMaskTex"});
+  assert(surface.order==30&&!surface.named(3)&&surface.named(4)&&surface.named(4)->binding==5);
+  assert(!reflect({"_MainTex","_NyxStateOutlineColorRamp"}).named(3));
+  assert(!reflect({"_MainTex","_LightMapTex","_TempNyxStatePaintMaskTex"}).named(4));
+  surface.invalidateRoute();assert(!surface.order&&!surface.named(4)&&surface[0]);
   assert(!reflect({"_MainTex","_LightMapTex","_LightMap"}).order);
   assert(!reflect({"_MainTex","_LightMapTex","_NormalTex","_BumpMap"}).order);
   assert(!reflect({"_MainTex","_LightMapTex","_BumpMap","_NormalMap"}).order);

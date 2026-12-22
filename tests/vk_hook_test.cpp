@@ -2890,13 +2890,13 @@ drawindexed = 6,3,0
   migoto::DrawInfo draw;draw.live=true;
   draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
   draw.checks={"ib"};
-  for(unsigned i=0;i<3;i++)draw.bindings["ps-t"+std::to_string(i)]=migoto::Ref::game(100+i);
+  for(unsigned i=0;i<16;i++)draw.bindings["ps-t"+std::to_string(i)]=migoto::Ref::game(100+i);
   draw.materialLists=&active.targets.at(order);
   draw.hasModAsset=[](const auto&){return true;};
   const auto result=engine.draw(draw);
   for(auto& why:result.unsupportedCommands)std::cerr<<why<<std::endl;
   assert(!result.unsupported&&result.draws.size()==2);
-  for(unsigned i=0;i<3;i++){
+  for(unsigned i=0;i<16;i++){
    auto slot="ps-t"+std::to_string(i);
    unsigned role=(order>>(2*i))&3;
    const auto original=draw.bindings.at(slot);
@@ -2906,7 +2906,23 @@ drawindexed = 6,3,0
    assert(result.draws[1].bindings.at(slot)==next);
   }
  };
- for(unsigned key:{6u,9u,30u,57u})test(key);
+ for(unsigned key:{1u,3u,6u,7u,9u,13u,16u,30u,57u,201u,6u+(3u<<12),6u+(3u<<14)})assert(active.lookup(key));
+ for(const auto& route:routes)test(route.first);
+ // An omitted optional normal must preserve the destination, not copy the game's ps-t0 into it.
+ {
+  auto optional=files;
+  auto& text=optional[0].text;text.erase(text.find("ps-t0 = ResourceN"),std::strlen("ps-t0 = ResourceN"));
+  migoto::Engine plain;plain.load(optional,true);plain.start();
+  BoundMaterialReorders views(plain,routes);
+  migoto::DrawInfo input;input.live=true;input.materialLists=views.lookup(30);
+  input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  input.bindings["ps-t0"]=migoto::Ref::game(101);input.bindings["ps-t1"]=migoto::Ref::game(102);
+  input.hasModAsset=[](const auto&){return true;};
+  const auto result=plain.draw(input);
+  assert(!result.unsupported&&result.draws.size()==2);
+  assert(result.draws[0].bindings.at("ps-t1")==migoto::Ref::game(102));
+  assert(result.draws[0].bindings.at("ps-t2")==migoto::Ref::mod("resourced"));
+ }
  // Without PC input-layout evidence, do not reinterpret a fourth input as
  // a standard triple, or source an absent lightmap from a game descriptor.
  for(bool extra:{false,true}){
@@ -2951,6 +2967,53 @@ drawindexed = 6,3,0
   run(true);set.images[1].imageView=VK_NULL_HANDLE;run(false);
   set.images[1].imageView=fake<VkImageView>(0xa002);run(true);
   slots.order=0;run(false);
+  // A sparse height map has no resource dependency on the intervening bindings.
+  set.shape=8;set.written=0x83;set.images[7].imageView=fake<VkImageView>(0xa007);
+  slots[0]->binding=1;slots[1]->binding=0;slots[2]->binding=7;
+  slots.order=6u|(3u<<14);
+  run(false); // legacy shape 8 makes the last descriptor vertex-only
+  set.shape=8u|(0x83u<<16);
+  {
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   assert(out&&!out->unsupported&&out->draws.size()==2&&targets.at("ps-t7").second==7);
+   assert(out->draws[0].bindings.at("ps-t7")==migoto::Ref::mod("resourcen"));
+   assert(!out->draws[1].bindings.count("ps-t7"));
+  }
+  set.images[7].imageView=VK_NULL_HANDLE;run(false);
+  set.shape=3;set.written=7;
+  // Exercise both public API spellings with disjoint reflected interfaces.
+  auto& named=*texturePrograms.back().original;
+  named.files[0].text=R"ini(
+[ResourceD]
+[ResourceD2]
+[ResourceN]
+[TextureOverrideMaterial]
+hash = 1234abcd
+Resource\GIMI\Diffuse = ref ResourceD
+Resource\GIMI\NatlanGlow = ref ResourceN
+Resource\GIMI\NatlanTattoo = ref ResourceD2
+run = CommandList\GIMI\SetTextures
+drawindexed = 3,0,0
+Resource\GIMI\Diffuse = ref ResourceD2
+run = CommandList\GIMI\SetTexture
+drawindexed = 6,3,0
+)ini";
+  named.nativeApi=true;addGimiTextureApi(named.files,true);
+  dev->textureLogic.clear();
+  for(bool glow:{false,true}){
+   slots={};slots[0]=ResourceSlot{ResourceKind::Texture,0,0};
+   if(!glow)slots[1]=ResourceSlot{ResourceKind::Texture,0,1};
+   slots.order=glow?1:9;
+   slots[glow?4:5]=ResourceSlot{ResourceKind::Texture,0,2};
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   assert(out&&!out->unsupported&&out->draws.size()==2);
+   assert(targets.at(gimiTextureSlot(glow?3:4)).second==2&&!targets.count(gimiTextureSlot(glow?4:3)));
+   assert(out->draws[0].bindings.at("ps-t515")==migoto::Ref::mod("resourcen"));
+   assert(out->draws[0].bindings.at("ps-t516")==migoto::Ref::mod("resourced2"));
+   assert(out->draws[1].bindings.at("ps-t512")==migoto::Ref::mod("resourced2"));
+  }
   T().renderMods.pop_back();texturePrograms.clear();
  }
  if(const char* paths=std::getenv("GIBOX_TEST_MATERIAL_MODULES")){
@@ -4383,6 +4446,19 @@ drawindexedinstanced = auto
  T().bindVertex(command,1,usedVertex,0);T().shaderCreated(210,code,sizeof code);
  T().pipelineCreated(gpuHandle(p),gpuHandle(layout),{{16,210}});T().bindPipeline(command,false,gpuHandle(p));
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert(call==expected&&T().lightMapDraws==3);
+ // Packed GIMI effect channels share the ordinary descriptor cache and restore
+ // the caller, without writing the unrelated game sampler.
+ const auto savedSlots=dev.textureSlots.at(p);
+ auto& rowImages=profile.iniDraws[0][0].images;
+ const auto savedImages=rowImages;
+ for(bool glow:{false,true}){
+  auto& roles=dev.textureSlots.at(p);roles={};
+  roles[glow?4:5]=ms::vkcap::ResourceSlot{ResourceKind::Texture,0,1};
+  rowImages={};rowImages[glow?3:4]=1;rowImages[glow?4:3]=~0u;
+  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+  assert(call==expected&&T().lightMapDraws==3);
+ }
+ rowImages=savedImages;dev.textureSlots.at(p)=savedSlots;
  T().pipelineDestroyed(gpuHandle(p));call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  // A live draw runs the INI with the tracked IB, VB and call arguments. Present advances it once, then the
  // replacement draws bracket the game's own draw and restore its actual bindings before it runs.

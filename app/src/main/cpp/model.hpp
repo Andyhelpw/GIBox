@@ -283,8 +283,8 @@ struct TexRef {unsigned w=0,h=0;uint64_t off=0,len=0;unsigned mips=1;TextureColo
  bool present()const{return len>0;}bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
  Texture decoded(Bytes data)const{return {w,h,std::move(data),mips,color};}
 };
-struct MaterialFile {bool original=true;std::shared_ptr<Texture> main,light,normal;TexRef mainRef,lightRef,normalRef;
- bool loaded()const{return original||((!mainRef.present()||main)&&(!lightRef.present()||light)&&(!normalRef.present()||normal));}};
+struct MaterialFile {bool original=true;std::shared_ptr<Texture> main,light,normal,glow,tattoo;TexRef mainRef,lightRef,normalRef,glowRef,tattooRef;
+ bool loaded()const{return original||((!mainRef.present()||main)&&(!lightRef.present()||light)&&(!normalRef.present()||normal)&&(!glowRef.present()||glow)&&(!tattooRef.present()||tattoo));}};
 // A texture swap (model.json "textures", optional): the main texture of the character's renderer of that name becomes the
 // material's, its mesh stays the game's (a mod's face texture, which on PC replaces the game's texture wherever it is drawn).
 struct TextureSwap {std::string renderer,material;};
@@ -547,13 +547,17 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    if(mt.at("main").type!=Json::Null){f.mainRef=detail::textureRef(mt.at("main"),size,name+".main");}
    if(mt.at("lightmap").type!=Json::Null){f.lightRef=detail::textureRef(mt.at("lightmap"),size,name+".lightmap");}
    if(mt.at("normalmap").type!=Json::Null){f.normalRef=detail::textureRef(mt.at("normalmap"),size,name+".normalmap");}
-   require(f.mainRef.present()||f.lightRef.present()||f.normalRef.present(),name+"：没有贴图数据");
-   if(out->diffuseOnly){f.lightRef={};f.normalRef={};f.original=!f.mainRef.present();}
+   if(mt.at("natlanglow").type!=Json::Null)f.glowRef=detail::textureRef(mt.at("natlanglow"),size,name+".natlanglow");
+   if(mt.at("natlantattoo").type!=Json::Null)f.tattooRef=detail::textureRef(mt.at("natlantattoo"),size,name+".natlantattoo");
+   require(f.mainRef.present()||f.lightRef.present()||f.normalRef.present()||f.glowRef.present()||f.tattooRef.present(),name+"：没有贴图数据");
+   if(out->diffuseOnly){f.lightRef={};f.normalRef={};f.glowRef={};f.tattooRef={};f.original=!f.mainRef.present();}
    if(allTextures){
     auto get=[&](const TexRef& ref){return std::make_shared<Texture>(ref.decoded(blob.read(ref.off,ref.len)));};
     if(f.mainRef.present())f.main=get(f.mainRef);
     if(f.lightRef.present())f.light=get(f.lightRef);
-    if(f.normalRef.present())f.normal=get(f.normalRef);}}
+    if(f.normalRef.present())f.normal=get(f.normalRef);
+    if(f.glowRef.present())f.glow=get(f.glowRef);
+    if(f.tattooRef.present())f.tattoo=get(f.tattooRef);}}
   out->materials[name]=f;}
  if(m.at("textures").type!=Json::Null)for(auto& t:jarr(m,"textures",1,8)){TextureSwap x{jstr(t,"renderer",64),jstr(t,"material",64)};auto it=out->materials.find(x.material);
   require(safeName(x.renderer),"贴图替换的渲染器名称无效："+x.renderer);require(it!=out->materials.end()&&it->second.mainRef.present(),"贴图替换的材质无效："+x.material);
@@ -661,7 +665,8 @@ inline void readTextures(const std::string& dir,const std::string& generation,ui
  std::ifstream f(dir+"/model.bin",std::ios::binary|std::ios::ate);require(bool(f),"无法读取："+dir+"/model.bin");auto end=f.tellg();require(end>=0&&uint64_t(end)==blobSize,"model.bin 已变化：请重新转换或重新加载");
  auto get=[&](const TexRef& r){Bytes b(size_t(r.len),0);f.seekg(std::streamoff(r.off));f.read(reinterpret_cast<char*>(b.data()),std::streamsize(r.len));require(bool(f),"读取不完整：model.bin");return std::make_shared<Texture>(r.decoded(std::move(b)));};
  for(auto& n:names){auto it=materials.find(n);if(it==materials.end()||it->second.loaded())continue;auto& mf=it->second;
-  if(mf.mainRef.present()){mf.main=get(mf.mainRef);}if(mf.lightRef.present()){mf.light=get(mf.lightRef);}if(mf.normalRef.present()){mf.normal=get(mf.normalRef);}}}
+  if(mf.mainRef.present()){mf.main=get(mf.mainRef);}if(mf.lightRef.present()){mf.light=get(mf.lightRef);}if(mf.normalRef.present()){mf.normal=get(mf.normalRef);}
+  if(mf.glowRef.present()){mf.glow=get(mf.glowRef);}if(mf.tattooRef.present()){mf.tattoo=get(mf.tattooRef);}}}
 // The materials an assignment draws, over all parts.
 inline std::set<std::string> materialsDrawn(const std::vector<PartFile>& parts,const Assignment& a){std::set<std::string> out;std::vector<Submesh> subs;std::vector<Material> rows;
  for(auto& p:parts){activeDraws(p.draws,a,subs,rows);for(auto& r:rows)out.insert(r.name);}return out;}
