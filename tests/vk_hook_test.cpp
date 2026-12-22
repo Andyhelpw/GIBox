@@ -2906,7 +2906,10 @@ drawindexed = 6,3,0
    assert(result.draws[1].bindings.at(slot)==next);
   }
  };
- for(unsigned key:{1u,3u,6u,7u,9u,13u,16u,30u,57u,201u,6u+(3u<<12),6u+(3u<<14)})assert(active.lookup(key));
+ for(unsigned key:{1u,3u,6u,7u,9u,13u,16u,30u,57u,201u})assert(active.lookup(key));
+ for(unsigned slot:{4u,5u,6u,7u,8u,9u})assert(active.lookup(6u|(3u<<(2*slot))));
+ assert(!active.lookup(6u|(3u<<20)));
+ assert(routes.at(6u|(3u<<14))=="commandlist\\global\\orfix\\fixheightmap7");
  for(const auto& route:routes)test(route.first);
  // An omitted optional normal must preserve the destination, not copy the game's ps-t0 into it.
  {
@@ -2972,15 +2975,21 @@ drawindexed = 6,3,0
   slots[0]->binding=1;slots[1]->binding=0;slots[2]->binding=7;
   slots.order=6u|(3u<<14);
   run(false); // legacy shape 8 makes the last descriptor vertex-only
-  set.shape=8u|(0x83u<<16);
-  {
+  for(unsigned slot:{4u,6u,7u,9u}){
+   set.written=3u|(1u<<slot);set.shape=(slot+1)|(set.written<<16);
+   set.images[slot].imageView=fake<VkImageView>(0xa000+slot);
+   slots[2]->binding=slot;
+   slots.order=6u|(3u<<(2*slot));
    TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
    auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
-   assert(out&&!out->unsupported&&out->draws.size()==2&&targets.at("ps-t7").second==7);
-   assert(out->draws[0].bindings.at("ps-t7")==migoto::Ref::mod("resourcen"));
-   assert(!out->draws[1].bindings.count("ps-t7"));
+   const auto key="ps-t"+std::to_string(slot);
+   assert(out&&!out->unsupported&&out->draws.size()==2&&targets.at(key).second==slot);
+   assert(out->draws[0].bindings.at(key)==migoto::Ref::mod("resourcen"));
+   assert(!out->draws[1].bindings.count(key));
+   if(slot==4)assert(!out->draws[0].bindings.count("ps-t7"));
+   undo.commit();
+   set.images[slot].imageView=VK_NULL_HANDLE;run(false);
   }
-  set.images[7].imageView=VK_NULL_HANDLE;run(false);
   set.shape=3;set.written=7;
   // Exercise both public API spellings with disjoint reflected interfaces.
   auto& named=*texturePrograms.back().original;

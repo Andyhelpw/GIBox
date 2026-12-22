@@ -1177,6 +1177,24 @@ MaterialReorders materialReorders(const migoto::IniSet& ini,const migoto::Sectio
   }
   if(valid&&!guarded&&key)routes.emplace(key,migoto::lower(target));
  }
+ // Some stock lists write the same normal to several alternative registers.
+ // Android reflects a single destination. Keep exact routes first, then
+ // select just that declared write from the same compiled list. Never
+ // project guarded effects or duplicate diffuse/lightmap writes this way.
+ MaterialReorders singleNormal;
+ for(const auto& [key,name]:routes){
+  uint32_t base=key;
+  for(unsigned i=0;i<16;++i){
+   const auto mask=3u<<(2*i);
+   if((key&mask)==mask)base&=~mask;
+  }
+  if(base==key)continue;
+  for(unsigned i=0;i<16;++i){
+   const auto mask=3u<<(2*i);
+   if((key&mask)==mask&&(base|mask)!=key)singleNormal.emplace(base|mask,name);
+  }
+ }
+ routes.merge(singleNormal);
  return routes;
 }
 // A missing optional normal must not be taken from a game descriptor whose

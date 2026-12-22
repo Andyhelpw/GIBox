@@ -362,6 +362,50 @@ int main(){
   assert(reflect({"_MainTex"}).order==1&&reflect({"_MainTex","_BumpMap"}).order==13);
   auto sparse=reflect({"_LightMapTex","_MainTex","shadow","noise","detail","ramp","_NormalPackageMap"});
   assert(sparse.order==(6u|(3u<<12))&&sparse.requiredImages()==0x43);
+  // Reproduce both captured four-tap UV layouts with only the normal
+  // descriptor's OpName missing. The binding is independent of the layout.
+  auto anonymous=[&](unsigned binding,bool alternate,bool otherName=false,bool duplicate=false){
+   reflect({"_LightMapTex","_MainTex"});
+   const auto declarations=shader;
+   shader.resize(10);
+   if(otherName)texture("_OtherMask",12,0,binding);
+   shader.insert(shader.end(),declarations.begin()+10,declarations.end());
+   auto descriptor=[&](unsigned id,unsigned slot){
+    if(!otherName)shader.insert(shader.end(),{(4u<<16)|71u,id,34,0,(4u<<16)|71u,id,33,slot});
+    shader.insert(shader.end(),{(4u<<16)|59u,5,id,0});
+   };
+   descriptor(12,binding);
+   if(duplicate)descriptor(13,binding+1);
+   shader.insert(shader.end(),{(5u<<16)|54u,2,1,0,3});
+   auto taps=[&](unsigned id,unsigned base){
+    for(unsigned i=0;i<4;i++){
+     const unsigned x=i<2?0:i==2?(alternate?0:2):(alternate?3:1);
+     const unsigned y=i<2?1:i==2?(alternate?2:0):(alternate?1:3);
+     const unsigned v=base+5*i;
+     shader.insert(shader.end(),{(4u<<16)|61u,4,v,id,(4u<<16)|61u,6,v+1,i<2?14u:15u,
+       (7u<<16)|79u,7,v+2,v+1,v+1,x,y,(5u<<16)|87u,6,v+3,v,v+2,
+       ((i?8u:7u)<<16)|79u,i?8u:7u,v+4,v+3,v+3,0,i?1u:2u});
+     if(i)shader.push_back(2);
+    }
+   };
+   taps(12,20);
+   if(duplicate)taps(13,40);
+   shader.push_back((1u<<16)|56u);
+   return slots();
+  };
+  for(unsigned binding:{4u,6u,7u,9u})for(bool alternate:{false,true}){
+   auto inferred=anonymous(binding,alternate);
+   assert(inferred.inferredNormal&&inferred.order==(6u|(3u<<(binding*2))));
+   assert(inferred.named(2)&&inferred.named(2)->binding==binding);
+   inferred.invalidateRoute();assert(!inferred.named(2)&&!inferred.order&&inferred[0]);
+   shader[shader.size()-2]=3; // wrong final colour swizzle
+   assert(!slots()[2]&&slots().order==6);
+   shader.resize(shader.size()-9); // truncated last tap
+   assert(!slots()[2]);
+  }
+  assert(!anonymous(7,false,true)[2]);
+  assert(!anonymous(6,true,false,true)[2]);
+  assert(!anonymous(1,false)[2]);
   assert(!reflect({"_MainTex","_BumpMap","_NormalPackageMap"}).order);
   auto outline=reflect({"_MainTex","_NyxStateOutlineNoise","_NyxStateOutlineColorRamp"});
   assert(outline.named(3)&&outline.named(3)->binding==2&&!outline.named(4)&&!outline[3]);

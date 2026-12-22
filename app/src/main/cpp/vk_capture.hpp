@@ -470,13 +470,48 @@ inline bool mainTextureBinding(const uint32_t* code,size_t words){
 // independent of the shadow ramp and never participate in standard permutations.
 struct MaterialTextureSlots:std::array<std::optional<ResourceSlot>,6>{
  const auto& named(size_t role)const{return (*this)[role<3?role:role+1];}
- void invalidateRoute(){order=0;(*this)[4].reset();(*this)[5].reset();}
+ bool inferredNormal=false;
+ void invalidateRoute(){
+  if(inferredNormal)(*this)[2].reset();
+  inferredNormal=false;order=0;(*this)[4].reset();(*this)[5].reset();
+ }
  uint32_t order=0;
  uint32_t requiredImages()const{
   uint32_t mask=0;
   for(uint32_t bits=order,i=0;bits;bits>>=2,++i)if(bits&3)mask|=1u<<i;
   return mask;
  }
+};
+// The packaged normal family takes XZ from the base UV, then XYZ at the
+// same UV and two complementary offsets. Only consider an unnamed sampler
+// with this complete data flow. A high binding or four reads alone say nothing.
+struct PackedNormalReads {
+ uint32_t base=0,offset=0;
+ unsigned reads=0,pattern=0;
+ void load(const uint32_t* op,size_t left){
+  constexpr auto instruction=[](unsigned words,unsigned opcode){return (words<<16)|opcode;};
+  const auto step=reads++;
+  if(step>=4||left<(step?28u:27u)||op[0]!=instruction(4,61))return;
+  const auto* coord=op+4;
+  const auto* uv=coord+4;
+  const auto* sample=uv+7;
+  const auto* value=sample+5;
+  if(coord[0]!=instruction(4,61)||uv[0]!=instruction(7,79)||uv[3]!=coord[2]||uv[4]!=coord[2]||
+     sample[0]!=instruction(5,87)||sample[3]!=op[2]||sample[4]!=uv[2]||
+     value[0]!=instruction(step?8:7,79)||value[3]!=sample[2]||value[4]!=sample[2]||
+     value[5]!=0||value[6]!=(step?1u:2u)||(step&&value[7]!=2))return;
+  if(step<2){
+   if(!step)base=coord[3];
+   if(!base||base!=coord[3]||uv[5]!=0||uv[6]!=1)return;
+  }else if(step==2){
+   offset=coord[3];
+   if(uv[5]==2&&uv[6]==0)pattern=1;
+   else if(uv[5]==0&&uv[6]==2)pattern=2;
+   else return;
+  }else if(!offset||offset!=coord[3]||uv[5]!=(pattern==1?1u:3u)||uv[6]!=(pattern==1?3u:1u))return;
+  valid++;
+ }
+ unsigned valid=0;
 };
 inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t words){
  MaterialTextureSlots out{};
@@ -492,6 +527,11 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
  // SPIR-V orders names before annotations and types before their users.
  // Collect all material roles together, once per module.
  std::array<Field,8> fields{};
+ struct Candidate {Field field;PackedNormalReads taps;};
+ std::array<Candidate,16> candidates{};
+ size_t count=0,namesEnd=5;
+ uint32_t entry=0;
+ bool inEntry=false,probe=false,overflow=false;
  bool fragment=false,unsupported=false,bump=false;
  std::array<uint32_t,8> images{},combined{},pointers{};
  auto insert=[&](auto& ids,uint32_t id){
@@ -506,9 +546,10 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
   switch(op[0]&0xffff){
    case 15: // OpEntryPoint
     if(fragment||n<5||op[1]!=4||std::memcmp(op+3,"main",5))unsupported=true;
-    else fragment=true;
+    else{fragment=true;entry=op[2];}
     break;
    case 5:if(n>=3){
+    namesEnd=i+n;
     const char* text=reinterpret_cast<const char*>(op+2);
     const auto end=static_cast<const char*>(std::memchr(text,0,(n-2)*4));
     if(!end)return {};
@@ -528,6 +569,19 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
     f.id=op[1];
    }break;
    case 71:if(n==4&&(op[2]==33||op[2]==34)){
+    probe=fragment&&!unsupported&&fields[0].id&&fields[1].id&&!fields[2].id&&!fields[4].id;
+    if(probe){
+     size_t j=0;
+     while(j<count&&candidates[j].field.id!=op[1])++j;
+     if(j==candidates.size())overflow=true;
+     else{
+      if(j==count)++count;
+      auto& f=candidates[j].field;f.id=op[1];
+      auto& dst=op[2]==33?f.binding:f.set;
+      if(dst!=~0u&&dst!=op[3])f.ambiguous=true;
+      dst=op[3];
+     }
+    }
     for(auto& f:fields)if(f.id&&op[1]==f.id){
      auto& value=op[2]==33?f.binding:f.set;
      if(value!=~0u&&value!=op[3])f.ambiguous=true;
@@ -540,6 +594,12 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
    case 32:if(n==4&&!op[2]&&contains(combined,op[3]))insert(pointers,op[1]);break;
    case 59:if(n>=4&&!op[3]&&contains(pointers,op[1])){
     for(auto& f:fields)if(f.id==op[2])f.sampled=true;
+    for(size_t j=0;j<count;++j)if(candidates[j].field.id==op[2])candidates[j].field.sampled=true;
+   }break;
+   case 54:inEntry=probe&&!overflow&&n==5&&entry&&op[2]==entry;break;
+   case 56:inEntry=false;break;
+   case 61:if(inEntry&&n>=4&&contains(combined,op[1])){
+    for(size_t j=0;j<count;++j)if(candidates[j].field.id==op[3])candidates[j].taps.load(op,words-i);
    }break;
   }
   i+=n;
@@ -567,6 +627,32 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
   order|=(i+1u)<<(slot.binding*2);
  }
  if(out[3]&&!out[3]->set&&out[3]->binding<16&&(order&(3u<<(2*out[3]->binding))))return unverified();
+ // Keep the named LD pair as anchors. Reject aliases, competing candidates,
+ // other named resources and specialized pipelines. No per-draw shader scan.
+ if(probe&&!overflow&&order==6){
+  const Field* unique=nullptr;
+  for(size_t j=0;j<count;++j){
+   const auto& c=candidates[j];
+   if(!c.field.sampled||!c.field.slot()||c.field.set||c.field.binding<3||c.field.binding>=16||
+      c.taps.reads!=4||c.taps.valid!=4)continue;
+   if(unique){unique=nullptr;break;}
+   unique=&c.field;
+  }
+  if(unique){
+   bool unnamed=true;
+   for(size_t i=5;i<namesEnd;i+=code[i]>>16){
+    if((code[i]&65535)==5&&(code[i]>>16)>=3&&code[i+1]==unique->id&&code[i+2]){unnamed=false;break;}
+   }
+   for(size_t j=0;j<count;++j){
+    const auto& f=candidates[j].field;
+    if(f.id!=unique->id&&!f.set&&f.binding==unique->binding)unnamed=false;
+   }
+   if(unnamed){
+    out[2]=unique->slot();out.inferredNormal=true;
+    order|=3u<<(unique->binding*2);
+   }
+  }
+ }
  out.order=order;
  // The outline pass reads the colour ramp. On a shaded surface only
  // the paint mask is the tattoo input. Leave its native ramp untouched.
