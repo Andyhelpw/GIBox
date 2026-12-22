@@ -114,7 +114,8 @@ bool emit(void* opaque,const uint8_t* data,size_t count,const uint32_t* indices,
 #define CONV(NAME) Java_com_gibox_tool_ConversionIO_##NAME
 API jobjectArray JNICALL CONV(expressionInputs)(JNIEnv* e,jclass,jbyteArray input){
  try{
-  const auto& parsed=formula(path(e,input));
+  const auto source=path(e,input);
+  const auto& parsed=formula(source);
   const auto type=e->FindClass("[B");
   if(!type)return nullptr;
   auto names=e->NewObjectArray(jsize(parsed.inputs.size()),type,nullptr);
@@ -137,7 +138,8 @@ API jobjectArray JNICALL CONV(expressionInputs)(JNIEnv* e,jclass,jbyteArray inpu
 }
 API jstring JNICALL CONV(expressionSelector)(JNIEnv* e,jclass,jbyteArray input){
  try{
-  const auto& parsed=formula(path(e,input));
+  const auto source=path(e,input);
+  const auto& parsed=formula(source);
   std::string key;
   if(selectorKey(*parsed.expression.root,key))return e->NewStringUTF(key.c_str());
  }catch(const std::exception&){}
@@ -145,7 +147,8 @@ API jstring JNICALL CONV(expressionSelector)(JNIEnv* e,jclass,jbyteArray input){
 }
 API jfloat JNICALL CONV(expressionValue)(JNIEnv* e,jclass,jbyteArray input,jfloatArray values){
  try{
-  auto& parsed=formula(path(e,input));
+  const auto source=path(e,input);
+  auto& parsed=formula(source);
   ms::require(values&&size_t(e->GetArrayLength(values))==parsed.inputs.size(),"INI 表达式变量数量错误");
   if(!parsed.inputs.empty()){
    auto data=e->GetFloatArrayElements(values,nullptr);
