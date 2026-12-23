@@ -16911,14 +16911,14 @@ namespace {
 // ---------------------------------------------------------------- one-instruction redirect
 constexpr uint32_t kB=0x14000000u,kLdrX17=0x58000051u /* ldr x17, #8 */,kBrX17=0xD61F0220u;
 bool isB(uint32_t w){return (w&0xFC000000u)==kB;}
-bool isLanding(uint32_t w){return w==0xD503245Fu||w==0xD503249Fu||w==0xD50324DFu||w==0xD503233Fu;}   // bti c / j / jc, paciasp
+bool isBti(uint32_t w){return w==0xD503245Fu||w==0xD503249Fu||w==0xD50324DFu;}   // bti c / j / jc
 uintptr_t bTarget(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000){imm-=0x04000000;}return uintptr_t(int64_t(at)+imm*4);}
 bool bTo(uintptr_t from,uintptr_t to,uint32_t& out){int64_t d=int64_t(to)-int64_t(from);if(d%4||d<-(int64_t(1)<<27)||d>=(int64_t(1)<<27))return false;out=kB|(uint32_t(d/4)&0x03FFFFFFu);return true;}
 // The two Vulkan lookups are forwarding functions. Accept a call only when
 // the entire frame is balanced and the return value passes through untouched.
 struct LoaderEntry {
  uintptr_t address=0,site=0,target=0;
- std::array<uint32_t,5> words{};
+ std::array<uint32_t,8> words{}; // optional BTI + PAC + frame/call/restore + AUT + RET
  size_t count=0;
  bool framed=false;
  const char* layout="unsupported";
@@ -16931,18 +16931,43 @@ struct LoaderEntry {
   const size_t available=(size_t(page)-address%size_t(page))/4;
   count=std::min<size_t>(3,available);
   std::memcpy(words.data(),entry,count*4);
-  size_t index=0;
-  if(isB(words[0]))layout="b";
-  else if(isLanding(words[0])&&isB(words[1])){layout="landing-b";index=1;}
-  else if(words[0]==0xa9bf7bfdu&&words[1]==0x910003fdu){
-   // stp x29,x30,[sp,#-16]! / mov x29,sp / bl / ldp x29,x30,[sp],#16 / ret
-   if(available<words.size()){layout="frame-truncated";return;}
-   count=words.size();
-   std::memcpy(words.data()+3,static_cast<const uint8_t*>(entry)+12,8);
-   if((words[2]&0xfc000000u)!=0x94000000u){layout="frame-call-mismatch";return;}
-   if(words[3]!=0xa8c17bfdu||words[4]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
-   index=2;framed=true;layout="frame-bl";
-  }else return;
+  size_t index=isBti(words[0])?1:0;
+  if(isB(words[index]))layout=index?"landing-b":"b";
+  else{
+   // PAC signs LR using the incoming SP. Leave the signature, frame and
+   // matching authentication in the loader; only the BL may change.
+   const bool keyA=words[index]==0xd503233fu,keyB=words[index]==0xd503237fu;
+   const bool signedLR=keyA||keyB;
+   if(signedLR)++index;
+   if(words[index]!=0xa9bf7bfdu)return;
+   auto extend=[&](size_t required){
+    const size_t n=std::min(available,required);
+    if(n>count)std::memcpy(words.data()+count,static_cast<const uint8_t*>(entry)+4*count,4*(n-count));
+    count=n;
+    if(count<required){layout="frame-truncated";return false;}
+    return true;
+   };
+   if(!extend(index+5))return;
+   if(words[index+1]!=0x910003fdu){layout="frame-setup-mismatch";return;}
+   index+=2;
+   if((words[index]&0xfc000000u)!=0x94000000u){layout="frame-call-mismatch";return;}
+   if(words[index+1]!=0xa8c17bfdu){layout="frame-restore-mismatch";return;}
+   const uint32_t finish=words[index+2];
+   if(signedLR){
+    // Either RETAA/RETAB or AUTIASP/AUTIBSP followed by plain RET.
+    if(finish==(keyA?0xd50323bfu:0xd50323ffu)){
+     if(!extend(index+4))return;
+     if(words[index+3]!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+    }else if(finish!=(keyA?0xd65f0bffu:0xd65f0fffu)){
+     layout="frame-auth-mismatch";return;
+    }
+    layout=keyA?"paciasp-frame-bl":"pacibsp-frame-bl";
+   }else{
+    if(finish!=0xd65f03c0u){layout="frame-return-mismatch";return;}
+    layout="frame-bl";
+   }
+   framed=true;
+  }
   const uintptr_t branch=address+4*index;
   target=bTarget(words[index],branch);
   if(!target||(target>=address&&target<address+4*(framed?count:index+1))){

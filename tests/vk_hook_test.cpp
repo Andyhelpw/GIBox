@@ -7168,39 +7168,57 @@ using TestLookup=uintptr_t(*)(uintptr_t,uintptr_t);
 static TestLookup originalLookup;
 static uintptr_t framedLookup(uintptr_t a,uintptr_t b){return originalLookup(a,b)+7;}
 #endif
-static void framedLookupTrial(){
+static void framedLookupTrial(const std::vector<uint32_t>& frame,size_t call,const std::string& layout){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));
  auto* code=static_cast<uint32_t*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
  assert(code!=MAP_FAILED);
  // A compiler frame with one call and no other work. Both functions here
  // share our private test implementation of "return a+b", in opposite directions.
- const std::array<uint32_t,5> frame={0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u};
+ assert(frame.size()<=8&&call<frame.size());
  std::copy(frame.begin(),frame.end(),code);
  code[8]=0x8b010000u;code[9]=0xd65f03c0u;
- std::copy(frame.begin(),frame.end(),code+16);code[18]=0x97fffff6u;
+ std::copy(frame.begin(),frame.end(),code+16);code[16+call]=0x94000000u|(0x03ffffffu&uint32_t(8-16-int(call)));
  const auto targetAddress=reinterpret_cast<uintptr_t>(code+8);
  const LoaderEntry gi(code),gd(code+16);
  assert(gi.framed&&gd.framed&&gi.target==targetAddress&&gd.target==targetAddress);
- assert(gi.site==reinterpret_cast<uintptr_t>(code+2)&&gd.site==reinterpret_cast<uintptr_t>(code+18));
+ assert(gi.site==reinterpret_cast<uintptr_t>(code+call)&&gd.site==reinterpret_cast<uintptr_t>(code+16+call));
+ assert(gi.count==frame.size()&&gd.count==frame.size());
  for(size_t i=0;i<frame.size();++i){
   const uint32_t before=code[i];
-  code[i]=i==2?0x14000006u:0xd503201fu;
+  code[i]=i==call?frame[i]&0x7fffffffu:0xd503201fu;
   assert(!LoaderEntry(code).site);
   code[i]=before;
  }
- code[2]=0x94000000u;assert(!LoaderEntry(code).site);code[2]=frame[2];
- auto* truncated=code+page/4-3;
- std::copy_n(frame.begin(),3,truncated);
+ code[call]=0x94000000u;assert(!LoaderEntry(code).site);
+ code[call]+=uint32_t(frame.size()-1-call);assert(!LoaderEntry(code).site); // target inside epilogue
+ code[call]=frame[call];
  assert(mprotect(code+page/4,page,PROT_NONE)==0);
- assert(!LoaderEntry(truncated).site);
+ for(size_t n=1;n<frame.size();n++){
+  auto* edge=code+page/4-n;
+  std::copy_n(frame.begin(),n,edge);
+  assert(!LoaderEntry(edge).site);
+ }
+ if(frame[0]==0xd503233fu){
+  // A signature cannot be paired with an unsigned RET or B-key authentication.
+  for(uint32_t invalid:{0xd65f03c0u,0xd50323ffu,0xd65f0fffu}){
+   code[5]=invalid;assert(!LoaderEntry(code).site);
+  }
+  code[5]=frame[5];
+  auto* edge=code+page/4-6;
+  edge[5]=0xd65f0bffu; // RETAA fits exactly at the page boundary
+  assert(LoaderEntry(edge).site&&LoaderEntry(edge).count==6);
+  edge[0]=0xd503237fu;assert(!LoaderEntry(edge).site);
+  edge[5]=0xd65f0fffu;assert(LoaderEntry(edge).site);
+ }
  InstallTrace trace;trace.debug=true;std::string why;
  PageReservation stale;stale.reserve(code,code+16,true);assert(stale.page);
- ++code[2];
+ const size_t changed=call==2?call:frame.size()-1;
+ ++code[changed];
  assert(!stale.take(code,code+16,why,trace)&&std::string(trace.reservation)=="changed");
- code[2]=frame[2];
+ code[changed]=frame[changed];
  PageReservation early;early.reserve(code,code+16,true);
  auto* island=early.take(code,code+16,why,trace);assert(island);
- assert(trace.describe().find("gipa_layout=frame-bl gdpa_layout=frame-bl")!=std::string::npos);
+ assert(trace.describe().find("gipa_layout="+layout+" gdpa_layout="+layout)!=std::string::npos);
  Redirect a,b;
 #if defined(__aarch64__)
  void* replacement=reinterpret_cast<void*>(&framedLookup);
@@ -7213,13 +7231,13 @@ static void framedLookupTrial(){
  assert(isB(island[4])&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==targetAddress);
  assert(isB(island[12])&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==targetAddress);
  const int prior=patches;bool published=false;
- code[20]=0;
+ code[16+frame.size()-1]=0;
  assert(!patch(island,{&a,&b},why,trace,[&](){published=true;}));
- assert(patches==prior&&!published&&code[2]==frame[2]);
- code[20]=frame[4];
+ assert(patches==prior&&!published&&code[call]==frame[call]);
+ code[16+frame.size()-1]=frame.back();
  assert(patch(island,{&a,&b},why,trace,[&](){assert(patches==prior);published=true;}));
  assert(published&&patches==prior+2);
- for(size_t i:{0u,1u,3u,4u})assert(code[i]==frame[i]&&code[16+i]==frame[i]);
+ for(size_t i=0;i<frame.size();++i)if(i!=call)assert(code[i]==frame[i]&&code[16+i]==frame[i]);
 #if defined(__aarch64__)
  assert(mprotect(code,page,PROT_READ|PROT_EXEC)==0);
  __builtin___clear_cache(reinterpret_cast<char*>(code),reinterpret_cast<char*>(code)+page);
@@ -7228,7 +7246,7 @@ static void framedLookupTrial(){
   auto lookup=reinterpret_cast<TestLookup>(redirect->entry.address);
   for(uintptr_t i=0;i<1024;i++)assert(lookup(i,3*i)==4*i+7);
  }
- std::cout<<"Vulkan ARM64 framed calls: PASS (2048 calls, arguments and return values)\n";
+ std::cout<<"Vulkan ARM64 framed calls: PASS ("<<layout<<", 2048 calls, arguments and return values)\n";
 #endif
  assert(munmap(island,page)==0&&munmap(code,page*2)==0);
  std::cout<<"Vulkan framed lookups: PASS (signed targets, balanced frame, truncated entry and stale reservation)\n";
@@ -7257,7 +7275,10 @@ int main(){
  assert(!patch(island,{&a,&b},why,failed));
  assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7 result=failure");
  failPatchAt=-1;
- framedLookupTrial();
+ framedLookupTrial({0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u},2,"frame-bl");
+ // PACIASP with AUTIASP, and a BTI-prefixed PACIBSP with AUTIBSP.
+ framedLookupTrial({0xd503233fu,0xa9bf7bfdu,0x910003fdu,0x94000005u,0xa8c17bfdu,0xd50323bfu,0xd65f03c0u},3,"paciasp-frame-bl");
+ framedLookupTrial({0xd503245fu,0xd503237fu,0xa9bf7bfdu,0x910003fdu,0x94000004u,0xa8c17bfdu,0xd50323ffu,0xd65f03c0u},4,"pacibsp-frame-bl");
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
