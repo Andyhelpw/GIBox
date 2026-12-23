@@ -97,6 +97,7 @@ public final class ModelConverter {
         String mainNamespace;
         Map<String,String[]> pcSkin = Collections.emptyMap();
         final Set<String> rigidHashes=new HashSet<>();
+        final Map<String,Integer> auxiliaryDraws=new HashMap<>();
         /** The 3DMigoto backend's draws per assignment (coreDraws); resolve uses them instead of the converter's own. */
         Map<Map<String,Integer>,List<Draw>> coreDraws=null;
         final List<Draw> runtimeDraws=new ArrayList<>();
@@ -630,6 +631,17 @@ public final class ModelConverter {
     }
     private static final int[] SKIN_STREAMS={0,1,2},RIGID_STREAMS={3,0,2};
     private static void resolveStreams(Ini ini,Draw d,List<Evaluated> providers,Map<String,Resource> rs,boolean rigid){
+        // A standalone interleaved VB0 has no Position/Blend overrides and
+        // does not need an offline mesh record. Never borrow an unrelated
+        // packed view when the draw also has split stream providers.
+        if(ini.resourceOnly&&!rigid){
+            boolean local=localStream(rs,d.bindings,3)!=null;
+            if(local||providers.stream().anyMatch(p->!unbound(p.bindings.get(streamKey(3))))){
+                rigid=true;
+                for(int k:SKIN_STREAMS)if(localStream(rs,d.bindings,k)!=null||
+                        (!local&&!streamProviders(ini,d,k,providers,rs).isEmpty())){rigid=false;break;}
+            }
+        }
         for(int kind:rigid?RIGID_STREAMS:SKIN_STREAMS){
             if(localStream(rs,d.bindings,kind)!=null){if(kind==3)return;continue;}
             LinkedHashMap<String,String> unique=new LinkedHashMap<>();
@@ -761,13 +773,43 @@ public final class ModelConverter {
     private static boolean faceSection(Ini ini,Section s,Set<String> visited){if(faceDiffuse(s.name))return true;if(!visited.add(lower(s.name)))return false;
         for(String l:s.lines){String[] a=kv(l);if(a==null)continue;if((a[0].equals("ps-t0")||a[0].equals("this"))&&faceDiffuse(a[1]))return true;if(a[0].equals("run")){Section t=ini.sections.get(lower(a[1].trim()));if(t!=null&&faceSection(ini,t,visited))return true;}}
         return false;}
+    // A texture-only ps-t0 write can be behind local command lists and
+    // may be absent from the default preset. Preserve all branches verbatim.
+    static boolean standaloneFace(Ini ini,Section section){
+        if(!faceSection(ini,section,new HashSet<>()))return false;
+        Deque<Section> pending=new ArrayDeque<>();
+        Set<Section> seen=new HashSet<>();
+        pending.add(section);
+        boolean image=false;
+        while(!pending.isEmpty()){
+            Section current=pending.removeFirst();
+            if(!seen.add(current))continue;
+            for(String line:current.lines){
+                String[] a=kv(line);if(a==null)continue;
+                String key=a[0].replaceFirst("^(?:pre|post)\\s+","");
+                if(key.equals("ib")||key.matches("vb[0-9]+")||key.startsWith("draw")||key.equals("match_first_index"))return false;
+                if(key.equals("ps-t0"))image=true;
+                if(key.equals("run")){
+                    Section nested=ini.sections.get(lower(a[1].trim()));
+                    if(nested!=null)pending.add(nested);
+                }
+            }
+        }
+        return image;
+    }
     private static boolean faceDiffuse(String name){String n=lower(name).replaceAll("[^a-z]","");return n.contains("face")&&n.contains("diffuse");}
     /** The face texture of every assignment converted (variants or frames), each also with every listed value of the
      *  variables the texture-only sections read themselves (they need not be variants of the geometry): kept only when it
      *  is one file in all of them. */
     private static Resource faceTexture(Ini ini,File src,List<Map<String,Integer>> converted,StringBuilder log)throws Exception{
         // The companion texture package runs the original hash overrides, including conditional faces.
-        if(ini.runtimeTextureOverrides)return null;
+        if(ini.runtimeTextureOverrides){
+            for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")&&faceSection(ini,s,new HashSet<>())){
+                log.append("脸部贴图按原始 INI 条件实时选择，未绑定时保留游戏原图\n");
+                break;
+            }
+            return null;
+        }
         Resource face=null;boolean varies=false;
         Set<String> own=new TreeSet<>();for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")&&faceSection(ini,s,new HashSet<>()))own.addAll(sectionVars(ini,s,new HashSet<>()));
         List<Map<String,Integer>> assignments=new ArrayList<>(converted);
@@ -1294,7 +1336,7 @@ public final class ModelConverter {
                     .prepare(decoder,ConversionProgress.current.get(),85):blob.batch.get(key);
             Map<String,Object> packed=entry.model(blob);done.put(key,packed);return packed;
         }
-        String ext=lower(f.getName());check(ext.endsWith(".dds")||ext.endsWith(".png"),"当前转换器支持 DDS / PNG 纹理："+f);
+        String ext=lower(f.getName());check(ConversionTextures.supported(ext),"当前转换器支持 DDS / PNG / JPEG 纹理："+f);
         byte[] source=read(f),raw=decoder.decodeModel(source,linear,resource.colorSpace);check(raw.length>=8,"纹理解码返回值无效");
         ByteBuffer h=buf(raw);int w=h.getInt(),y=h.getInt(),levels=1,color=resource.colorSpace,offset=8;
         check(w>0&&y>0&&w<=8192&&y<=8192,"纹理解码尺寸无效");
@@ -1324,7 +1366,7 @@ public final class ModelConverter {
         Map<String,Object> t=Json.of("width",w,"height",y,"data",location);
         if(levels>1)t.put("mips",levels);
         if(color!=DDS_COLOR_DEFAULT)t.put("colorSpace",color==DDS_COLOR_LINEAR?"linear":"srgb");
-        GpuTextures.writeModel(blob.dir,"m-"+location.get(0),t,decoder,source,ext.endsWith(".dds"),
+        GpuTextures.writeModel(blob.dir,"m-"+location.get(0),t,decoder,source,ConversionTextures.dds(source),
                                pixels,w,y,levels,color,linear,use,flipRows);
         done.put(key,t);return t;
     }
@@ -1381,22 +1423,37 @@ public final class ModelConverter {
                 if(log!=null)log.append(draw.part).append("：复用同一索引流对应的完整浪船顶点\n");}
         }
     }
+    static void indexMaterialLayouts(Ini ini,Options o){
+        if(o.auxiliarySlots.isEmpty())return;
+        for(Section section:ini.sections.values()){
+            if(!lower(section.name).startsWith("textureoverride"))continue;
+            String hash="",first="";
+            for(String line:section.lines){
+                String[] field=kv(line);if(field==null)continue;
+                if(field[0].equals("hash"))hash=lower(field[1]);
+                if(field[0].equals("match_first_index"))first=field[1].trim();
+            }
+            Integer mask=o.auxiliarySlots.get(hash+"#"+first);
+            if(mask!=null)ini.auxiliaryDraws.put(lower(section.name),mask);
+        }
+    }
     // Register layout at the call site. Public material calls snapshot their
     // own arguments, so later PS rebinds must not overwrite the snapshot.
     private static final int[] BASIC_SLOTS={0,1,-1}, NORMAL_SLOTS={1,2,0}, EXTENDED_SLOTS={2,3,0};
-    private static int[] materialSlots(int mask,boolean orfix){
+    private static int[] materialSlots(int mask,boolean orfix,int auxiliary){
+        if(!orfix&&(mask&7)==7&&(mask&auxiliary)==mask)return BASIC_SLOTS;
         if(orfix&&(mask&12)==12)return EXTENDED_SLOTS;
         if((mask&6)==6||(orfix&&(mask&4)!=0))return NORMAL_SLOTS;
         return BASIC_SLOTS;
     }
-    static String materialRole(int mask,boolean orfix,int slot){
-        int[] layout=materialSlots(mask,orfix);
+    static String materialRole(int mask,boolean orfix,int slot,int auxiliary){
+        int[] layout=materialSlots(mask,orfix,auxiliary);
         if(slot==layout[0])return "diffuse";
         if(slot==layout[1])return "lightmap";
         if(slot>=0&&slot==layout[2])return "normal";
         return "unknown";
     }
-    private static Resource[] textures(Draw d,Map<String,Resource> rs){
+    private static Resource[] textures(Ini ini,Draw d,Map<String,Resource> rs){
         Map<String,String> bindings=d.bindings;
         if(bindings.containsKey("mat-nn-color")){
             String color=bindings.get("mat-nn-color"),mask=bindings.get("mat-nn-light");
@@ -1410,7 +1467,8 @@ public final class ModelConverter {
             String ref=bindings.get(prefix+slot);
             if(!unbound(ref)){slots[slot]=ref;mask|=1<<slot;}
         }
-        int[] layout=materialSlots(mask,orfix);
+        int auxiliary=ini.auxiliaryDraws.isEmpty()?0:ini.auxiliaryDraws.getOrDefault("textureoverride"+lower(d.part),0);
+        int[] layout=materialSlots(mask,orfix,auxiliary);
         String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap","mat-natlanglow","mat-natlantattoo"};
         Resource[] out=new Resource[gimi.length];
         for(int k=0;k<out.length;k++){
@@ -1466,6 +1524,35 @@ public final class ModelConverter {
                     (role.equals("diffuse")?"颜色贴图":role.equals("lightmap")?"光照贴图":"法线贴图")+"（依据"+pick[2]+"）");
             }
         }
+    }
+    // A self-contained static mesh has no live state to share with the
+    // other INIs. Reject conditional draws, dynamic bindings and callbacks.
+    private static boolean staticBundlePart(Ini ini,Build build){
+        if(!ini.resourceOnly||build.groups.isEmpty()||build.groups.values().stream().anyMatch(g->!rigid(g.bones)))return false;
+        for(Section section:ini.sections.values()){
+            String name=lower(section.name);
+            if(name.startsWith("resource")){
+                for(String line:section.lines){
+                    String[] field=kv(line);
+                    if(field==null||line.contains("$")||!field[0].matches("type|stride|format|filename"))return false;
+                }
+                continue;
+            }
+            if(!name.startsWith("textureoverride"))return false;
+            for(String line:section.lines){
+                String[] a=kv(line);
+                if(a==null||line.contains("$"))return false;
+                String value=lower(a[1]);
+                switch(a[0]){
+                    case "hash":case "match_first_index":break;
+                    case "handling":if(!value.equals("skip"))return false;break;
+                    case "drawindexed":if(!value.equals("auto"))return false;break;
+                    case "run":if(!MATERIAL_CALLS.containsKey(value))return false;break;
+                    default:if(!a[0].matches("ib|vb0|ps-t[0-3]")||!value.startsWith("resource"))return false;
+                }
+            }
+        }
+        return true;
     }
     private static boolean rigid(Bones b){return b.rigid||(b.target!=null&&((Number)b.target.get("bones")).intValue()==0);}
     private static String path(Resource r){return r==null?"-":r.file.getPath();}
@@ -1612,7 +1699,7 @@ public final class ModelConverter {
     private static String signature(Ini ini,File src,List<Bones> boneRecords,Map<String,String> mapping,Map<String,Integer> vars,String fallback)throws Exception{
         Map<String,Resource> rs=resources(ini,src,vars);LinkedHashMap<Draw,Bones> resolved=resolve(ini,src,boneRecords,mapping,vars,rs,null,fallback);
         StringBuilder s=new StringBuilder(!resolved.isEmpty()||geometryOverride(ini,vars,rs)?"replace\n":"original\n");
-        for(Map.Entry<Draw,Bones> e:resolved.entrySet()){Draw d=e.getKey();Resource[] t=textures(d,rs);
+        for(Map.Entry<Draw,Bones> e:resolved.entrySet()){Draw d=e.getKey();Resource[] t=textures(ini,d,rs);
             s.append(e.getValue().name).append('|').append(d.part).append('#').append(slot(ini,d)).append('|').append(path(stream(rs,d.bindings,0))).append('|').append(path(rigid(e.getValue())?null:stream(rs,d.bindings,1))).append('|').append(path(stream(rs,d.bindings,2))).append('|').append(path(resource(rs,d.bindings.get("ib")))).append('|').append(d.start).append('|').append(d.base).append('|').append(d.count).append('|').append(textureIdentity(t[0])).append('|').append(textureIdentity(t[1])).append('|').append(textureIdentity(t[2]));
             for(String field:MATERIAL_FIELDS)if(d.bindings.containsKey(field))s.append('|').append(field).append('=').append(d.bindings.get(field));
             s.append('\n');}
@@ -1632,8 +1719,8 @@ public final class ModelConverter {
             int boneLimit=b.indexedVulkan&&sourceSlot>=0&&!rigid?512:target.count;
             Resource pos=stream(rs,d.bindings,0),blend=rigid?new Resource(pos.file,32,""):stream(rs,d.bindings,1),tex=stream(rs,d.bindings,2),indices=resource(rs,d.bindings.get("ib"));check(indices!=null,"缺少索引流");
             if(b.indexedVulkan&&sourceSlot>=0&&!rigid)recordSourceSkin(ini,g,d,skinProviders,rs,pos,blend);
-            if(combo==0)log.append(d.part).append(": Position=").append(pos.file.getName()).append(", Blend=").append(blend.file.getName()).append(", Texcoord=").append(tex.file.getName()).append('\n');
-            Resource[] tx=textures(d,rs);
+            if(combo==0)log.append(d.part).append(": Position=").append(pos.file.getName()).append(rigid?"":", Blend="+blend.file.getName()).append(", Texcoord=").append(tex.file.getName()).append('\n');
+            Resource[] tx=textures(ini,d,rs);
             boolean flipV=rigid||tx[0]!=null;
             int[] range=packRange(g,b,d,pos,blend,tex,indices,boneLimit,flipV,ini.review,reviewLimit(ini,g,d,src));
             if(g.pcMatrixView!=null&&g.pcMatrixView>0&&g.vertices.requiredBones>g.pcMatrixView&&
@@ -1990,7 +2077,7 @@ public final class ModelConverter {
         for(Map<String,Integer> vars:assignments){Map<String,Resource> rs=resources(ini,src,vars);for(Map.Entry<Draw,Bones> entry:resolve(ini,src,bones,map,vars,rs,null,fallback).entrySet()){Draw d=entry.getKey();boolean rigid=rigid(entry.getValue());
             Resource p=stream(rs,d.bindings,0),b=rigid?null:stream(rs,d.bindings,1),t=stream(rs,d.bindings,2),ix=resource(rs,d.bindings.get("ib"));check(ix!=null&&(p.stride>=40||(rigid&&p.stride==28))&&(rigid||b.stride==32)&&(p.stride==28||texcoordStride(t.stride)),"顶点流或索引流无效");
             int stride=lower(ix.format).contains("r16_uint")?2:lower(ix.format).contains("r32_uint")?4:ix.stride;check(stride==2||stride==4,"索引格式必须为 R16_UINT 或 R32_UINT");
-            long count=d.count<0?ix.file.length()/stride-d.start:d.count;check(count>0&&count<=15000000,"drawindexed 范围");String id=identity(p)+"|"+(rigid?"rigid":identity(b))+"|"+identity(t)+"|"+(rigid||textures(d,rs)[0]!=null);
+            long count=d.count<0?ix.file.length()/stride-d.start:d.count;check(count>0&&count<=15000000,"drawindexed 范围");String id=identity(p)+"|"+(rigid?"rigid":identity(b))+"|"+identity(t)+"|"+(rigid||textures(ini,d,rs)[0]!=null);
             long vertices=Math.min(p.file.length()/p.stride,Math.min(rigid?p.file.length()/p.stride:b.file.length()/32,t.file.length()/t.stride));streams.put(id,vertices);
             if(ranges.add(id+"|"+identity(ix)+"|"+d.start+"|"+d.base+"|"+count))indices+=count;
             input=Math.max(input,p.file.length()+(rigid?0:b.file.length())+t.file.length()+ix.file.length());}}
@@ -2091,7 +2178,7 @@ public final class ModelConverter {
                 String id=resources.get(resource);
                 if(id==null||!id.startsWith("file:"))continue;
                 String path=id.substring(5).replaceFirst(",(?:type|stride|format|width|height|depth|mips|array|byte_width)=.*$","");
-                if(!path.endsWith(".dds")&&!path.endsWith(".png"))continue;
+                if(!ConversionTextures.supported(path))continue;
                 try{
                     File file=inside(root,path);
                     if(!file.isFile())continue;
@@ -2188,7 +2275,7 @@ public final class ModelConverter {
             String identity=resources.get(source);
             if(!identity.startsWith("file:"))continue;
             String path=identity.substring(5).replaceFirst(",(?:type|stride|format|width|height|depth|mips|array|byte_width)=.*$","");
-            if(!path.endsWith(".png")&&!path.endsWith(".dds"))continue;
+            if(!ConversionTextures.supported(path))continue;
             File file=inside(root,path);
             if(file.isFile())assets.put(source,new Resource(file,0,""));
         }
@@ -2647,7 +2734,7 @@ public final class ModelConverter {
                     Resource pos=stream(rs,layer.bindings,0),blend=rigid?new Resource(pos.file,32,""):stream(rs,layer.bindings,1);
                     Resource tex=stream(rs,layer.bindings,2),ib=resource(rs,layer.bindings.get("ib"));
                     check(ib!=null,"缺少透明绘制索引流");
-                    Resource[] tx=textures(layer,rs);boolean flip=rigid||tx[0]!=null;
+                    Resource[] tx=textures(ini,layer,rs);boolean flip=rigid||tx[0]!=null;
                     int stride=indexStride(ib),count=indexCount(layer,ib.file.length(),stride);
                     int[] range=owner.ranges.get(indexRange(layer,vertexStreams(pos,blend,tex,rigid,flip),ib,stride,count));
                     boolean ownGeometry=range==null;
@@ -3162,6 +3249,7 @@ public final class ModelConverter {
         public Options pcTextures(Map<String,List<String[]>> m){pcTextures=m==null?new HashMap<>():m;return this;}
         public Options deviceRenderers(Map<String,String> m){deviceRenderers=new HashMap<>();if(m!=null)for(Map.Entry<String,String> e:m.entrySet())deviceRenderers.put(lower(e.getKey()),e.getValue());return this;}
         public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false,resourceOnly=false,allTextureInis=false,sharedIni=false;
+        Map<String,Integer> auxiliarySlots=Collections.emptyMap();
         Map<String,String[]> pcSkin=Collections.emptyMap();
         Map<String,Integer> pcMatrixViews=Collections.emptyMap();
         Map<String,Integer> deviceBones=Collections.emptyMap();
@@ -3461,7 +3549,7 @@ public final class ModelConverter {
                     }
                 }else if(k.equals("run")&&MATERIAL_CALLS.containsKey(v))return null;
             }
-            int[] layout=materialSlots(materialMask,false);
+            int[] layout=materialSlots(materialMask,false,ini.auxiliaryDraws.getOrDefault(entry.getKey(),0));
             for(Map.Entry<String,Integer> destination:destinations.entrySet()){
                 int roles=0;
                 for(int i=0;i<3;i++)if(layout[i]>=0&&(destination.getValue()&(1<<layout[i]))!=0)roles|=1<<i;
@@ -3882,6 +3970,7 @@ public final class ModelConverter {
         else if(boneDir==null){check(o.gpuScene||(id==0&&!o.names.isEmpty())||(id>=10000000&&id<=10001999),"没有骨骼目录时需要角色 ID 或角色名");bones=new ArrayList<>();for(String r:DEFAULT_RENDERERS)bones.add(new Bones(r));if(o.fallback==null)o.fallback="Body";}
         else{check(Characters.isScene(id)||(id>=10000000&&id<=10001999),"角色 ID 越界");bones=bones(boneDir,id);}Map<String,String> map=new LinkedHashMap<>();
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
+        indexMaterialLayouts(ini,o);
         if(o.resourceOnly&&o.indexedVulkan)geometrySelector(ini);
         deviceParts(ini,bones,map,o,log);
         if(ini.localConditions&&o.resourceOnly&&o.indexedVulkan&&o.variants&&!o.gpuScene){
@@ -3990,7 +4079,7 @@ public final class ModelConverter {
                 Variation none=new Variation(ini,new ArrayList<>(),new ArrayList<>());int[] only={0};for(Group g:b.groups.values()){Map<Integer,ComboRows> c=new HashMap<>();if(g.combos.containsKey(sigOf[0]))c.put(0,g.combos.get(sigOf[0]));g.combos.clear();g.combos.putAll(c);}
                 for(Group g:b.groups.values())g.draws=g.combos.isEmpty()?null:drawTable(g,none,only,1,shown);}
             for(Group g:b.groups.values()){int trimmed=g.vertices.trimmed;if(trimmed>0)log.append(g.bones.name).append("：已清理 ").append(trimmed).append(" 个顶点中占比不超过 ").append(WEIGHT_EPSILON).append(" 的微小权重，并重新归一化\n");int fixed=fixUnweighted(g);if(fixed>0)log.append(g.bones.name).append("：").append(fixed).append(" 个顶点没有权重（MOD 本身的问题，PC 上这些点会被拉到原点），已沿用最近顶点的权重\n");}
-            for(Group g:b.groups.values())log.append(g.bones.name).append(": ").append(g.vertices.size()).append(" 顶点，").append(g.indices.size()).append(" 索引").append(g.bones.synthetic?(SceneModels.loginDoor(g.bones.target)?"（使用登录场景天空门的原骨骼索引）":"（骨骼取自游戏内角色）"):g.bones.target==null?"（骨骼库没有网格特征，首次在场景中出现时识别）":"").append('\n');
+            for(Group g:b.groups.values())log.append(g.bones.name).append(": ").append(g.vertices.size()).append(" 顶点，").append(g.indices.size()).append(" 索引").append(rigid(g.bones)?"（静态网格）":g.bones.synthetic?(SceneModels.loginDoor(g.bones.target)?"（使用登录场景天空门的原骨骼索引）":"（骨骼取自游戏内角色）"):g.bones.target==null?"（骨骼库没有网格特征，首次在场景中出现时识别）":"").append('\n');
             for(String x:ini.external){
                 String call=lower(x);
                 if(nnFix(x))log.append("已按 NNFix 识别贴图：ps-t0 为颜色图，ps-t1 为材质遮罩，不使用法线图\n");
@@ -4033,7 +4122,7 @@ public final class ModelConverter {
                     if(ini.geometrySelector!=null)logic.put("geometrySelector",Json.of("variable",ini.geometrySelector,"value",ini.geometryValue));
                     manifest.put("logic",logic);
                 }
-                else if(o.sharedIni||ini.geometrySelector!=null)throw new IllegalArgumentException("多 INI 蒙皮部件缺少可对应的实时绘制记录，见转换日志");
+                else if(ini.geometrySelector!=null||(o.sharedIni&&!staticBundlePart(ini,b)))throw new IllegalArgumentException("多 INI 蒙皮部件缺少可对应的实时绘制记录，见转换日志");
                 else if(independentLayers)throw new IllegalArgumentException("TexFx 透明部件缺少可对应原始 INI 的绘制入口，见转换日志");
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");

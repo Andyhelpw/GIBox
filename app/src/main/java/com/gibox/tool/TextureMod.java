@@ -68,6 +68,7 @@ final class TextureMod {
         log.append(ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini)?
             "Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
         ini.pcTextures=o.pcTextures;
+        ModelConverter.indexMaterialLayouts(ini,o);
         Map<String, Object> doc = TextureDiag.analyze(src, ini, id, dest.getName(), log);
         if(!o.packedHashes.isEmpty())doc.put("packedHashes",new ArrayList<>(o.packedHashes));
         if(!o.packedInputs.isEmpty())doc.put("packedInputs",new ArrayList<>(o.packedInputs));
@@ -157,12 +158,12 @@ final class TextureMod {
                 try {
                     File f = ini!=null&&ini.files.containsKey(name)?ini.files.get(name):TextureDiag.resolve(base, (String) r.get("file"));
                     String ext = f.getName().toLowerCase(Locale.ROOT);
-                    check(ext.endsWith(".dds") || ext.endsWith(".png"), "只支持 DDS / PNG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
-                    boolean dds=ext.endsWith(".dds"),linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
+                    check(ConversionTextures.supported(ext), "只支持 DDS / PNG / JPEG：" + f.getName()); check(f.length() <= 256L << 20, "贴图过大：" + f.getName());
+                    boolean linear=effectMasks.contains(name)||Boolean.TRUE.equals(linearRoles.get(name));
                     int explicitColor=effectMasks.contains(name)?1:0;
                     int use=effectMasks.contains(name)?GpuTextures.EXACT:uses.getOrDefault(name,GpuTextures.EXACT);
                     String digest=TextureIni.digest(f);
-                    String identity=digest+":"+dds+":"+linear+":"+explicitColor+":"+use;
+                    String identity=digest+":"+linear+":"+explicitColor+":"+use;
                     Map<String,Object> previous=encoded.get(identity);
                     if(previous!=null){
                         Map<String,Object> alias=new LinkedHashMap<>(previous);
@@ -182,6 +183,7 @@ final class TextureMod {
                         continue;
                     }
                     byte[] source=Files.readAllBytes(f.toPath());
+                    boolean dds=ConversionTextures.dds(source);
                     byte[] out=dds?decoder.decodeModel(source,linear,explicitColor):decoder.decode(source);
                     check(out.length >= 8, "贴图解码返回值无效");
                     ByteBuffer h = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN); int w = h.getInt(0), y = h.getInt(4);

@@ -1356,7 +1356,7 @@ struct TextureProgram {
   std::set<std::string> filterOnlyShaders;
   std::map<std::string,std::string> images;
   std::map<std::string,std::string> copies;
-  struct DiffuseAlias {uint32_t hash,count;std::string section;};
+  struct DiffuseAlias {uint32_t hash,count;std::string section;bool directSlot=false;};
   std::map<uint32_t,DiffuseAlias> diffuseAliases;
   // Sibling IBs are candidates only. They must bind a texture observed
   // on the verified main material before this rule can run.
@@ -13536,6 +13536,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
       }
       if(primary||sameImage){
        const auto& rule=primary?*diffuse:*peer;
+       if(rule.directSlot)observed.diffuseOverride=rule.section;
        observed.vulkanSlotMatches[key].emplace_back(rule.hash,rule.section);
        observed.checks.push_back(key);
       }
@@ -18192,18 +18193,24 @@ bool faceDiffuseHint(const std::string& hint){
  }
  return false;
 }
-// Restrict layout aliases to conditional image selection. No draw, command
-// list, assignment, filter or arbitrary side effect may run on inferred input.
-bool diffuseSelections(const migoto::CommandList& list,const TextureProgram::Original& original,unsigned depth=0){
- if(depth>64||!list.unavailable.empty())return false;
+// An inferred face draw may only select an image. Validate the whole
+// reachable command graph once, including both halves of nested lists.
+bool diffuseSelections(const migoto::CommandList& list,const TextureProgram::Original& original,
+                       const std::string& destination,unsigned& remaining,unsigned depth=0){
+ if(depth>48||!remaining||!list.unavailable.empty())return false;
+ --remaining;
+ const auto allowed=[&](const auto& child){return diffuseSelections(child,original,destination,remaining,depth+1);};
  for(const auto& cmd:list.commands){
   if(cmd->kind()==migoto::Kind::If){
    const auto& branch=static_cast<const migoto::If&>(*cmd);
-   if(!diffuseSelections(branch.truePre,original,depth+1)||!diffuseSelections(branch.falsePre,original,depth+1)||
-      !diffuseSelections(branch.truePost,original,depth+1)||!diffuseSelections(branch.falsePost,original,depth+1))return false;
+   if(!allowed(branch.truePre)||!allowed(branch.falsePre)||!allowed(branch.truePost)||!allowed(branch.falsePost))return false;
+  }else if(cmd->kind()==migoto::Kind::Run){
+   const auto* target=static_cast<const migoto::RunList&>(*cmd).target;
+   if(!target||!allowed(target->pre)||!allowed(target->post))return false;
   }else if(cmd->kind()==migoto::Kind::Bind){
    const auto& bind=static_cast<const migoto::Bind&>(*cmd);
-   if(bind.dst!="this"||bind.options!=migoto::CopyReference||!original.images.count(bind.src))return false;
+   if(bind.dst!=destination||(bind.options&~migoto::CopyUnlessNull)!=migoto::CopyReference||
+      !original.images.count(bind.src))return false;
   }else return false;
  }
  return true;
@@ -18213,10 +18220,14 @@ void indexFaceDiffuse(TextureProgram::Original& original,const texdiag::Doc& doc
  if(packed.empty()||table.empty())return;
  const texdiag::Rule* candidate=nullptr;
  for(const auto& rule:doc.rules){
-  if(!faceDiffuseHint(rule.hint))continue;
+  const bool pcFace=!rule.pcTextures.empty()&&std::all_of(rule.pcTextures.begin(),rule.pcTextures.end(),
+      [](const auto& use){return pcdb::lower(use.component)=="face"&&use.ib.empty()&&use.role=="diffuse";});
+  if(!pcFace&&!faceDiffuseHint(rule.hint))continue;
   if(candidate||!rule.gpu.empty()||rule.kind!="hash-unknown"||!rule.draws.empty()||rule.textures.empty()||
-     rule.pcHasIb||!rule.pcTextures.empty()||std::any_of(rule.textures.begin(),rule.textures.end(),
-       [](const auto& binding){return binding.slot!="this";}))return;
+     rule.pcHasIb||(!rule.pcTextures.empty()&&!pcFace))return;
+  const auto& slot=rule.textures.front().slot;
+  if((slot!="this"&&slot!="ps-t0")||std::any_of(rule.textures.begin(),rule.textures.end(),
+       [&](const auto& binding){return binding.slot!=slot;}))return;
   candidate=&rule;
  }
  if(!candidate)return;
@@ -18225,27 +18236,34 @@ void indexFaceDiffuse(TextureProgram::Original& original,const texdiag::Doc& doc
  const auto entries=verifier.overrides.find(*hash);
  if(entries==verifier.overrides.end()||entries->second.size()!=1)return;
  const auto& entry=entries->second.front();
+ const auto& slot=candidate->textures.front().slot;
+ unsigned remaining=512;
  std::string qualified;
  migoto::namespacedSection(candidate->section,original.mainNs,qualified);
  if((migoto::lower(entry.name)!=migoto::lower(candidate->section)&&migoto::lower(entry.name)!=migoto::lower(qualified))||
     entry.drawMatch||!entry.vulkanMatch.empty()||entry.filterIndex!=FLT_MAX||!entry.list||
-    !diffuseSelections(entry.list->pre,original)||!diffuseSelections(entry.list->post,original))return;
+    !diffuseSelections(entry.list->pre,original,slot,remaining)||!diffuseSelections(entry.list->post,original,slot,remaining))return;
  const pcdb::Mesh* owner=nullptr;
  for(const auto& ib:packed){
   const auto* mesh=table.find(ib);
   if(!mesh||mesh->avatar.empty()||mesh->build.empty()||
      (owner&&(owner->avatar!=mesh->avatar||owner->build!=mesh->build)))return;
+  for(const auto& use:candidate->pcTextures){
+   if(mesh->character.empty()||pcdb::lower(mesh->character)!=pcdb::lower(use.character))return;
+  }
   owner=mesh;
  }
  // A different build or a different owner must never supply the missing face.
- // Equivalent upload variants share the same layout, not the same hash.
+ // The same face material can be drawn on distinct expression meshes.
+ // With a verified PC Face/Diffuse role and matching owner, each exact IB
+ // supplies its own vertex count. A name-only hint still needs one layout.
  const pcdb::Mesh* face=nullptr;
  bool conflict=false;
  table.each([&](const pcdb::Mesh& mesh){
   if(mesh.avatar!=owner->avatar||mesh.build!=owner->build||pcdb::lower(mesh.renderer)!="face"||
      pcdb::lower(mesh.mesh)!="face")return;
   if(mesh.subs.size()!=1||mesh.subs[0].first||!mesh.subs[0].second||!mesh.vertices||
-     (face&&(mesh.vertices!=face->vertices||mesh.subs!=face->subs))){conflict=true;return;}
+     (face&&(mesh.subs!=face->subs||(candidate->pcTextures.empty()&&mesh.vertices!=face->vertices)))){conflict=true;return;}
   for(auto base=table.base;base;base=base->base){
    const auto found=base->byIb.find(mesh.ib);
    if(found==base->byIb.end())continue;
@@ -18256,7 +18274,7 @@ void indexFaceDiffuse(TextureProgram::Original& original,const texdiag::Doc& doc
   face=&mesh;
   const auto ib=vkcap::drawHash(mesh.ib);
   if(!ib||original.hashes.count(*ib)){conflict=true;return;}
-  original.diffuseAliases.emplace(*ib,TextureProgram::Original::DiffuseAlias{*hash,mesh.subs[0].second,entry.name});
+  original.diffuseAliases.emplace(*ib,TextureProgram::Original::DiffuseAlias{*hash,mesh.subs[0].second,entry.name,slot=="ps-t0"});
  });
  if(conflict)original.diffuseAliases.clear();
  if(original.diffuseAliases.empty())return;
@@ -18556,6 +18574,15 @@ struct TextureImport {
    for(const auto& symbol:unresolvedPublic(original.files,original.publicIni?&original.publicIni->declarations:nullptr)){
     skipped.push_back("缺少公共库符号 "+symbol+"，请在「第三方公共库」中安装提供它的组件");
    }
+   // Runtime links the public session. The import verifier instead parses
+   // selected libraries locally, so include the same root declarations
+   // before their namespaced Constants append to the section.
+   const bool unnamedRoot=original.files.front().path.empty();
+   if(original.publicIni&&!needed.empty()&&!unnamedRoot){
+    const auto& roots=original.publicIni->files;
+    const auto root=std::find_if(roots.begin(),roots.end(),[](const auto& f){return f.library&&f.path.empty();});
+    if(root!=roots.end())original.files.insert(original.files.begin(),*root);
+   }
    migoto::Engine verifier;verifier.load(original.files,true);
    const auto declaredKeys=verifier.ini.withPrefix("Key");
    if(std::none_of(declaredKeys.begin(),declaredKeys.end(),[&](const auto* key){
@@ -18592,7 +18619,7 @@ struct TextureImport {
    size_t unmappedShaderOverrides=0;
    for(const auto& source:verifier.ini.sections){
     const auto& section=source.second;
-    if(!section.lines.empty()&&section.lines.front().file.empty()){original.mainNs=section.lines.front().ns;}
+    if(unnamedRoot&&!section.lines.empty()&&section.lines.front().file.empty()){original.mainNs=section.lines.front().ns;}
     const bool texture=migoto::istarts(section.name,"TextureOverride"),shader=migoto::istarts(section.name,"ShaderOverride");
     if(!texture&&!shader)continue;
     // Public observation has one owner even when several MODs import the library.

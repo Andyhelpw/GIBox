@@ -245,21 +245,21 @@ API void JNICALL CONV(trim)(JNIEnv* e,jclass,jbyteArray dir,jlong bytes){
  gi_trim(path(e,dir).c_str(),bytes);
 }
 namespace {
-ms::Texture pngImage(const ms::Bytes& bytes){
+ms::Texture bitmapImage(const ms::Bytes& bytes){
 #if defined(__ANDROID__) && !defined(GIBOX_NO_PNG)
  AImageDecoder* raw=nullptr;
- ms::require(AImageDecoder_createFromBuffer(bytes.data(),bytes.size(),&raw)==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 图片无法打开");
+ ms::require(AImageDecoder_createFromBuffer(bytes.data(),bytes.size(),&raw)==ANDROID_IMAGE_DECODER_SUCCESS,"图片无法打开");
  std::unique_ptr<AImageDecoder,decltype(&AImageDecoder_delete)> decoder(raw,AImageDecoder_delete);
  const auto* info=AImageDecoder_getHeaderInfo(raw);
  const unsigned w=AImageDecoderHeaderInfo_getWidth(info),h=AImageDecoderHeaderInfo_getHeight(info);
- ms::require(w&&h&&w<=8192&&h<=8192,"PNG 纹理尺寸无效");
+ ms::require(w&&h&&w<=8192&&h<=8192,"图片尺寸无效");
  ms::require(AImageDecoder_setAndroidBitmapFormat(raw,ANDROID_BITMAP_FORMAT_RGBA_8888)==ANDROID_IMAGE_DECODER_SUCCESS&&
-             AImageDecoder_setUnpremultipliedRequired(raw,true)==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 无法保留透明像素颜色");
+             AImageDecoder_setUnpremultipliedRequired(raw,true)==ANDROID_IMAGE_DECODER_SUCCESS,"无法保留图片透明像素颜色");
  ms::Texture image{w,h,ms::Bytes(size_t(w)*h*4)};
- ms::require(AImageDecoder_decodeImage(raw,image.pixels.data(),4*w,image.pixels.size())==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 解码失败");
+ ms::require(AImageDecoder_decodeImage(raw,image.pixels.data(),4*w,image.pixels.size())==ANDROID_IMAGE_DECODER_SUCCESS,"图片解码失败");
  return image;
 #else
- (void)bytes;throw std::runtime_error("PNG requires Android");
+ (void)bytes;throw std::runtime_error("PNG and JPEG require Android");
 #endif
 }
 ms::Texture originalUi(const ms::Texture& t){
@@ -295,7 +295,7 @@ void makeTexture(const std::string& file,const std::string& dir,const jint* opt,
   row[0]=image.w;row[1]=image.h;row[2]=image.mips;row[3]=int(image.color);row[4]=int(image.storage);row[5]=int(size);
  };
  ms::Texture original{};
- if(!dds)original=pngImage(bytes);
+ if(!dds)original=bitmapImage(bytes);
  else if(ui)original=ms::shrinkTexture(ms::decodeDds(bytes),1024);
  ms::Texture base;
  if(ui)base=originalUi(original);

@@ -53,6 +53,9 @@ public final class ModTargets {
         final Map<String,String[]> skin=new HashMap<>();
         final Set<String> ambiguousSkin=new HashSet<>();
         final Map<String,Integer> pcMatrixViews=new HashMap<>();
+        // Only non-conflicting PC draw layouts with auxiliary textures after
+        // Diffuse/LightMap. Extra registers need not imply a leading normal.
+        final Map<String,Integer> auxiliarySlots=new HashMap<>();
         // A recorded Android palette is a candidate for opt-in repair only, never proof of PC zero reads.
         final Map<String,Integer> deviceBones=new HashMap<>();
 
@@ -114,12 +117,29 @@ public final class ModTargets {
                             if(!old[2].equals(streams[2]))old[2]="";
                         }
                     }
+                    List<?> indexes=array(part.get("indexes")),layouts=array(part.get("textures"));
+                    for(int row=0;!ib.isEmpty()&&row<Math.min(indexes.size(),layouts.size());row++){
+                        long first=num(indexes.get(row),-1);
+                        if(first<0)continue;
+                        List<?> slots=array(layouts.get(row));
+                        int mask=0;
+                        for(int n=0;n<Math.min(4,slots.size());n++){
+                            List<?> entry=array(slots.get(n));
+                            if(entry.size()!=2)break;
+                            String role=str(entry.get(0)).toLowerCase(Locale.ROOT);
+                            if(n==0?!role.equals("diffuse"):n==1?!role.equals("lightmap"):
+                                    !role.equals("shadowramp")&&!role.equals("metalmap"))break;
+                            mask|=1<<n;
+                        }
+                        auxiliarySlots.merge(ib+"#"+first,mask,(old,next)->old&next);
+                    }
                     for(Object slots:array(part.get("textures")))for(Object texture:array(slots)){
                         List<?> pair=array(texture);
                         if(pair.size()==2)add(hash(pair.get(1)),target,"texture",mesh,Collections.emptyMap());
                     }
                 }
             }
+            auxiliarySlots.values().removeIf(mask->mask<7);
             for(String ib:ambiguousSkin){skin.remove(ib);pcMatrixViews.remove(ib);}
             pcMatrixViews.values().removeIf(n->n==0);
         }

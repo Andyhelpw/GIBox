@@ -1,6 +1,7 @@
 package com.gibox.tool;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -17,7 +18,7 @@ import java.util.*;
  * here: on Android there is no D3D11 buffer it was taken from), match_first_index / match_priority, drawindexed,
  * texture bindings (ps-tN, vs-tN, this, GIMI's Resource\GIMI\Diffuse / LightMap / NormalMap with
  * CommandList\GIMI\SetTextures) with the if / else conditions they sit under, local and external CommandLists, the
- * variables and keys behind those conditions, the files the resources name (DDS / PNG headers only) and the other INIs
+ * variables and keys behind those conditions, the files the resources name (DDS / PNG / JPEG headers only) and the other INIs
  * in the folder that touch the same hashes.
  */
 final class TextureDiag {
@@ -53,7 +54,7 @@ final class TextureDiag {
     // Only project ordinary IB overrides. A raw SRV on an arbitrary shader has
     // no universal semantic. Ambiguous writes stay on the original INI route.
     @SuppressWarnings("unchecked")
-    private static void slotRoles(List<Object> textures,List<Object> runs) {
+    private static void slotRoles(List<Object> textures,List<Object> runs,int auxiliary) {
         Map<String,Integer> masks=new HashMap<>();
         Set<String> nn=new HashSet<>(),or=new HashSet<>();
         for(Object raw:runs){
@@ -78,9 +79,9 @@ final class TextureDiag {
             if(basic&&extended)continue;
             int mask=masks.getOrDefault("",0)|masks.getOrDefault(when,0);
             int slot=key.charAt(4)-'0';
-            String role=ModelConverter.materialRole(basic?3:mask,extended,slot);
+            String role=ModelConverter.materialRole(basic?3:mask,extended,slot,auxiliary);
             if(when.isEmpty()&&!basic){
-                for(int branch:layouts)if(!role.equals(ModelConverter.materialRole(mask|branch,extended,slot))){
+                for(int branch:layouts)if(!role.equals(ModelConverter.materialRole(mask|branch,extended,slot,auxiliary))){
                     role="unknown";break;
                 }
             }
@@ -134,7 +135,7 @@ final class TextureDiag {
             long firstIndex = -1; if (first != null) try { firstIndex = Long.parseLong(first); } catch (NumberFormatException e) { firstIndex = -2; }
             String kind = textures.isEmpty() ? "control" : firstIndex >= 0 ? "segment" : firsts.containsKey(hash) ? "whole-ib" : "hash-unknown";
             if(lower(s.name).startsWith("textureoverride")&&!r.containsKey("matchVulkan")&&draws.isEmpty()&&
-               (kind.equals("segment")||kind.equals("whole-ib")))slotRoles(textures,runs);
+               (kind.equals("segment")||kind.equals("whole-ib")))slotRoles(textures,runs,ini.auxiliaryDraws.getOrDefault(lower(s.name),0));
             String evidence = hash.isEmpty() ? "no hash" : firsts.containsKey(hash) ? "match_first_index is used with this hash in this INI (GIMI uses it on index-buffer overrides)" : "nothing in the INI tells an index-buffer, vertex-buffer or texture hash apart";
             boolean textureName = lower(part).matches(".*(diffuse|lightmap|normalmap|shadowramp)$") || textures.stream().anyMatch(t -> "this".equals(((Map<?, ?>) t).get("slot")));
             r.put("section", s.name); r.put("part", part); r.put("hint", lower(hint)); r.put("slotLetter", slotLetter); r.put("hash", hash);
@@ -151,7 +152,7 @@ final class TextureDiag {
             if(!lower(section.name).startsWith("resource")||usedResources.size()>=256)continue;
             for(String line:section.lines){
                 String[] a=kv(line);
-                if(a!=null&&a[0].equals("filename")&&lower(a[1].replace("\"","").trim()).matches(".*\\.(dds|png)$")){
+                if(a!=null&&a[0].equals("filename")&&ConversionTextures.supported(a[1].replace("\"","").trim())){
                     usedResources.add(lower(section.name));
                     break;
                 }
@@ -259,7 +260,7 @@ final class TextureDiag {
             cursor = hits != null && hits.length == 1 ? hits[0] : exact; }
         File f = cursor.getCanonicalFile(); if (!f.getPath().startsWith(r)) throw new IllegalArgumentException("资源超出 MOD 目录：" + path); return f;
     }
-    /** DDS (DX9 FourCC or DX10 DXGI format) and PNG headers: size, format, mip count. Nothing else is read. */
+    /** DDS (DX9 FourCC or DX10 DXGI format) and PNG / JPEG headers: size, format, mip count. Nothing else is read. */
     static void header(File f, Map<String, Object> out) {
         byte[] h = new byte[148]; int n = 0;
         try (InputStream in = new FileInputStream(f)) { while (n < h.length) { int k = in.read(h, n, h.length - n); if (k < 0) break; n += k; } }
@@ -271,7 +272,13 @@ final class TextureDiag {
             else out.put("format", "uncompressed " + u32(h, 88) + " bpp");
             return; }
         if (n >= 24 && (h[0] & 0xff) == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G') { out.put("kind", "png"); out.put("width", be32(h, 16)); out.put("height", be32(h, 20)); out.put("format", "PNG"); out.put("mips", 1); return; }
-        out.put("kind", "other"); out.put("error", "neither a DDS nor a PNG header");
+        if(ConversionTextures.jpeg(h)){
+            try{
+                int[] size=ConversionTextures.jpegSize(f);
+                out.put("kind","jpeg");out.put("width",size[0]);out.put("height",size[1]);out.put("format","JPEG");out.put("mips",1);return;
+            }catch(IOException e){out.put("error",e.getMessage());return;}
+        }
+        out.put("kind", "other"); out.put("error", "invalid DDS, PNG or JPEG header");
     }
     private static long u32(byte[] b, int o) { return (b[o] & 0xffL) | (b[o + 1] & 0xffL) << 8 | (b[o + 2] & 0xffL) << 16 | (b[o + 3] & 0xffL) << 24; }
     private static long be32(byte[] b, int o) { return (b[o] & 0xffL) << 24 | (b[o + 1] & 0xffL) << 16 | (b[o + 2] & 0xffL) << 8 | (b[o + 3] & 0xffL); }

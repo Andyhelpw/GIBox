@@ -289,7 +289,7 @@ final class TextureIni {
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
                 boolean geometry=geometryAsset(path)||fileBuffers.contains(section);
-                if(!geometry&&!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
+                if(!geometry&&!ConversionTextures.supported(path))continue;
                 String resource=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
                 if(needed!=null&&!needed.contains(resource))continue;
                 try{

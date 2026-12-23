@@ -1044,6 +1044,56 @@ endif
  draw.indices.front().hash=0x11223344;assert(!diffuseForDraw(original,draw,&slots));
  mesh("12121212","face","a");table.byIb.at("12121212").vertices++;
  assert(index({"01020304"})==0);
+ // Expression meshes can vary in size. Require corroborating owner and
+ // material information before adapting a literal PC diffuse slot.
+ for(auto& imageRule:rule.textures)imageRule.slot="ps-t0";
+ rule.pcTextures.push_back({"Owner","Face","","Diffuse","diffuse",0,{},{}});
+ const std::string conditional=R"ini(
+[Constants]
+global $value = 0
+[ResourceOne]
+filename = a.dds
+[ResourceTwo]
+filename = b.dds
+[TextureOverrideFaceHeadDiffuse]
+hash = 87654321
+run = CommandListSelect
+[CommandListSelect]
+if $value == 2
+ ps-t0 = ref ResourceOne
+else if $value == 3
+ ps-t0 = ResourceTwo
+endif
+)ini";
+ migoto::Engine live;
+ live.load({{"",conditional}},true);live.start();
+ auto rebuild=[&](migoto::Engine& ini){
+  original.diffuseAliases.clear();
+  vkhook::indexFaceDiffuse(original,doc,ini,{"01020304"},table);
+  return original.diffuseAliases.size();
+ };
+ table.byIb.at("01020304").character="Foreign";
+ assert(!rebuild(live));
+ table.byIb.at("01020304").character="Owner";
+ assert(rebuild(live)==2);
+ const auto& verified=original.diffuseAliases.at(0x11112222);
+ assert(verified.directSlot);
+ observed.diffuseOverride=verified.section;
+ observed.bindings["ps-t0"]=migoto::Ref::game(123);
+ for(int i:{0,1,2,3,0}){
+  live.globals.at("$value").value=float(i);
+  const auto result=live.draw(observed);
+  assert(!result.unsupported&&result.bindings.at("ps-t0")==observed.bindings.at("ps-t0"));
+  const auto& ref=result.bindings.at("ps-t46");
+  assert(i<2?ref==source:ref.resource==(i==2?"resourceone":"resourcetwo"));
+ }
+ observed.diffuseOverride.clear();
+ live.globals.at("$value").value=2;
+ auto literal=live.draw(observed);
+ assert(literal.bindings.at("ps-t46")==source&&literal.bindings.at("ps-t0").resource=="resourceone");
+ migoto::Engine unsafe;
+ unsafe.load({{"",conditional+"\n$value = 0\n"}},true);unsafe.start();
+ assert(!rebuild(unsafe));
 }
 static void companionHideTrial(){
  using namespace ms;

@@ -953,7 +953,7 @@ public final class CompatibilityTest {
             +"ResourceAlias = ref ResourcePaint\nthis = ref ResourceAlias\n[ResourceAlias]\n[ResourcePaint]\nfilename = Pigment.dds\n"
             +"[KeyPalette]\nkey = P\ntype = cycle\n$mode = 0,1\n$tint = 1,0\n";
         File rawMod=GimiPatternsTest.mod(base,"raw-texture",rawIni),rawOut=new File(base,"raw-texture-out");
-        GimiPatternsTest.put(rawMod,"Pigment.dds",new byte[]{11});
+        GimiPatternsTest.put(rawMod,"Pigment.dds",new byte[]{'D','D','S',' ',11});
         ModelConverter.TextureDecoder packedDecoder=new ModelConverter.TextureDecoder(){
             public byte[] decode(byte[] image)throws Exception{return DECODE.decode(image);}
             public byte[] decodeModel(byte[] image,boolean linear,int color){

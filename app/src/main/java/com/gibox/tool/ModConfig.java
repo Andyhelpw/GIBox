@@ -18,10 +18,46 @@ final class ModConfig {
         List<File> out = new ArrayList<>(); if (files != null) Collections.addAll(out, files);
         out.sort(Comparator.comparing(File::getName)); return out;
     }
+    private static final Pattern DIVIDER=Pattern.compile("(?m)^[ \\t]*-{3,}[ \\t]*$");
+    private static final Pattern FILE_SECTION=Pattern.compile(
+        "(?im)^\\h*\\[([a-z0-9_]+)]\\h*\\R(?:\\h*\\R)*\\h*filename\\h*=\\h*\"?([a-z0-9_]+)\\.(?:dds|png|jpe?g)\"?\\h*$");
+    // Normalize only the conversion copy. A typo in a section prefix can
+    // be recovered only when both a direct reference and the filename
+    // independently identify one otherwise undeclared image resource.
+    static String conversionSource(String source){
+        if(source.contains("---"))source=DIVIDER.matcher(source).replaceAll(";");
+        java.util.regex.Matcher file=FILE_SECTION.matcher(source);
+        Map<String,Integer> candidates=new HashMap<>();
+        String prefix="resource";
+        while(file.find()){
+            String name=file.group(1).toLowerCase(Locale.ROOT),stem=file.group(2).toLowerCase(Locale.ROOT);
+            if(name.length()!=prefix.length()-1+stem.length()||!name.endsWith(stem))continue;
+            for(int k=0;k<prefix.length();k++){
+                if(!name.equals(prefix.substring(0,k)+prefix.substring(k+1)+stem))continue;
+                candidates.merge(prefix+stem,file.start(1),(a,b)->-1);break;
+            }
+        }
+        if(candidates.isEmpty())return source;
+        Set<String> references=new HashSet<>(),defined=new HashSet<>();
+        for(String raw:source.split("\\R")){
+            String line=ModelConverter.clean(raw).toLowerCase(Locale.ROOT);
+            if(line.startsWith("[")&&line.endsWith("]"))defined.add(line.substring(1,line.length()-1).trim());
+            int eq=line.indexOf('=');
+            if(eq>0&&line.substring(0,eq).trim().matches("this|ps-t[0-9]+"))
+                references.add(line.substring(eq+1).trim().replaceFirst("^ref\\s+",""));
+        }
+        StringBuilder copy=new StringBuilder(source);
+        TreeMap<Integer,String> edits=new TreeMap<>(Collections.reverseOrder());
+        candidates.forEach((key,at)->{
+            if(at>=0&&references.contains(key)&&!defined.contains(key))edits.put(at,key);
+        });
+        edits.forEach((at,key)->copy.replace(at,at+key.length()-1,key));
+        return copy.toString();
+    }
     static String source(File file) {
         try {
             if (file.length() > 4L * 1024 * 1024) throw new IllegalArgumentException("INI 文件过大：" + file);
-            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "");
+            return conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", ""));
         } catch (IOException e) { throw new IllegalArgumentException("无法读取 INI：" + file, e); }
     }
     static boolean geometry(File file) {
@@ -129,7 +165,10 @@ final class ModConfig {
     static boolean standaloneTextures(ModelConverter.Ini ini) {
         Deque<String> pending=new ArrayDeque<>();
         Set<String> visited=new HashSet<>();
-        for(String section:ini.sections.keySet())if(section.startsWith("textureoverride"))pending.add(section);
+        for(String section:ini.sections.keySet())if(section.startsWith("textureoverride")){
+            if(ModelConverter.standaloneFace(ini,ini.sections.get(section)))return true;
+            pending.add(section);
+        }
         while(!pending.isEmpty()){
             String name=pending.removeFirst();
             if(!visited.add(name))continue;

@@ -213,6 +213,34 @@ public final class DirectImportTest {
                 "nested override resource absent from companion "+meta.keySet());
             require(!Fixtures.material(mesh,"Material0").containsKey("main"),"name-based texture baked into model");
 
+            String faces=GimiPatternsTest.ini("global $choice = 0","","","")
+                +"\n[TextureOverrideFaceDiffuse]\nhash=ab128888\nrun=CommandListImages\n"
+                +"[CommandListImages]\nif $choice == 2\nps-t0 = ResourceSun\nelse if $choice == 3\nps-t0 = ResourceMoon\nendif\n"
+                +"[ResourceSun]\nfilename = sun.jpg\n[ResourceMoon]\nfilename = moon.jpeg\n";
+            File expressive=GimiPatternsTest.mod(root,"Variants",faces);
+            GimiPatternsTest.put(expressive,"sun.jpg",new byte[128]);
+            GimiPatternsTest.put(expressive,"moon.jpeg",new byte[129]);
+            List<File> variants=ModelManifest.bundleParts(Importer.convertAuto(expressive,models,emptyBones,decoder,new StringBuilder(),false).model);
+            require(variants.size()==2,"conditional ps-t0 missing from bundle");
+            String textures=Json.obj(Json.read(new File(variants.get(1),"texture.json"),4L<<20),"manifest").get("textures").toString();
+            require(textures.contains("resourcesun")&&textures.contains("resourcemoon"),"inactive image dropped "+textures);
+
+            File mixed=GimiPatternsTest.mod(root,"MixedGeometry",GimiPatternsTest.ini("","","",""));
+            String staticIni="[TextureOverrideStream]\nhash=88aa9988\nvb0=ResourcePacked\n"
+                +"[TextureOverrideIndices]\nhash=99bb9988\nhandling=skip\ndrawindexed=auto\n"
+                +"[TextureOverridePart]\nhash=99bb9988\nmatch_first_index=0\nib=ResourceIndex\n"
+                +"[ResourcePacked]\ntype=Buffer\nstride=28\nfilename=packed.buf\n"
+                +"[ResourceIndex]\ntype=Buffer\nformat=DXGI_FORMAT_R16_UINT\nfilename=part.ib\n";
+            GimiPatternsTest.put(mixed,"static.ini",staticIni);
+            byte[] vb=new byte[3*28];
+            for(int j=0;j<vb.length;j+=28){vb[j+7]=0x3c;vb[j+9]=127;vb[j+24]=127;vb[j+27]=127;}
+            GimiPatternsTest.put(mixed,"packed.buf",vb);
+            GimiPatternsTest.put(mixed,"part.ib",new byte[]{0,0,1,0,2,0});
+            List<File> pieces=ModelManifest.bundleParts(Importer.convertAuto(mixed,models,emptyBones,decoder,new StringBuilder(),false).model);
+            int rigidCount=0;
+            for(File piece:pieces)if(Boolean.TRUE.equals(Fixtures.part(piece,0).get("rigid")))rigidCount++;
+            require(pieces.size()==2&&rigidCount==1,"packed VB0 and skinned geometry mixed");
+
             File library=new File(root,"android/data/library");
             File nestedMod=new File(library,"Aliased import (2)");
             File nestedIni=new File(nestedMod,"Merged");

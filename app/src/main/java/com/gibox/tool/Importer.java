@@ -321,6 +321,7 @@ public final class Importer {
         options.indexedVulkan=true;options.resourceOnly=true;options.sharedIni=multiple;
         ModTargets.Index resourceIndex=ModTargets.index(shared);
         options.deviceBones=resourceIndex.deviceBones;
+        options.auxiliarySlots=resourceIndex.auxiliarySlots;
         options.pcSkin=resourceIndex.skin;options.pcMatrixViews=resourceIndex.pcMatrixViews;
         options.lodTargets=ModTargets.lodTargets(ini,resourceIndex);
         options.pcTextures(DeviceHashes.pcTextures(shared));

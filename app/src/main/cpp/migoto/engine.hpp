@@ -244,6 +244,8 @@ struct DrawInfo {
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
+ // Only for a verified, image-only alias. Ordinary ps-t0 writes are literal.
+ std::string diffuseOverride{};
  std::map<std::string,ImageDimensions> sampledShapes{};
  std::map<std::string,BufferDescription> bufferShapes{};
  std::function<std::optional<ImageDimensions>(const Ref&)> describeSampled{};
@@ -588,7 +590,7 @@ struct PackedDrawPolicy {
 struct RunState:Context {
  const PackedDrawPolicy* packedPolicy=nullptr;
  bool optionalFilter=false;
- Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
+ Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;bool diffuseTarget=false;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
  bool captureTexFxDraw=false;
@@ -1805,7 +1807,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    dynamicSource=index?source->key(*index):source->definition.name;
   }
   const auto& from=source?dynamicSource:(sourceSlot=="this"?s.thisSlot:sourceSlot);
-  const auto& to=destination?dynamicDestination:(targetSlot=="this"?s.thisSlot:targetSlot);
+  const auto& to=destination?dynamicDestination:((targetSlot=="this"||(s.diffuseTarget&&targetSlot=="ps-t0"))?s.thisSlot:targetSlot);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=has(CopyDescription);
   // Only an explicit INI binding takes precedence over a reflected matrix.
@@ -2352,8 +2354,14 @@ inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,
  if(it->second.kind!=Ref::Game&&!resourceVisible(s,it->second,where))return;
  auto found=boundMatches(it->second,s.draw,checked);std::string saved=s.thisSlot;s.thisSlot=checked;
  for(auto* t:found){if(trace)note(Event::Match,where,t->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));if(!s.post&&s.result&&!together)s.result->matched.push_back(t->name);}
- if(together){bool p=s.post;s.post=false;for(auto* t:found)runList(t->list->pre,s);s.post=true;for(auto* t:found)runList(t->list->post,s);s.post=p;}
- else for(auto* t:found)runList(s.post?t->list->post:t->list->pre,s);
+ const bool previous=s.diffuseTarget;
+ auto run=[&](const auto* t){
+  s.diffuseTarget=s.draw&&!s.draw->diffuseOverride.empty()&&s.draw->diffuseOverride==t->name;
+  runList(s.post?t->list->post:t->list->pre,s);
+ };
+ if(together){bool p=s.post;s.post=false;for(auto* t:found)run(t);s.post=true;for(auto* t:found)run(t);s.post=p;}
+ else for(auto* t:found)run(t);
+ s.diffuseTarget=previous;
  s.thisSlot=saved;}
 
 // ------------------------------------------------------------------ parsing
