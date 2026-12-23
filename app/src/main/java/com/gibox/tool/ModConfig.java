@@ -54,10 +54,109 @@ final class ModConfig {
         edits.forEach((at,key)->copy.replace(at,at+key.length()-1,key));
         return copy.toString();
     }
-    static String source(File file) {
+    private static final Pattern STREAM_COPY=Pattern.compile("(?im)^\\h*resource\\w+\\h*=\\h*copy\\h+so[0-9]+\\h*(?:;.*)?$");
+    private static boolean materialCall(String target,Map<String,List<String>> calls){
+        if(ModelConverter.isMaterialCall(target))return true;
+        List<String> lines=calls.get(target);
+        if(lines==null)return false;
+        for(String line:lines){
+            if(line.isEmpty()||line.startsWith("if ")||line.startsWith("elif ")||line.startsWith("else ")||
+               line.equals("else")||line.equals("endif"))continue;
+            String[] a=ModelConverter.kv(line);
+            if(a==null)return false;
+            if(a[0].equals("run")){
+                if(!ModelConverter.isMaterialCall(a[1]))return false;
+            }else if(!a[0].matches("ps-t[0-9]+|resource\\\\gimi\\\\(diffuse|normalmap|lightmap)"))return false;
+        }
+        return true;
+    }
+    // Keep PC stream-output buffers distinct from file-backed VB inputs. A
+    // post-skin SO view cannot be replayed as a second unskinned position stream.
+    // Isolate only an unconditional tail following a self-contained indexed draw.
+    private static String streamFallback(String source,Set<String> notes){
+        if(!STREAM_COPY.matcher(source).find())return source;
+        Map<String,List<String>> calls=new HashMap<>();
+        String[] lines=source.split("\\r?\\n",-1);
+        Map<String,Integer> copies=new HashMap<>();
+        Set<String> declared=new HashSet<>(),written=new HashSet<>(),invalid=new HashSet<>();
+        String section="";
+        for(int i=0;i<lines.length;i++){
+            String line=ModelConverter.clean(lines[i]).toLowerCase(Locale.ROOT);
+            if(line.startsWith("[")&&line.endsWith("]")){
+                section=line.substring(1,line.length()-1).trim();declared.add(section);
+                if(section.startsWith("include"))return source;
+                continue;
+            }
+            if(section.startsWith("commandlist"))calls.computeIfAbsent(section,k->new ArrayList<>()).add(line);
+            int at=line.indexOf('=');
+            if(at<1)continue;
+            String key=line.substring(0,at).trim(),value=line.substring(at+1).trim();
+            if(key.equals("filename"))invalid.add(section);
+            if(!key.startsWith("resource"))continue;
+            if(!written.add(key))invalid.add(key);
+            if(section.startsWith("textureoverride")&&value.matches("copy\\s+so[0-9]+"))copies.put(key,i);
+        }
+        copies.keySet().retainAll(declared);copies.keySet().removeAll(invalid);
+        if(copies.isEmpty())return source;
+        Set<String> used=new HashSet<>();
+        int depth=0,tail=-1;
+        boolean indexed=false,tailDraw=false;
+        for(int i=0;i<=lines.length;i++){
+            String line=i==lines.length?"[end]":ModelConverter.clean(lines[i]).toLowerCase(Locale.ROOT);
+            if(line.startsWith("[")){
+                if(tail>=0){
+                    if(depth!=0||!tailDraw)return source;
+                    Arrays.fill(lines,tail,i,"");
+                }
+                section=line;depth=0;tail=-1;indexed=false;tailDraw=false;
+                continue;
+            }
+            if(!section.startsWith("[textureoverride"))continue;
+            if(line.startsWith("if ")){depth++;continue;}
+            if(line.equals("endif")){depth=Math.max(0,depth-1);continue;}
+            if(line.startsWith("elif ")||line.startsWith("else "))continue;
+            int at=line.indexOf('=');
+            if(at<1)continue;
+            String key=line.substring(0,at).trim(),value=line.substring(at+1).trim();
+            if(key.startsWith("drawindexed")){
+                if(tail>=0)tailDraw=true;
+                else indexed=true;
+            }
+            if(tail>=0&&key.equals("run")&&!materialCall(value,calls))return source;
+            if(key.equals("vb0")){
+                if(tail>=0)return source;
+                if(!copies.containsKey(value))continue;
+                if(!indexed||depth!=0)return source;
+                used.add(value);tail=i;
+            }
+            if(tail>=0&&!key.matches("vb[0-9]+|ib|ps-t[0-9]+|drawindexed(?:instanced)?|run"))return source;
+        }
+        if(used.isEmpty())return source;
+        for(String name:used){
+            lines[copies.get(name)]="";
+            if(notes!=null)notes.add(name+" 依赖 PC 蒙皮输出，跳过引用它的附加绘制");
+        }
+        // Only discard an unresolved PS write if it would overwrite an
+        // earlier local binding. Never drop explicit namespaced references.
+        Set<String> bound=new HashSet<>();
+        for(int i=0;i<lines.length;i++){
+            String line=ModelConverter.clean(lines[i]).toLowerCase(Locale.ROOT);
+            if(line.startsWith("[")){section=line;bound.clear();continue;}
+            if(!section.startsWith("[textureoverride")||!line.matches("ps-t[0-9]+\\s*=\\s*resource\\w+"))continue;
+            String name=line.substring(line.indexOf('=')+1).trim(),slot=line.substring(0,line.indexOf('=')).trim();
+            if(declared.contains(name))bound.add(slot);
+            else if(bound.contains(slot)&&!written.contains(name)){
+                if(notes!=null)notes.add("未声明 "+name+"，保留原贴图绑定");
+                lines[i]="";
+            }
+        }
+        return String.join("\n",lines);
+    }
+    static String source(File file) {return source(file,null);}
+    static String source(File file,Set<String> notes) {
         try {
             if (file.length() > 4L * 1024 * 1024) throw new IllegalArgumentException("INI 文件过大：" + file);
-            return conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", ""));
+            return streamFallback(conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "")),notes);
         } catch (IOException e) { throw new IllegalArgumentException("无法读取 INI：" + file, e); }
     }
     static boolean geometry(File file) {
@@ -88,6 +187,7 @@ final class ModConfig {
         int active = out.size();
         List<File> off = new ArrayList<>(); disabled(dir, off, 0, false);
         for (File f : off) if (geometry(f) && seen.add(source(f))) out.add(f);
+        if (active > 1 && active == out.size() && separateMeshes(out)) return Collections.emptyList();
         if (active > 1 && active == out.size() && ModLibrary.overrides(dir).getOrDefault("ini", "").isEmpty()
                 && ModelConverter.sharedGeometrySelector(out)) return Collections.emptyList();
         return out;
@@ -149,6 +249,34 @@ final class ModConfig {
     }
     static File mainIni(File dir) { return choose(inis(dir)); }
     static File find(File dir) { return choose(allInis(dir)); }
+    // Different parts of a static assembly are not mutually exclusive schemes.
+    // Every active file must own both its packed VB and a disjoint IB trigger.
+    private static boolean separateMeshes(List<File> meshes){
+        if(meshes.size()<2)return false;
+        Set<String> hashes=new HashSet<>();
+        try{
+            for(File file:meshes){
+                ModelConverter.Ini ini=new ModelConverter.Ini(file.getParentFile(),file);
+                if(!ModelConverter.staticCommands(ini))return false;
+                Set<String> own=new HashSet<>();
+                boolean ib=false,vb=false;
+                for(ModTargets.Rule r:ModTargets.rules(file)){
+                    if(r.hash.isEmpty()||hashes.contains(r.hash))return false;
+                    own.add(r.hash);ib|=r.first>=0;
+                }
+                for(ModelConverter.Section section:ini.sections.values())for(String line:section.lines){
+                    String[] pair=ModelConverter.kv(line);
+                    if(pair==null||!pair[0].equals("vb0"))continue;
+                    ModelConverter.Section resource=ini.sections.get(pair[1].toLowerCase(Locale.ROOT));
+                    if(resource==null||resource.lines.stream().noneMatch(l->l.matches("(?i)stride\\s*=\\s*28")))return false;
+                    vb=true;
+                }
+                if(!ib||!vb)return false;
+                hashes.addAll(own);
+            }
+            return true;
+        }catch(Exception e){return false;}
+    }
     static List<File> activeInis(File root) {
         List<File> files=allInis(root);
         String choice=ModLibrary.overrides(root).get("ini");
@@ -156,6 +284,7 @@ final class ModConfig {
         if(choice==null||choice.isEmpty())return files;
         File selected=scheme(root,choice);
         if(selected==null)return files;
+        if(files.contains(selected)&&separateMeshes(geometryInis(root)))return files;
         files.removeIf(f->geometry(f)&&!relative(root,f).equals(choice));
         if(!files.contains(selected))files.add(selected);
         return files;

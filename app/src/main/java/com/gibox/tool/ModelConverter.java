@@ -128,7 +128,10 @@ public final class ModelConverter {
             }
             for(Section s:blocks){String key=lower(s.name);Section previous=sections.get(key);
                 if(previous==null)sections.put(key,s);
-                else if(key.equals("present")){previous.lines.addAll(s.lines);compatibility.add("已合并重复 Present 段");}
+                else if(key.equals("present")||key.equals("constants")){
+                    previous.lines.addAll(s.lines);
+                    compatibility.add(key.equals("present")?"已合并重复 Present 段":"已合并重复 Constants 段");
+                }
                 else if(key.startsWith("key")&&previous.lines.equals(s.lines))compatibility.add("已忽略完全相同的重复按键段："+s.name);
                 // 3DMigoto (IniHandler) parses only the first of two sections with one name and warns about the rest.
                 else compatibility.add("重复的 INI 段 ["+s.name+"]：与 3DMigoto 一样只用第一个，后面的忽略");
@@ -138,7 +141,7 @@ public final class ModelConverter {
         /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
         Ini(File root,File chosen)throws Exception {
             file=chosen!=null?chosen:ModConfig.mainIni(root);
-            String iniSource=ModConfig.source(file);
+            String iniSource=ModConfig.source(file,compatibility);
             TextureIni.diagnose(file,iniSource,compatibility);
             readSections(iniSource,sections,compatibility);
             Pattern decl=Pattern.compile("(?i)^(?:global\\s+)?(?:persist\\s+)?(\\$[a-z_][a-z0-9_]*)(?:\\s*=\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?))?\\s*$");
@@ -166,7 +169,9 @@ public final class ModelConverter {
                     Matcher m=decl.matcher(l);
                     if(m.matches()&&(name.equals("constants")||name.equals("persist"))){
                         String v=lower(m.group(1));double n=m.group(2)==null?0:Double.parseDouble(m.group(2));
-                        check(Double.isFinite(n),"变量初始值无效："+v);numbers.put(v,n);
+                        check(Double.isFinite(n),"变量初始值无效："+v);
+                        if(name.equals("constants")&&numbers.containsKey(v))continue;
+                        numbers.put(v,n);
                         if(n==Math.rint(n)&&n>=Integer.MIN_VALUE&&n<=Integer.MAX_VALUE){
                             vars.put(v,(int)n);choices.computeIfAbsent(v,k->new TreeSet<>()).add((int)n);
                         }
@@ -335,7 +340,7 @@ public final class ModelConverter {
     static final class Draw {String part,hash="",issuer="";Map<String,String> bindings;int count,start,base;
         Map<String,Object> layerFields;
         Draw(String p,Map<String,String>b,int c,int s){part=p;bindings=new LinkedHashMap<>(b);count=c;start=s;} }
-    private static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
+    static String[] kv(String l){int p=l.indexOf('=');return p<0?null:new String[]{lower(l.substring(0,p).trim()),l.substring(p+1).trim()};}
     /** "this" is 3DMigoto's texture the override's hash names (GIMI's FaceHeadDiffuse writes "this = Resource..."). */
     private static boolean binding(String k){return k.equals("ib")||k.matches("vb[0-9]+")||k.matches("ps-t[0-9]+")||k.equals("this");}
     private static boolean unbound(String name){return name==null||name.equalsIgnoreCase("null");}
@@ -377,6 +382,7 @@ public final class ModelConverter {
         MATERIAL_CALLS.put("commandlist\\gimi\\settexture",gimi);
         for(Map<String,String> call:MATERIAL_CALLS.values())MATERIAL_FIELDS.addAll(call.keySet());
     }
+    static boolean isMaterialCall(String target){return MATERIAL_CALLS.containsKey(target);}
     private static void applyMaterial(Map<String,String> bindings,Map<String,String> sources){
         for(String field:MATERIAL_FIELDS)bindings.remove(field);
         for(Map.Entry<String,String> e:sources.entrySet()){
@@ -1529,6 +1535,9 @@ public final class ModelConverter {
     // other INIs. Reject conditional draws, dynamic bindings and callbacks.
     private static boolean staticBundlePart(Ini ini,Build build){
         if(!ini.resourceOnly||build.groups.isEmpty()||build.groups.values().stream().anyMatch(g->!rigid(g.bones)))return false;
+        return staticCommands(ini);
+    }
+    static boolean staticCommands(Ini ini){
         for(Section section:ini.sections.values()){
             String name=lower(section.name);
             if(name.startsWith("resource")){
@@ -1719,7 +1728,7 @@ public final class ModelConverter {
             int boneLimit=b.indexedVulkan&&sourceSlot>=0&&!rigid?512:target.count;
             Resource pos=stream(rs,d.bindings,0),blend=rigid?new Resource(pos.file,32,""):stream(rs,d.bindings,1),tex=stream(rs,d.bindings,2),indices=resource(rs,d.bindings.get("ib"));check(indices!=null,"缺少索引流");
             if(b.indexedVulkan&&sourceSlot>=0&&!rigid)recordSourceSkin(ini,g,d,skinProviders,rs,pos,blend);
-            if(combo==0)log.append(d.part).append(": Position=").append(pos.file.getName()).append(rigid?"":", Blend="+blend.file.getName()).append(", Texcoord=").append(tex.file.getName()).append('\n');
+
             Resource[] tx=textures(ini,d,rs);
             boolean flipV=rigid||tx[0]!=null;
             int[] range=packRange(g,b,d,pos,blend,tex,indices,boneLimit,flipV,ini.review,reviewLimit(ini,g,d,src));
@@ -2405,11 +2414,11 @@ public final class ModelConverter {
             List<String> mine=new ArrayList<>(),theirs=new ArrayList<>();
             for(Draw d:L.drawn.get(i))mine.add(drawText(d,rs));for(Draw d:ds)if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part))))theirs.add(drawText(d,rs));
             if(!mine.equals(theirs)){List<String> a=new ArrayList<>(mine),b=new ArrayList<>(theirs);a.removeAll(theirs);b.removeAll(mine);
-                for(String x:a)differ.add("旧求值有、3dm 后端没有："+x);for(String x:b)differ.add("3dm 后端有、旧求值没有："+x);if(a.isEmpty()&&b.isEmpty())differ.add("绘制顺序不同："+theirs);}
+                for(String x:a)differ.add("旧求值有、3dm 后端没有："+x);for(String x:b)differ.add("3dm 后端有、旧求值没有："+x);if(a.isEmpty()&&b.isEmpty())differ.add("绘制顺序不同，共 "+theirs.size()+" 次绘制");}
             out.put(new LinkedHashMap<>(vars),ds);}
         ini.coreDraws=out;
         if(differ.isEmpty())log.append("3dm 后端：由逻辑核心按 XXMI 的方式运行 INI 决定绘制（").append(count).append(" 次），与转换器自己的求值一致\n");
-        else{log.append("3dm 后端：由逻辑核心按 XXMI 的方式运行 INI 决定绘制（").append(count).append(" 次），与转换器自己的求值不同，按 3dm 后端转换：\n");for(int k=0;k<differ.size()&&k<8;k++)log.append("    ").append(differ.get(k)).append('\n');if(differ.size()>8)log.append("    …共 ").append(differ.size()).append(" 处\n");}}
+        else{log.append("3dm 后端：由逻辑核心按 XXMI 的方式运行 INI 决定绘制（").append(count).append(" 次），与转换器自己的求值不同，按 3dm 后端转换：\n");for(int k=0;k<differ.size()&&k<2;k++)log.append("    ").append(differ.get(k)).append('\n');if(differ.size()>2)log.append("    …共 ").append(differ.size()).append(" 处\n");}}
     private static String incompleteComponentReplay(List<Draw> expected,List<Draw> replayed,Map<String,Resource> resources){
         Set<String> parts=new HashSet<>();
         for(Draw draw:expected)if(draw.bindings.containsKey("compat:texfx-component"))parts.add(draw.part);
@@ -3428,7 +3437,7 @@ public final class ModelConverter {
             return refs;
         }
     }
-    private static final Pattern FILTER_TEST=Pattern.compile("(\\$\\w+|ps-t[012])\\s*==\\s*([+]?\\d+(?:\\.\\d*)?)");
+    static final Pattern FILTER_TEST=Pattern.compile("(\\$\\w+|ps-t[012])\\s*==\\s*([+]?\\d+(?:\\.\\d*)?)");
     private static int channelBit(String channel){
         switch(lower(channel)){
             case "diffuse":return 1;
@@ -3445,7 +3454,7 @@ public final class ModelConverter {
     }
     // Only for the runtime's symmetric filter-table fallback. A filter labels
     // the original sampled image, never the replacement's filename.
-    private static Map<Float,Integer> filterChannels(Ini ini){
+    static Map<Float,Integer> filterChannels(Ini ini){
         Map<Float,Integer> tags=new HashMap<>();
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             if(!entry.getKey().startsWith("textureoverride"))continue;
@@ -4031,7 +4040,7 @@ public final class ModelConverter {
         while(true){
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
             for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr){t*=ini.choices.get(v).size();if(t>MAX_ASSIGNMENTS)break;}
-                if(t>MAX_ASSIGNMENTS){log.append("这几个款式变量互相关联，取值组合过多（至少 ").append(t).append(" 种，上限 ").append(MAX_ASSIGNMENTS).append("），只用初始值：").append(gr).append('\n');it.remove();continue;}
+                if(t>MAX_ASSIGNMENTS){log.append(gr.size()).append(" 个关联变量至少有 ").append(t).append(" 种组合，超过 ").append(MAX_ASSIGNMENTS).append("，转换只用初始值").append('\n');it.remove();continue;}
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(groups.size()<2)break;

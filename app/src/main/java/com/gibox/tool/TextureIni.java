@@ -53,7 +53,7 @@ final class TextureIni {
                 suspect=!SECTION.matcher(key).matches();
                 if(end<0){suspect=true;issue="INI 段缺少右方括号，按 XXMI 读取至行末，请检查段名是否被其他命令截断";}
                 else if(suspect)issue="未知的 INI 段类型，请检查前缀";
-                else if(previous!=null)issue="重复段，首次定义在第 "+previous+" 行，请核对作用域和执行顺序";
+                else if(previous!=null&&!key.equals("constants")&&!key.equals("present"))issue="重复段，首次定义在第 "+previous+" 行，请核对作用域和执行顺序";
             }else if(l.endsWith("]")&&!l.contains("=")&&!l.contains("[")&&!l.contains(" ")){
                 issue="疑似截断段头或缺少左方括号，请核对完整段名";
                 suspect=true;
@@ -597,13 +597,13 @@ final class TextureIni {
                     }
                     stages.add(output);
                     bytes+=code.length;
-                    log.append("vulkan-shader-compiled ").append(label).append(" ").append(code.length).append(" 字节\n");
                 }catch(Exception|LinkageError e){
                     String message=String.valueOf(e.getMessage());
                     shaderErrors.add(label+"："+message.substring(0,Math.min(1500,message.length())));
                 }
             }
         }
+        if(!stages.isEmpty())log.append("vulkan-shader-compiled ").append(stages.size()).append(" 个阶段，").append(bytes).append(" 字节\n");
         manifest.put("gpuShaderVersion",1);
         manifest.put("gpuShaders",stages);
         if(!shaderErrors.isEmpty())manifest.put("gpuShaderErrors",shaderErrors);

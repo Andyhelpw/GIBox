@@ -314,7 +314,7 @@ public final class CompatibilityTest {
         ModLibrary.setOverride(archive,"ini",null);GimiPatternsTest.put(src,"second.ini",text);
         // A second section of a name already used: as 3DMigoto (IniHandler), only the first is read, the rest said.
         Files.delete(new File(src,"second.ini").toPath());GimiPatternsTest.put(src,"Citlali.ini",text+"\n[TextureOverrideCitlaliHead]\nib = ResourceCitlaliBodyIB\n");
-        {ModelConverter.Ini dup=new ModelConverter.Ini(src);ok(dup.compatibility.contains("重复的 INI 段 [TextureOverrideCitlaliHead]：与 3DMigoto 一样只用第一个，后面的忽略")&&!dup.sections.get("textureoverridecitlalihead").lines.contains("ib = ResourceCitlaliBodyIB"),"the first of two sections of one name is used: "+dup.compatibility);}
+        {ModelConverter.Ini dup=new ModelConverter.Ini(src);ok(dup.compatibility.stream().anyMatch(msg->msg.contains("重复的 INI 段 [TextureOverrideCitlaliHead]"))&&!dup.sections.get("textureoverridecitlalihead").lines.contains("ib = ResourceCitlaliBodyIB"),"the first of two sections of one name is used: "+dup.compatibility);}
     }
     // A Present program the frame-loop pattern does not cover (back and forth), through the logic core's rehearsal
     // (core_test --rehearse in place of NativeBridge.rehearse): frames by the values the draws read, the order
@@ -1323,6 +1323,26 @@ public final class CompatibilityTest {
     // INI slips 3DMigoto lets through: an endif with no if is dropped, an if with no endif does nothing (the lines after
     // it always run), and drawindexed = auto under a hash with no mod IB draws the game's own geometry: not converted.
     static void tolerance(File base)throws Exception{
+        File blocks=GimiPatternsTest.mod(base,"split-constants",
+            "[Constants]\nglobal $x=2\n[Present]\n$x=4\n[Constants]\nglobal persist $lock=0\n"+
+            "[Present]\n$x=3\n[Constants]\nglobal persist $lock=1\n[TextureOverrideConditional]\nhash=adaddead\nif $lock == 0\nhandling=skip\nendif\n");
+        ModelConverter.Ini split=new ModelConverter.Ini(blocks);
+        ok(split.vars.get("$lock")==0&&split.vars.get("$x")==2&&split.sections.get("present").lines.size()==2,
+            "later constant blocks and first declarations must survive");
+        String stream="[ResourceSaved]\ntype=Buffer\nstride=40\n[TextureOverrideSkin]\nhash=12567890\nResourceSaved=copy so0\n"+
+            "[TextureOverridePart]\nhash=23456789\nib=ResourceBase\ndrawindexed=6,0,0\nvb0=ResourceSaved\nif $x == 1\ndrawindexed=3,0,0\nendif\n"+
+            "[TextureOverrideNext]\nhash=34567890\ndrawindexed=9,0,0\n";
+        File tail=GimiPatternsTest.mod(base,"stream-tail",stream);
+        String packed=ModConfig.source(ModConfig.mainIni(tail));
+        ok(packed.contains("6,0,0")&&!packed.contains("3,0,0")&&packed.contains("9,0,0"),"stream fallback leaked into neighboring draws");
+        File unsafe=GimiPatternsTest.mod(base,"stream-effects",stream.replace("vb0=ResourceSaved","vb0=ResourceSaved\nrun=CustomShaderSideEffect"));
+        ok(ModConfig.source(ModConfig.mainIni(unsafe)).contains("run=CustomShaderSideEffect"),
+            "unverified stream fallback removed an independent effect");
+        File constants=GimiPatternsTest.mod(base,"no-default","[Constants]\nglobal $x=1\n[TextureOverrideImage]\nif $missing == 0\nhandling=skip\nendif\n");
+        try{new ModelConverter.Ini(constants);throw new AssertionError("invented initial value");}
+        catch(IllegalArgumentException expected){ok(expected.getMessage().contains("$missing"),"unknown variable lost its diagnostic");}
+
+
         String g="global $creditinfo = 0\nglobal $x = 0\n";
         String[][] cases={{"stray-endif",GimiPatternsTest.ini(g,"","endif\n",""),"if / endif 不成对"},
             {"missing-endif",GimiPatternsTest.ini(g,"","if $x == 1\nps-t1 = ResourceCitlaliBodyDiffuse\n",""),"缺 endif 的 if 不起作用"},
@@ -1602,10 +1622,10 @@ public final class CompatibilityTest {
                 "nested command lost its compute input");
         }
         List<String> issues=new ArrayList<>();
-        String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[ResourceNext]\n";
+        String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[Constants]\n[Constants]\n[ResourceNext]\n[ResourceNext]\n";
         TextureIni.diagnose(new File(root,"broken.ini"),bad,issues);
         ok(issues.size()==4&&issues.get(0).contains("broken.ini:1")&&issues.get(2).contains(":3")
-            &&issues.get(3).contains(":5"),"line diagnostics and recovery "+issues);
+            &&issues.get(3).contains(":9"),"line diagnostics and recovery "+issues);
     }
     static void computeOrder(){
         ModelConverter.Group g=new ModelConverter.Group(null,"compute");

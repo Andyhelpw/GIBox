@@ -127,11 +127,26 @@ std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);retur
 // Loading screens continue to submit Vulkan work even while Runtime::tick is suspended.
 // Drain each bounded window exactly once, from the independent control loop when present.
 template<class Emit> void reportVulkanResources(vkcap::Tracker& capture,Emit emit){
-  for(const auto& sample:capture.takeImageSamples())emit("vulkan-image-resource",sample);
-  for(const auto& sample:capture.takeResourceSamples())
-   emit("vulkan-resource",std::string(sample.compute?"dispatch #":"draw #")+std::to_string(sample.pass)+" "+
-    vkcap::resourceSlotName(sample.identity.slot)+":"+hex8(sample.identity.hash)+
-    (sample.count?"，firstIndex "+std::to_string(sample.first)+"，indexCount "+std::to_string(sample.count):""));
+  auto images=capture.takeImageSamples();
+  if(!images.empty()&&images.front().find("uploads=")==0){
+   std::istringstream fields(images.front());
+   std::string summary,field;
+   while(fields>>field)if(field.size()>2&&field.compare(field.size()-2,2,"=0")!=0){
+    if(!summary.empty())summary+=" ";
+    summary+=field;
+   }
+   if(!summary.empty())emit("vulkan-image-resource",summary);
+  }
+  const auto samples=capture.takeResourceSamples();
+  if(!samples.empty()){
+   std::string detail;
+   for(const auto& sample:samples){
+    if(detail.size()>180){detail+=" …";break;}
+    if(!detail.empty())detail+=" ";
+    detail+=vkcap::resourceSlotName(sample.identity.slot)+"="+hex8(sample.identity.hash);
+   }
+   emit("vulkan-resource",std::to_string(samples.size())+" 项 "+detail);
+  }
 }
 void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,bool finishLogic){
  auto& capture=vkcap::tracker();
@@ -889,7 +904,7 @@ struct Runtime::Impl {
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
    }
-   for(const auto& p:capture.drawStats()){targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
+   for(const auto& p:capture.drawStats()){if(!p.uploads&&!p.draws)continue;if(targets.size()>256){targets+=" …";break;}targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
    log("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
     " 次，Vulkan 设备创建 "+std::to_string(capture.deviceCreates.load(std::memory_order_relaxed))+
     " 次，队列提交 "+std::to_string(capture.queueSubmits.load(std::memory_order_relaxed))+
@@ -899,7 +914,7 @@ struct Runtime::Impl {
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){
      const auto total=capture.profileDraws[i].load(std::memory_order_relaxed);
-     draws[capture.skinMods[i]]+=total;
+     if(total)draws[capture.skinMods[i]]+=total;
      if(i<capture.partMisses.size()){
       auto& part=capture.partMisses[i];
       const auto resources=part.resources.exchange(0),pose=part.pose.exchange(0),budget=part.budget.exchange(0);

@@ -149,6 +149,38 @@ public final class DirectImportTest {
         require(Importer.list(library,models).get(0).targets.display().iterator().next().id==Characters.SCENE,
                 "manifest overrode a manual category");
     }
+    private static void iniBundles(File root,File assets)throws Exception{
+        File mod=new File(root,"Independent parts");
+        String staticPart="[TextureOverrideModel]\nhash=13572468\nvb0=ResourceVertices\n"+
+            "[TextureOverrideIndex]\nhash=abcdef01\nhandling=skip\ndrawindexed=auto\n"+
+            "[TextureOverridePart]\nhash=abcdef01\nmatch_first_index=0\nib=ResourceIndex\n"+
+            "[ResourceVertices]\ntype=Buffer\nstride=28\nfilename=one.buf\n"+
+            "[ResourceIndex]\ntype=Buffer\nformat=DXGI_FORMAT_R32_UINT\nfilename=one.ib\n";
+        File first=write(mod,"one.ini",staticPart);
+        File second=write(mod,"two.ini",staticPart.replace("13572468","13572469").replace("abcdef01","abcdef02"));
+        ModLibrary.setOverride(mod,"ini",first.getName());
+        write(mod,"Citlali.ini","[TextureOverrideImage]\nhash=12121212\nthis=ResourceImage\n");
+        require(ModConfig.schemeInis(mod).isEmpty()&&ModConfig.activeInis(mod).size()==3,"independent meshes excluded by stale scheme");
+        write(mod,ModTargets.FILE,"{\"automatic\":[],\"manual\":{\"id\":10000063,\"kind\":\"角色\"}}");
+        require(ModTargets.read(mod).needsRefresh,"old empty classification");
+        ModTargets.refresh(mod,assets);
+        ModTargets.Labels labels=ModTargets.read(mod);
+        require(!ModTargets.read(mod).needsRefresh&&labels.manual.id==10000063&&labels.automatic.size()==1&&
+            labels.automatic.iterator().next().id==10000107,"texture INI label or manual override lost");
+        write(mod,second.getName(),staticPart.replace("13572468","13572469"));
+        require(ModConfig.schemeInis(mod).size()==2&&!ModConfig.activeInis(mod).contains(second),"conflicting IB schemes were combined");
+
+        File src=new File(root,"Tag evidence");
+        StringBuilder table=new StringBuilder("[TextureOverrideSampleTagDiffuse]\nhash=aaaa1111\nfilter_index=23\n"+
+            "[ResourceColor]\nfilename=one.dds\n[TextureOverrideSegment]\nhash=bbbb2222\nmatch_first_index=12\n");
+        for(int i=0;i<3;i++)table.append("local $t"+i+" = ps-t"+i+"\nif $t"+i+" == 23\nps-t"+i+"=ResourceColor\nendif\n");
+        Map<String,Set<String>> ranges=new HashMap<>();
+        for(boolean complete:new boolean[]{false,true}){
+            File f=write(src,"sample.ini",complete?table.toString():table.toString().replace("$t2 == 23","$t2 == 24"));
+            TextureMod.diffuseEvidence(new ModelConverter.Ini(src,f),Collections.singleton("aaaa1111"),ranges,new HashSet<>());
+            require(complete?Collections.singleton("aaaa1111").equals(ranges.get("bbbb2222#12")):ranges.isEmpty(),"asymmetric filter accepted or symmetric table lost");
+        }
+    }
     public static void main(String[] args) throws Exception {
         File assets=new File(args[0]);
         Outfits.use(Outfits.load(new File(assets,"outfits.json")));
@@ -156,6 +188,7 @@ public final class DirectImportTest {
         File root=Files.createTempDirectory("gibox-direct-import").toFile();
         try {
             pendingFolders(new File(root,"Pending folders"));
+            iniBundles(root,assets);
             mixedCategories(root);
             sceneCategories(new File(root,"Scene categories"),assets);
             File mod=new File(root,"Arbitrary label");

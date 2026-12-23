@@ -372,7 +372,7 @@ class AppState private constructor(private val context: Context) {
                 if (canReadStorage && File(Control.shared(pkg), "pc-hashes.json").isFile) {
                     for (mod in prior.mods) {
                         val source = mod.source ?: continue
-                        if (ModTargets.classified(source)) continue
+                        if (!mod.targets.needsRefresh) continue
                         runCatching { ModTargets.refresh(source, Control.shared(pkg)); classified = true }
                             .onFailure { AppLog.warning(pkg, LOGGER, "mod-classification ${mod.name}：${it.message}") }
                     }

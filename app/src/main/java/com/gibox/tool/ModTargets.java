@@ -20,6 +20,7 @@ public final class ModTargets {
         @Override public int hashCode() { return Objects.hash(id,outfit,kind); }
     }
     public static final class Labels {
+        boolean needsRefresh=true;
         public final Set<Target> automatic=new LinkedHashSet<>(), candidates=new LinkedHashSet<>();
         public final Set<String> kinds=new LinkedHashSet<>();
         public Target manual;
@@ -45,6 +46,7 @@ public final class ModTargets {
     }
     static final class Rule {
         String hash="", resource="";
+        boolean thisTexture;
         long first=-1,count=-1;
         final Set<String> alternate=new LinkedHashSet<>();
     }
@@ -216,6 +218,7 @@ public final class ModTargets {
             int at=line.indexOf('=');if(at<0)continue;
             String key=lower(line.substring(0,at).trim()), value=line.substring(at+1).trim();
             if(key.equals("hash"))rule.hash=hash(value);
+            else if(key.equals("this")&&!lower(value).equals("null"))rule.thisTexture=true;
             else if(key.equals("match_first_index")){rule.first=number(value);rule.resource="ib";}
             else if(key.equals("match_index_count")){rule.count=number(value);rule.resource="ib";}
             else if(key.equals("match_vulkan"))for(String term:value.split("[, ]+")){
@@ -247,10 +250,18 @@ public final class ModTargets {
         Labels labels=new Labels();
         Index index=index(shared);
         List<Set<Target>> evidence=new ArrayList<>();
+        Set<Target> hints=new LinkedHashSet<>();
         for(File ini:ModConfig.activeInis(mod)){
             if(ModConfig.geometry(ini))labels.kinds.add("模型");
             else if(ModConfig.executable(ini))labels.kinds.add("贴图 / UI");
-            for(Rule rule:rules(ini)){
+            List<Rule> parsed=rules(ini);
+            // Labels only. An exact texture INI stem is never rendering evidence.
+            if(parsed.stream().anyMatch(r->r.thisTexture&&!r.hash.isEmpty())&&!ModConfig.geometry(ini)){
+                String stem=lower(ini.getName().substring(0,ini.getName().length()-4));
+                for(Characters.Avatar a:Characters.all())if(a.name.equals(stem)||a.aliases.contains(stem))
+                    hints.add(new Target(a.id,"","角色"));
+            }
+            for(Rule rule:parsed){
                 if(!"shader".equals(rule.resource)&&SceneModels.otherHash(rule.hash)){
                     labels.automatic.add(new Target(0,"","其他"));
                     continue;
@@ -269,6 +280,7 @@ public final class ModTargets {
         labels.candidates.removeAll(labels.automatic);
         if(LoadingImages.ini(mod)!=null||LoadingImages.Profile.ini(mod)!=null)labels.automatic.add(new Target(0,"","其他"));
         if(GliderMod.ini(mod)!=null)labels.automatic.add(new Target(0,"","风之翼"));
+        if(hints.size()==1&&labels.automatic.isEmpty()&&labels.candidates.isEmpty())labels.automatic.addAll(hints);
         return labels;
     }
     private static Target category(Target t) {
@@ -278,6 +290,7 @@ public final class ModTargets {
         Labels out=new Labels();
         try {
             Map<?,?> data=object(Json.read(new File(mod,FILE),512L<<10));
+            out.needsRefresh=num(data.get("version"),0)<2&&array(data.get("automatic")).isEmpty();
             for(Object tag:array(data.get("automatic")))out.automatic.add(category(readTarget(tag)));
             for(Object tag:array(data.get("candidates")))out.candidates.add(category(readTarget(tag)));
             out.candidates.removeAll(out.automatic);
@@ -301,7 +314,7 @@ public final class ModTargets {
         for(Target tag:labels.candidates)candidates.add(json(tag));
         File tmp=Files.createTempFile(mod.toPath(),".gibox-targets-",".tmp").toFile();
         try {
-            Files.write(tmp.toPath(),Json.write(Json.of("automatic",automatic,"candidates",candidates,"types",new ArrayList<>(labels.kinds),"manual",labels.manual==null?null:json(labels.manual))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Files.write(tmp.toPath(),Json.write(Json.of("version",2,"automatic",automatic,"candidates",candidates,"types",new ArrayList<>(labels.kinds),"manual",labels.manual==null?null:json(labels.manual))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             Files.move(tmp.toPath(),new File(mod,FILE).toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         } finally {Files.deleteIfExists(tmp.toPath());}
     }

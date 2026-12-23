@@ -1042,6 +1042,21 @@ endif
  draw.indices.front().observable=true;draw.count=29;assert(!diffuseForDraw(original,draw,&slots));
  draw.count=30;draw.indices.front().hash=0x11221122;assert(!diffuseForDraw(original,draw,&slots));
  draw.indices.front().hash=0x11223344;assert(!diffuseForDraw(original,draw,&slots));
+ {
+  auto segmented=original;
+  segmented.diffuseAliases.clear();
+  mesh("10203040","body","a");table.byIb.at("10203040").subs={{0,12},{12,18}};
+  const auto diag=ms::JsonParser(R"({"diffuseRanges":[{"hash":"87654321","ib":"10203040","first":12}]})").parse();
+  vkhook::indexDiffuseRanges(segmented,doc,engine,diag,table);
+  auto part=draw;part.count=18;part.indices.front()={0x10203040,12,30};
+  const auto* view=diffuseForDraw(segmented,part,&slots);
+  assert(view&&view->hash==0x87654321&&view->count==18);
+  assert(!diffuseForDraw(segmented,part,nullptr));
+  part.indices.front().first=0;assert(!diffuseForDraw(segmented,part,&slots));
+  part.indices.front().first=12;part.indices.front().total=40;assert(!diffuseForDraw(segmented,part,&slots));
+  part.indices.front().total=30;part.count=15;assert(!diffuseForDraw(segmented,part,&slots));
+  table.byIb.erase("10203040");
+ }
  mesh("12121212","face","a");table.byIb.at("12121212").vertices++;
  assert(index({"01020304"})==0);
  // Expression meshes can vary in size. Require corroborating owner and

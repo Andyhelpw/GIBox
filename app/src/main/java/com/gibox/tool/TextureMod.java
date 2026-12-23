@@ -63,6 +63,102 @@ final class TextureMod {
         return paths;
     }
 
+    // Only collect declarations during conversion. Never execute another
+    // package, borrow its resources or use its display category as a binding.
+    static void diffuseEvidence(ModelConverter.Ini peer,Set<String> wanted,Map<String,Set<String>> ranges,Set<String> faces){
+        Map<Float,Integer> roles=ModelConverter.filterChannels(peer);
+        Map<Float,String> tags=new HashMap<>();
+        for(Map.Entry<String,ModelConverter.Section> entry:peer.sections.entrySet()){
+            if(!entry.getKey().startsWith("textureoverride"))continue;
+            String hash="",index="";boolean self=false;
+            for(String line:entry.getValue().lines){
+                String[] a=ModelConverter.kv(line);if(a==null)continue;
+                if(a[0].equals("hash"))hash=a[1].toLowerCase(Locale.ROOT);
+                if(a[0].equals("filter_index"))index=a[1];
+                if(a[0].equals("this"))self=true;
+            }
+            if(self&&wanted.contains(hash)&&entry.getKey().matches(".*face(head)?diffuse"))faces.add(hash);
+            if(!index.isEmpty())try{
+                float tag=Float.parseFloat(index);
+                if(roles.getOrDefault(tag,0)==1)tags.merge(tag,hash,(a,b)->a.equals(b)?a:"");
+            }catch(NumberFormatException ignored){}
+        }
+        if(Collections.disjoint(wanted,tags.values()))return;
+        for(Map.Entry<String,ModelConverter.Section> entry:peer.sections.entrySet()){
+            if(!entry.getKey().startsWith("textureoverride"))continue;
+            List<String> lines=entry.getValue().lines;
+            Map<String,String> sampled=new HashMap<>();
+            Map<String,Integer> masks=new HashMap<>();
+            String ib="",first="";
+            for(int i=0;i<lines.size();i++){
+                String line=lines.get(i).toLowerCase(Locale.ROOT);
+                String[] a=ModelConverter.kv(line);
+                if(a==null)continue;
+                if(a[0].equals("hash"))ib=a[1];
+                if(a[0].equals("match_first_index"))first=a[1];
+                if(a[0].startsWith("local $")&&a[1].matches("ps-t[012]"))sampled.put(a[0].substring(6).trim(),a[1]);
+                if(i+1>=lines.size()||!(line.startsWith("if ")||line.startsWith("elif ")||line.startsWith("else if ")))continue;
+                java.util.regex.Matcher test=ModelConverter.FILTER_TEST.matcher(line.substring(line.indexOf("if ")+3).trim());
+                if(!test.matches())continue;
+                String hash=tags.get(Float.parseFloat(test.group(2))),slot=sampled.getOrDefault(test.group(1),test.group(1));
+                String[] bind=ModelConverter.kv(lines.get(i+1));
+                if(hash==null||!wanted.contains(hash)||!slot.matches("ps-t[012]")||bind==null||!slot.equals(bind[0])||
+                   !peer.sections.containsKey(bind[1].toLowerCase(Locale.ROOT)))continue;
+                masks.merge(hash,1<<(slot.charAt(4)-'0'),(x,y)->x|y);
+            }
+            if(!ib.matches("[0-9a-f]{8}")||!first.matches("[0-9]{1,9}"))continue;
+            for(Map.Entry<String,Integer> mask:masks.entrySet())if(mask.getValue()==7)
+                ranges.computeIfAbsent(ib+"#"+first,k->new HashSet<>()).add(mask.getKey());
+        }
+    }
+    private static void materialRanges(File root,File file,ModelConverter.Options o,Map<String,Object> doc,StringBuilder log){
+        if(!o.resourceOnly||o.shaderLibraryRoot==null)return;
+        Set<String> wanted=new HashSet<>();
+        for(ModTargets.Rule r:ModTargets.rules(file))if(r.thisTexture&&r.first<0&&r.alternate.isEmpty()&&!r.hash.isEmpty())wanted.add(r.hash);
+        if(wanted.isEmpty())return;
+        Map<String,Set<String>> ranges=new TreeMap<>();
+        for(String hash:wanted)for(String[] use:o.pcTextures.getOrDefault(hash,Collections.emptyList()))
+            if(use[2].equals("diffuse")&&use[0].matches("[0-9a-f]{8}")&&use[1].matches("[0-9]{1,9}"))
+                ranges.computeIfAbsent(use[0]+"#"+use[1],k->new HashSet<>()).add(hash);
+        Set<String> faces=new HashSet<>();
+        File library=root.getParentFile();
+        if(library!=null&&library.getParentFile()!=null&&library.equals(Control.mods(library.getParentFile()))){
+            File[] folders=library.listFiles();
+            if(folders!=null)for(File folder:folders){
+                if(!folder.isDirectory()||folder.equals(root)||folder.getName().startsWith(".")||
+                   Files.isSymbolicLink(folder.toPath())||!ModTargets.classified(folder))continue;
+                if(!ModTargets.read(folder).kinds.contains("模型"))continue;
+                try{
+                    for(File peer:ModConfig.activeInis(folder)){
+                        if(!Importer.inside(peer,folder)||!ModConfig.geometry(peer))continue;
+                        String text=ModConfig.source(peer).toLowerCase(Locale.ROOT);
+                        if(!text.contains("filter_index")||wanted.stream().noneMatch(text::contains))continue;
+                        ModelConverter.Ini parsed=new ModelConverter.Ini(peer.getParentFile(),peer);
+                        parsed.pcTextures=o.pcTextures;
+                        Set<String> linked=new HashSet<>();
+                        Map<String,Set<String>> found=new TreeMap<>();
+                        diffuseEvidence(parsed,wanted,found,linked);
+                        if(!found.isEmpty())faces.addAll(linked);
+                        found.forEach((key,values)->ranges.computeIfAbsent(key,k->new HashSet<>()).addAll(values));
+                    }
+                }catch(Exception ignored){/* Missing or malformed evidence cannot block a texture import. */}
+            }
+        }
+        if(ranges.isEmpty())return;
+        List<Object> rows=new ArrayList<>();
+        Set<String> matched=new HashSet<>();
+        for(Map.Entry<String,Set<String>> row:ranges.entrySet()){
+            if(row.getValue().size()!=1)continue;
+            String[] key=row.getKey().split("#");
+            String hash=row.getValue().iterator().next();
+            rows.add(Json.of("ib",key[0],"first",Integer.parseInt(key[1]),"hash",hash));matched.add(hash);
+        }
+        if(rows.isEmpty())return;
+        doc.put("diffuseRanges",rows);
+        if(faces.size()==1&&Collections.disjoint(faces,matched))doc.put("linkedFace",faces.iterator().next());
+        log.append("主贴图候选 ").append(matched.size()).append("，绘制时校验网格范围和材质槽\n");
+    }
+
     static File install(File src, ModelConverter.Ini ini, int id, File dest, ModelConverter.Options o, ModelConverter.TextureDecoder decoder, StringBuilder log) throws Exception {
         check(id == 0 || Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 的角色 ID 越界");
         log.append(ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini)?
@@ -75,6 +171,7 @@ final class TextureMod {
         File base=ini.file.getAbsoluteFile().getParentFile();
         File root=o.sourcePath==null?src:new File(o.sourcePath);
         if(!Importer.inside(ini.file,root))root=src;
+        materialRanges(root,ini.file,o,doc,log);
         TextureIni original=TextureIni.read(root,ini.file,doc,log,false,false,o.allTextureInis,o.sharedIni);
         original.managedIncludes=o.managedShaderLibraryRoot;
         File shared=dest.getAbsoluteFile().getParentFile().getParentFile();

@@ -1356,8 +1356,9 @@ struct TextureProgram {
   std::set<std::string> filterOnlyShaders;
   std::map<std::string,std::string> images;
   std::map<std::string,std::string> copies;
-  struct DiffuseAlias {uint32_t hash,count;std::string section;bool directSlot=false;};
+  struct DiffuseAlias {uint32_t hash,count;std::string section;bool directSlot=false;uint32_t total=0;};
   std::map<uint32_t,DiffuseAlias> diffuseAliases;
+  std::map<std::pair<uint32_t,uint32_t>,DiffuseAlias> diffuseRanges;
   // Sibling IBs are candidates only. They must bind a texture observed
   // on the verified main material before this rule can run.
   std::map<uint32_t,uint32_t> diffusePeers;
@@ -2511,6 +2512,7 @@ struct TintDevice {
   std::set<std::string> reported;
   std::set<std::tuple<uint32_t,uint32_t,uint32_t,uint64_t>> indexPlans;
   unsigned diffuseNotes=0;
+  std::map<std::pair<uint32_t,uint32_t>,unsigned> rangeNotes;
   struct ObservedImage {
    uint32_t hash=0;uint64_t image=0,generation=0;unsigned mip=0,layer=0;
    bool matches(const ms::vkcap::ObservationIdentity& id)const{
@@ -2728,6 +2730,7 @@ void indexTextureHashes(){
    });
    if(stage!=route.terms.end()){computeIniPrograms[stage->hash].emplace_back(profile,i);}
   }
+  for(const auto& alias:original.diffuseRanges){textureIBPrograms[alias.first.first].insert(profile);}
   for(const auto& alias:original.diffuseAliases){textureIBPrograms[alias.first].insert(profile);}
   for(const auto& peer:original.diffusePeers){textureIBPrograms[peer.first].insert(profile);}
   for(const auto& alias:original.hideAliases){textureIBPrograms[alias.first].insert(profile);}
@@ -8041,12 +8044,7 @@ void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial
     }
     if(!changes.empty()){
      const auto trace=observationTrace(*hit,serial,engine->frameNumber);
-     for(const auto& [name,before]:changes){
-      const auto var=engine->globals.find(name);if(var==engine->globals.end())continue;
-      device.observationSources[publicVariableScope(name)]=trace;
-      T().noteTextureEvent("vulkan-public-variable",name+" old="+std::to_string(before)+
-       " new="+std::to_string(var->second.value)+" "+trace);
-     }
+     for(const auto& change:changes)device.observationSources[publicVariableScope(change.first)]=trace;
     }
    }
   }
@@ -13351,11 +13349,19 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
 // associate the rule with a live, reflected fragment descriptor for this draw.
 const TextureProgram::Original::DiffuseAlias* diffuseForDraw(const TextureProgram::Original& original,
         const ms::vkcap::RenderDraw& draw,const ms::vkcap::MaterialTextureSlots* material){
- if(original.diffuseAliases.empty()||!material||!(*material)[0]||(*material)[0]->element||
+ if((original.diffuseAliases.empty()&&original.diffuseRanges.empty())||!material||!(*material)[0]||(*material)[0]->element||
     !draw.indexed||draw.opaque()||draw.baseVertex||!draw.hasWork())return nullptr;
  const TextureProgram::Original::DiffuseAlias* candidate=nullptr;
  for(const auto& index:draw.indices){
-  if(!index.observable||index.first||index.total!=draw.count)continue;
+  if(!index.observable)continue;
+  if(!original.diffuseRanges.empty()){
+   const auto it=original.diffuseRanges.find({index.hash,index.first});
+   if(it!=original.diffuseRanges.end()&&it->second.total==index.total&&it->second.count==draw.count){
+    if(candidate&&candidate->section!=it->second.section)return nullptr;
+    candidate=&it->second;
+   }
+  }
+  if(index.first||index.total!=draw.count)continue;
   const auto it=original.diffuseAliases.find(index.hash);
   if(it==original.diffuseAliases.end()||it->second.count!=draw.count)continue;
   if(candidate&&candidate->section!=it->second.section)return nullptr;
@@ -13431,20 +13437,25 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  const auto nativeIndex=draw.opaque()&&draw.indexed?T().boundResource(gpuHandle(command),{ResourceKind::Index},false):std::nullopt;
  const auto* diffuse=diffuseForDraw(original,draw,material);
  auto diagnoseDiffuse=[&](unsigned bit,const char* status){
-  if(!T().inspectShaders||original.diffuseAliases.empty())return;
+  if(!T().inspectShaders||(original.diffuseAliases.empty()&&original.diffuseRanges.empty()))return;
   for(const auto& index:draw.indices){
-   auto it=original.diffuseAliases.find(index.hash);
-   if(it==original.diffuseAliases.end())continue;
-   auto& seen=device.textureLogic[{textureKey(profile),true}].diffuseNotes;
+   const auto key=std::make_pair(index.hash,index.first);
+   const auto range=original.diffuseRanges.find(key);
+   const auto face=original.diffuseAliases.find(index.hash);
+   if(face==original.diffuseAliases.end()&&range==original.diffuseRanges.end())continue;
+   auto& state=device.textureLogic[{textureKey(profile),true}];
+   const bool segment=range!=original.diffuseRanges.end();
+   auto& seen=segment?state.rangeNotes[key]:state.diffuseNotes;
    if(seen&bit)return;
    seen|=bit;
-   char ids[64];
-   std::snprintf(ids,sizeof ids," ib=%08x texture=%08x",index.hash,it->second.hash);
+   char ids[80];
+   std::snprintf(ids,sizeof ids," ib=%08x first=%u texture=%08x",index.hash,index.first,
+                 segment?range->second.hash:face->second.hash);
    T().noteTextureEvent("vulkan-material-alias",T().renderMods.at(profile)+ids+" "+status);
    return;
   }
  };
- if(!diffuse&&T().inspectShaders&&!original.diffuseAliases.empty()){
+ if(!diffuse&&T().inspectShaders&&(!original.diffuseAliases.empty()||!original.diffuseRanges.empty())){
   if(!material||!(*material)[0])diagnoseDiffuse(1,"未反射到 _MainTex");
   else diagnoseDiffuse(2,"索引范围或上传身份未确认");
  }
@@ -13530,7 +13541,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
       if((primary||peer)&&found!=resources.end()){
        if(const auto id=T().observationIdentity(gpuHandle(command),*found);
           id&&id->view==captured->handle&&id->viewGeneration==captured->generation){
-        if(primary)state.rememberDiffuse(*id);
+        if(primary){if(!diffuse->total)state.rememberDiffuse(*id);}
         else sameImage=state.sharedDiffuse(*id);
        }
       }
@@ -18240,14 +18251,60 @@ bool diffuseSelections(const migoto::CommandList& list,const TextureProgram::Ori
  }
  return true;
 }
+// A PC filter table can identify a sampled diffuse hash on a particular IB
+// segment. It cannot authorize any other command, range or descriptor.
+void indexDiffuseRanges(TextureProgram::Original& original,const texdiag::Doc& doc,const migoto::Engine& verifier,
+                        const Json& diag,const pcdb::DeviceMap& table){
+ const auto& rows=diag.at("diffuseRanges").array;
+ if(rows.empty()||rows.size()>4096||table.empty())return;
+ std::map<uint32_t,const texdiag::Rule*> rules;
+ for(const auto& rule:doc.rules){
+  const auto hash=vkcap::drawHash(rule.hash);
+  if(!hash||!original.hashes.count(*hash)||!rule.gpu.empty()||rule.kind!="hash-unknown"||
+     rule.pcHasIb||rule.first>=0||rule.count>=0||!rule.draws.empty()||rule.textures.empty()||
+     std::any_of(rule.textures.begin(),rule.textures.end(),[](const auto& t){return t.slot!="this";}))continue;
+  if(!rules.emplace(*hash,&rule).second)rules[*hash]=nullptr;
+ }
+ for(const auto& row:rows){
+  const auto ib=texdiag::str(row,"ib");
+  const auto index=vkcap::drawHash(ib),hash=vkcap::drawHash(texdiag::str(row,"hash"));
+  const auto first=texdiag::num(row,"first",-1);
+  if(!index||!hash||first<0||first>UINT32_MAX||original.hashes.count(*index)||!rules.count(*hash)||!rules.at(*hash))continue;
+  const auto* mesh=table.find(ib);
+  if(!mesh||!mesh->vertices||mesh->avatar.empty()||lowerLod(mesh->mesh))continue;
+  const auto* base=table.base?table.base->find(ib):nullptr;
+  if(base&&(base->avatar!=mesh->avatar||base->subs!=mesh->subs||base->vertices!=mesh->vertices))continue;
+  uint32_t total=0,count=0;
+  for(const auto& [start,n]:mesh->subs){
+   if(!n||start!=total||n>UINT32_MAX-total){total=0;break;}
+   total+=n;if(start==first)count=n;
+  }
+  if(!count||!total)continue;
+  const auto entries=verifier.overrides.find(*hash);
+  if(entries==verifier.overrides.end()||entries->second.size()!=1)continue;
+  const auto& entry=entries->second.front();
+  unsigned remaining=512;
+  if(entry.drawMatch||!entry.vulkanMatch.empty()||entry.filterIndex!=FLT_MAX||!entry.list||
+     !diffuseSelections(entry.list->pre,original,"this",remaining)||!diffuseSelections(entry.list->post,original,"this",remaining))continue;
+  auto [it,added]=original.diffuseRanges.emplace(std::make_pair(*index,uint32_t(first)),
+      TextureProgram::Original::DiffuseAlias{*hash,count,entry.name,false,total});
+  if(!added&&it->second.hash!=*hash)it->second.count=0;
+ }
+ for(auto it=original.diffuseRanges.begin();it!=original.diffuseRanges.end();){
+  if(!it->second.count)it=original.diffuseRanges.erase(it);else ++it;
+ }
+}
 void indexFaceDiffuse(TextureProgram::Original& original,const texdiag::Doc& doc,const migoto::Engine& verifier,
-                      const std::set<std::string>& packed,const pcdb::DeviceMap& table){
+                      const std::set<std::string>& packed,const pcdb::DeviceMap& table,const std::string& linked={}){
  if(packed.empty()||table.empty())return;
  const texdiag::Rule* candidate=nullptr;
  for(const auto& rule:doc.rules){
   const bool pcFace=!rule.pcTextures.empty()&&std::all_of(rule.pcTextures.begin(),rule.pcTextures.end(),
       [](const auto& use){return pcdb::lower(use.component)=="face"&&use.ib.empty()&&use.role=="diffuse";});
-  if(!pcFace&&!faceDiffuseHint(rule.hint))continue;
+  if(!linked.empty()){
+   if(rule.hash!=linked)continue;
+   if(rule.textures.empty()||rule.textures.front().slot!="this")return;
+  }else if(!pcFace&&!faceDiffuseHint(rule.hint))continue;
   if(candidate||!rule.gpu.empty()||rule.kind!="hash-unknown"||!rule.draws.empty()||rule.textures.empty()||
      rule.pcHasIb||(!rule.pcTextures.empty()&&!pcFace))return;
   const auto& slot=rule.textures.front().slot;
@@ -18381,6 +18438,7 @@ void indexCompanionHides(TextureProgram::Original& original,const texdiag::Doc& 
  }
 }
 struct TextureImport {
+ size_t unmappedShaderOverrides=0;
  static int materialRole(const std::string& role){
   return role=="diffuse"?0:role=="lightmap"?1:role=="normal"?2:role=="ramp"?3:role=="natlanglow"?4:role=="natlantattoo"?5:-1;
  }
@@ -18641,7 +18699,7 @@ struct TextureImport {
      skipped.push_back(diagnostic.where+"："+diagnostic.message);
     }
    }
-   size_t unmappedShaderOverrides=0;
+   unmappedShaderOverrides=0;
    for(const auto& source:verifier.ini.sections){
     const auto& section=source.second;
     if(unnamedRoot&&!section.lines.empty()&&section.lines.front().file.empty()){original.mainNs=section.lines.front().ns;}
@@ -18730,9 +18788,6 @@ struct TextureImport {
     }
    }
    require(original.presentPre||!original.hashes.empty()||original.descriptorMatches()||!original.shaders.empty()||!original.overrides.empty(),"没有可直接匹配的资源命令");
-   if(unmappedShaderOverrides){
-    skipped.push_back("公共组件 "+std::to_string(unmappedShaderOverrides)+" 条资源或 Shader 覆盖缺少经验证的 Vulkan 选择器");
-   }
    auto compiled=readGraphicsStages(file->dir,doc,skipped);
    for(const auto& [name,section]:verifier.ini.sections){
     if(!migoto::customShaderSection(name))continue;
@@ -18811,6 +18866,18 @@ struct TextureImport {
    };
    addResources(doc,parsed,file,nullptr);
    indexFaceDiffuse(original,parsed.doc,verifier,packedHashes,android);
+   indexDiffuseRanges(original,parsed.doc,verifier,doc.at("diag"),android);
+   const auto linked=texdiag::str(doc.at("diag"),"linkedFace");
+   if(!linked.empty()&&original.diffuseAliases.empty()&&!original.diffuseRanges.empty()){
+    std::set<std::string> owners;
+    for(const auto& row:doc.at("diag").at("diffuseRanges").array){
+     const auto ib=texdiag::str(row,"ib");
+     const auto hash=vkcap::drawHash(ib);
+     const auto first=texdiag::num(row,"first",-1);
+     if(hash&&first>=0&&first<=UINT32_MAX&&original.diffuseRanges.count({*hash,uint32_t(first)}))owners.insert(ib);
+    }
+    indexFaceDiffuse(original,parsed.doc,verifier,owners,android,linked);
+   }
    if(rigId&&exists(rigFile))try{
     std::string root,build;
     const auto rig=readSkeleton(rigFile,&root,rigId,&build);
@@ -18897,7 +18964,7 @@ struct TextureImport {
     original.copies.emplace(dst,prepared);
    }
    // Compile only unconditional, side-effect-free this bindings. Other lists use the full interpreter.
-   if(original.diffuseAliases.empty()&&original.overrides.empty()&&original.shaders.empty()&&verifier.globals.empty()&&verifier.keys.empty()&&
+   if(original.diffuseAliases.empty()&&original.diffuseRanges.empty()&&original.overrides.empty()&&original.shaders.empty()&&verifier.globals.empty()&&verifier.keys.empty()&&
       std::all_of(verifier.lists.begin(),verifier.lists.end(),[](const auto& item){
        const auto& list=*item.second;
        return migoto::istarts(list.name,"TextureOverride")||(list.pre.commands.empty()&&list.post.commands.empty());
@@ -19696,6 +19763,7 @@ static void appendPackage(Catalog& dst,const Catalog& pkg);
 // Load at most once per registry rebuild, and only for packages that
 // actually need layout evidence. Do not retain full tables in GPU profiles.
 struct TextureEvidence {
+ std::set<size_t> reportedUnmapped;
  pcdb::Db pc;
  pcdb::DeviceMap android,learned;
  bool readPc=false,readDevice=false,readLocal=false;
@@ -19737,6 +19805,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    TextureImport in(shared,name,dir,manifest,doc,unsigned(catalog.images.size()));
    if(std::strcmp(manifest,"texture.json")==0){
     const auto& rows=doc.at("diag").at("rules").array;
+    const bool materialRanges=!doc.at("diag").at("diffuseRanges").array.empty();
     const bool face=doc.at("gpuIni").type!=Json::Null&&!doc.at("diag").at("packedHashes").array.empty()&&
       std::any_of(rows.begin(),rows.end(),[](const auto& row){return faceDiffuseHint(texdiag::str(row,"hint"));});
     const bool legacy=doc.at("gpuIni").type==Json::Null&&std::any_of(rows.begin(),rows.end(),[](const auto& row){
@@ -19751,9 +19820,9 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
      in.rigId=id;
      in.rigFile=shared+"/skeletons/"+std::to_string(id)+(outfit.empty()?"":"/"+outfit)+"/skeleton.json";
     }
-    if(face||legacy||companions){
+    if(face||legacy||companions||materialRanges){
      evidence.loadPc(shared);
-     const bool needsDeviceLayout=face||companions||std::any_of(rows.begin(),rows.end(),[&](const auto& row){
+     const bool needsDeviceLayout=face||companions||materialRanges||std::any_of(rows.begin(),rows.end(),[&](const auto& row){
       if(texdiag::str(row,"kind")!="hash-unknown"||!texdiag::str(row,"matchVulkan").empty())return false;
       const auto uses=pc.byTexture.find(pcdb::lower(texdiag::str(row,"hash")));
       if(uses==pc.byTexture.end())return false;
@@ -19766,7 +19835,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
     }
     const pcdb::Db emptyPc;
     const pcdb::DeviceMap emptyDevice;
-    in.textureOnly(doc,face||legacy?pc:emptyPc,face||legacy||companions?evidence.learned:emptyDevice,loadIniLibraries(shared,libraryStamp(shared)));
+    in.textureOnly(doc,face||legacy?pc:emptyPc,face||legacy||companions||materialRanges?evidence.learned:emptyDevice,loadIniLibraries(shared,libraryStamp(shared)));
     if(face&&T().inspectShaders&&in.program.original){
      notes.push_back(name+"：面部主贴图已验证的索引候选 "+std::to_string(in.program.original->diffuseAliases.size()));
     }
@@ -19803,6 +19872,9 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    const auto partiallyRegistered=(in.program.original&&(in.program.original->presentPre||!in.program.original->controls.empty()||in.program.original->usesLibraries||!in.program.original->buffers.empty()||
                                    !in.program.original->customShaders.empty()))||
                                   ((in.program.original||!in.program.rules.empty())&&!in.pending.empty());
+   if(in.unmappedShaderOverrides&&evidence.reportedUnmapped.insert(in.unmappedShaderOverrides).second){
+    notes.push_back("公共库有 "+std::to_string(in.unmappedShaderOverrides)+" 条规则未配置显式 Vulkan 选择器");
+   }
    for(const auto& reason:in.skipped){
     notes.push_back(name+" / "+reason+(in.program.original?"，由原始 INI 的已识别绑定决定":
                     partiallyRegistered?"，该规则保留原版":"，由原兼容路径处理"));
@@ -19841,6 +19913,9 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
      catalog.renderIndexPrograms[hash].insert(program);
     };
     for(auto hash:in.program.original->hashes){registerIndex(hash);}
+    for(const auto& [range,alias]:in.program.original->diffuseRanges){
+     registerIndex(range.first);catalog.renderIndexLengths[range.first]=alias.total;
+    }
     for(const auto& [ib,alias]:in.program.original->diffuseAliases){
      registerIndex(ib);catalog.renderIndexLengths[ib]=alias.count;
     }
@@ -19876,9 +19951,10 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    if(catalog.textures.back().original&&catalog.textures.back().original->shaderRegex){
     notes.push_back(name+"："+texFxTransparencyStatus);
    }
-   notes.push_back(name+"：已登记 "+std::to_string(catalog.textures.back().rules.size())+" 条 Vulkan 贴图规则"+
-                   (catalog.textures.back().original?"，已启用原始 INI 资源匹配":"")+
-                   (in.skipped.empty()?"":"，未确认的规则保留原版"));
+   const auto& savedTextureProgram=catalog.textures.back();
+   notes.push_back(name+(savedTextureProgram.original?"：INI 哈希 "+std::to_string(savedTextureProgram.original->hashes.size())+
+       "，材质候选 "+std::to_string(savedTextureProgram.original->diffuseRanges.size()+savedTextureProgram.original->diffuseAliases.size()):
+       "：贴图规则 "+std::to_string(savedTextureProgram.rules.size()))+(in.skipped.empty()?"":"，未确认项保留原版"));
   }catch(const std::exception& e){notes.push_back(name+"："+e.what()+"，使用原兼容路径");}
  }
  return notes;
@@ -19947,8 +20023,8 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
     if(std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.logic);})){
      restore();
      notes.push_back(name+"：默认执行 Vulkan 原始 INI");
-    }else{
-     notes.push_back(name+"：缺少完整的 Vulkan 实时 INI 数据，使用静态兼容路径，可重新转换");
+    }else if(std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return !skin.rigid;})){
+     notes.push_back(name+"：实时 INI 数据不完整，使用静态兼容路径");
     }
     const bool effects=std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.effectLibraries);});
     if(effects){
